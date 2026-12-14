@@ -97,6 +97,7 @@ trailcache/                       ← コミットする
 | 項目 | 意味 | 環境変数 |
 |---|---|---|
 | `baseURL` | 対象アプリの URL（必須） | `BASE_URL` |
+| `loginPath` | ログインを始める場所（パスか完全な URL）。未指定なら `baseURL` のパスを開いて飛ばされた先を探す。入口からログイン画面に行けないアプリ（ポータルと業務の入口が別、など）で指定する。ログインの seed と、ログインなしの crawl の起点になる。別オリジンの URL なら、そのオリジンへの通信も許可される | `TRAILCACHE_LOGIN_PATH` |
 | `allowedOrigins` | 探索中に通信を許可する、対象アプリ以外のオリジン（別オリジンの iframe・OAuth のログイン画面・API サーバーなど）。ここに無い外部オリジンへの通信はブロック | `TRAILCACHE_ALLOWED_ORIGINS` |
 | `source` | 探索のヒントにする対象アプリのソースのフォルダー | `TRAILCACHE_SOURCE` |
 | `outDir` | コミットするものの置き場所（既定 `trailcache`） | `TRAILCACHE_OUT_DIR` |

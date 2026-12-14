@@ -48,3 +48,26 @@ export function generationBlockedReason(runDir: string, sid: string): string | u
   if (r.decision === "reexplore") return `${sid} はレビューで「再探索」になっています（探索し直してから生成してください）`;
   return undefined;
 }
+
+/**
+ * 利用者からの補足（runs/<run>/notes.json）。探索の前に親が利用者に確かめたこと（行き先の候補が複数ある手順でどれを指すか、など）を
+ * `trailcache note <SID>@<RUN> "…"` で書き、begin で探索担当に渡す。レビュー（review.json）と違い、生成してよいかの判断には関わらない
+ */
+const notesFile = (runDir: string) => path.join(runDir, "notes.json");
+
+export function readNotes(runDir: string): Record<string, string[]> {
+  try {
+    return JSON.parse(fs.readFileSync(notesFile(runDir), "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+export function addNote(runDir: string, sid: string, text: string): string[] {
+  const all = readNotes(runDir);
+  all[sid] = [...(all[sid] ?? []).filter((t) => t !== text), text];
+  const tmp = `${notesFile(runDir)}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(all, null, 2));
+  fs.renameSync(tmp, notesFile(runDir));
+  return all[sid];
+}

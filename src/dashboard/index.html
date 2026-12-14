@@ -13,6 +13,11 @@
   .live { display: inline-flex; align-items: center; gap: 6px; }
   .live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--g5); }
   .live.on::before { background: var(--ok); }
+  /* 幅が足りないときは経過時間と実行の選択欄を縮める（名前とタブは縮めない） */
+  .appbar .brand, .appbar .tabs, .runinfo > * { flex: none; }
+  .tabs button { white-space: nowrap; }
+  .runinfo #elapsed { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
+  .runinfo #runs { flex: 0 1 280px; min-width: 120px; }
   .empty { padding: 64px var(--s5); color: var(--ink-3); text-align: center; }
 
   /* ---- テストシナリオ ---- */
@@ -91,6 +96,7 @@
   .mapbody { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 340px; }
   .canvas { position: relative; overflow: hidden; background: var(--canvas); }
   #mapsvg { width: 100%; height: 100%; display: block; cursor: grab; user-select: none; }
+  #mapsvg.dragging { cursor: grabbing; }
   #mapsvg .node { cursor: pointer; }
   #mapsvg .ring, #mapsvg .flow { animation: dash 0.9s linear infinite; }
   @keyframes dash { to { stroke-dashoffset: -20; } }
@@ -99,15 +105,17 @@
   .accrows .why { color: var(--ink-3); }
   .cv-tools { position: absolute; right: var(--s3); bottom: var(--s3); display: flex; gap: 2px; padding: 2px; }
   .cv-help { position: absolute; left: var(--s3); bottom: var(--s3); }
-  #legend { left: var(--s3); bottom: 56px; width: 400px; }
+  /* 凡例は長いので、キャンバスに収まらない分は中でスクロールする */
+  #legend { left: var(--s3); bottom: 56px; width: 400px; max-width: calc(100% - 2 * var(--s3)); max-height: calc(100% - 56px - var(--s3)); overflow: auto; }
   .lg { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 10px; align-items: center; padding: 4px var(--s2) var(--s2); font-size: var(--fs-sm); color: var(--ink-2); }
   .lg svg { display: block; }
   .lg > .badge, .lg > .kbd { justify-self: start; }
   .lg > .kbd { font-family: var(--font); }
   .lg hr { grid-column: 1 / -1; border: 0; border-top: 1px solid var(--line); margin: 2px 0; width: 100%; }
-  .side { border-left: 1px solid var(--line); background: var(--surface); display: flex; flex-direction: column; min-height: 0; }
+  /* 変化の記録は残りの高さを使う。上の欄が長くて記録が潰れるときは、欄全体をスクロールする */
+  .side { border-left: 1px solid var(--line); background: var(--surface); display: flex; flex-direction: column; min-height: 0; overflow: auto; }
   .side > .sec { flex: none; }
-  .side .logsec { flex: 1; min-height: 0; display: flex; flex-direction: column; padding-bottom: 0; }
+  .side .logsec { flex: 1 1 0; min-height: 220px; display: flex; flex-direction: column; padding-bottom: 0; }
   .side .actors { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; margin-top: var(--s3); font-size: var(--fs-sm); color: var(--ink-3); }
   #maplog { flex: 1; min-height: 0; overflow: auto; margin: 0 calc(-1 * var(--s4)); padding: 0 var(--s2) var(--s3); }
   .mlog { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: var(--s2); padding: 5px var(--s2); border-radius: var(--r-sm); cursor: pointer; font-size: var(--fs-sm); word-break: break-all; }
@@ -133,8 +141,10 @@
     #scview.on { display: block; overflow: auto; }
     .sclist, .scmain, .preview { overflow: visible; border: 0; }
     .preview { border-top: 1px solid var(--line); }
-    .mapbody { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 280px; }
+    .mapbody { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 300px; }
     .side { border-left: 0; border-top: 1px solid var(--line); }
+    .side .logsec { min-height: 160px; }
+    #mapstats .stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   }
 </style>
 </head>
@@ -171,7 +181,7 @@
       <svg id="mapsvg" xmlns="http://www.w3.org/2000/svg"></svg>
       <div class="cv-help"><button class="btn icon floating" id="helpbtn" title="凡例と操作"></button></div>
       <div class="popover" id="legend" hidden></div>
-      <div class="cv-tools floating"><button class="btn icon ghost" id="zout" title="縮小（ホイール）"></button><button class="btn icon ghost" id="zin" title="拡大（ホイール）"></button><button class="btn icon ghost" id="mapfit" title="ズーム・移動を戻して全体を表示"></button></div>
+      <div class="cv-tools floating"><button class="btn icon ghost" id="zout" title="縮小（ホイール）"></button><button class="btn icon ghost" id="zin" title="拡大（ホイール）"></button><button class="btn icon ghost" id="mapfit" title="ズーム・移動を戻す（もう一度押すと全体を表示）"></button></div>
     </div>
     <aside class="side">
       <div class="sec" id="mapsel" hidden></div>
@@ -238,11 +248,23 @@ const REVIEW_TOKEN = document.querySelector('meta[name="review-token"]').content
 const runUrl = (p) => `/runs/${encodeURIComponent(currentRun)}/${p}`;
 
 let state, es, followLatest = true, currentRun = null, renderQueued = false, renderDeferred = false;
+const selectingIn = (el) => { const s = getSelection(); return !!s && !s.isCollapsed && el.contains(s.anchorNode); };
+/**
+ * 中身が変わったときだけ入れ替える（同じなら触らない: 画像の読み直し・ホバーの解除を避ける）。
+ * その欄の文字を選択している間は入れ替えを後回しにする（選択が消えるとコピーできない）。入れ替えたら true
+ */
+function setHtml(el, html, force = false) {
+  if (el._html === html) return false;
+  if (!force && selectingIn(el)) { renderDeferred = true; return false; }
+  el._html = html;
+  el.innerHTML = html;
+  return true;
+}
 const ui = {}; // scenarioId -> { act（選んだ操作の番号）, draft: { comment, answers[] }, msg }
 const cardsUi = { sel: new URLSearchParams(location.search).get("sc"), pinned: new URLSearchParams(location.search).has("sc") };
 
 function reset() {
-  state = { phase: "", startedAt: null, endedAt: null, model: "", scenarios: new Map(), order: [], mapEvents: [] };
+  state = { phase: "", startedAt: null, endedAt: null, lastAt: null, model: "", scenarios: new Map(), order: [], mapEvents: [] };
 }
 function sc(id) {
   if (!state.scenarios.has(id)) {
@@ -253,6 +275,7 @@ function sc(id) {
 }
 
 function apply(ev) {
+  if (ev.ts) state.lastAt = ev.ts;
   if (MAP_TYPES.has(ev.type)) state.mapEvents.push(ev);
   if (ev.type === "run_start" && ev.phase === "crawl" && !viewChosen) setView("map", false); // クロールだけの実行は画面遷移を開く
   if (ev.type === "map_snapshot" || ev.type === "map_update" || ev.type === "position" || ev.type === "crawl_start" || ev.type === "crawl_end") return queueRender();
@@ -292,6 +315,9 @@ function apply(ev) {
   queueRender();
 }
 
+/** この分数だけイベントが無ければ、実行は止まっているとみなす */
+const STALL_MIN = 5;
+
 function queueRender() {
   if (renderQueued) return;
   renderQueued = true;
@@ -300,8 +326,13 @@ function queueRender() {
 
 function renderRunInfo() {
   $("#phase").innerHTML = state.phase ? `<b>${esc(state.phase)}</b>` : "-";
-  const sec = state.startedAt ? Math.round(((state.endedAt || Date.now()) - state.startedAt) / 1000) : null;
-  $("#elapsed").textContent = sec === null ? "-" : sec >= 60 ? `${Math.floor(sec / 60)}分${sec % 60}秒` : `${sec}秒`;
+  // 終了のイベントが無いまま更新が止まった実行（中断・レビュー待ち）は、経過時間を最後のイベントで止める
+  const idleMin = !state.endedAt && state.lastAt ? Math.floor((Date.now() - state.lastAt) / 60_000) : 0;
+  const stalled = idleMin >= STALL_MIN;
+  const sec = state.startedAt ? Math.round(((state.endedAt || (stalled ? state.lastAt : Date.now())) - state.startedAt) / 1000) : null;
+  const dur = (m) => (m >= 60 ? `${Math.floor(m / 60)}時間${m % 60}分` : `${m}分`);
+  $("#elapsed").textContent = sec === null ? "-" : (sec >= 60 ? `${dur(Math.floor(sec / 60))}${sec % 60}秒` : `${sec}秒`) + (stalled ? `（更新なし ${dur(idleMin)}）` : "");
+  $("#elapsed").title = stalled ? `最後のイベントから ${dur(idleMin)} たっています（中断したか、レビュー待ち）。経過時間は最後のイベントまで` : "";
 }
 
 function render() {
@@ -312,17 +343,27 @@ function render() {
   const all = state.order.map((id) => state.scenarios.get(id));
   const opened = new Set([...document.querySelectorAll("details[open][data-k]")].map((d) => d.dataset.k));
   const s = state.scenarios.get((cardsUi.sel = pickScenario(all)));
-  $("#sclist").innerHTML = listHtml(all, s?.id);
-  const main = $("#scmain");
-  const atBottom = main.scrollTop + main.clientHeight >= main.scrollHeight - 4;
+  setHtml($("#sclist"), listHtml(all, s?.id));
+  const main = $("#scmain"), scview = $("#scview");
+  // 幅が狭いと 3 つの欄は縦に並び、スクロールするのは全体（#scview）になる
+  const stacked = getComputedStyle(scview).display === "block";
+  const gap = () => main.getBoundingClientRect().bottom - scview.getBoundingClientRect().bottom; // 詳細の下端が画面の下端より何 px 下か
+  const atBottom = stacked ? gap() <= 4 : main.scrollTop + main.clientHeight >= main.scrollHeight - 4;
   const switched = main.dataset.id !== (s?.id ?? "");
-  main.innerHTML = s ? mainHtml(s) : `<div class="empty">${currentRun ? "イベント待ち…" : `実行を選択してください（<code>npm run explore -- specs/sample-spec.md</code> で開始）`}</div>`;
+  // 別のシナリオに替えるときは、選択中の文字があっても入れ替える
+  const changed = setHtml(main, s ? mainHtml(s) : `<div class="empty">${currentRun ? "イベント待ち…" : `実行を選択してください（<code>npm run explore -- specs/sample-spec.md</code> で開始）`}</div>`, switched);
   main.dataset.id = s?.id ?? "";
+  setHtml($("#preview"), s ? previewHtml(s) : "", switched);
+  if (changed) document.querySelectorAll("details[data-k]").forEach((d) => opened.has(d.dataset.k) && (d.open = true));
   // 探索中は最新の操作に追従する（読み返している間は動かさない）
-  if (s?.status === "exploring" && (switched || atBottom)) main.scrollTop = main.scrollHeight;
+  const follow = s?.status === "exploring" && (switched || atBottom);
+  if (stacked) {
+    // 一覧で選んだら詳細の先頭へ（最初の表示では一覧を見せたままにする）
+    if (cardsUi.jump) scview.scrollTop += main.getBoundingClientRect().top - scview.getBoundingClientRect().top;
+    else if (follow && !switched) scview.scrollTop += gap();
+  } else if (follow) main.scrollTop = main.scrollHeight;
   else if (switched) main.scrollTop = 0;
-  $("#preview").innerHTML = s ? previewHtml(s) : "";
-  document.querySelectorAll("details[data-k]").forEach((d) => opened.has(d.dataset.k) && (d.open = true));
+  cardsUi.jump = false;
 }
 
 /** 表示するシナリオ: 選んだもの。選んでいなければ、いま探索中のもの（最後に始まったもの） */
@@ -437,6 +478,10 @@ document.addEventListener("input", (e) => {
 document.addEventListener("focusout", () => setTimeout(() => {
   if (renderDeferred && !document.activeElement?.closest?.(".review")) { renderDeferred = false; queueRender(); }
 }, 0));
+// 文字の選択を外したら、後回しにした描画をする
+document.addEventListener("selectionchange", () => {
+  if (renderDeferred && getSelection().isCollapsed) { renderDeferred = false; queueRender(); }
+});
 
 function genSection(g) {
   return `<div class="card-box"><div class="sec-h">テスト生成<span class="aside">試行 ${g.attempts.length} 回</span></div><div class="body">
@@ -508,7 +553,7 @@ document.addEventListener("click", (e) => {
   if (e.target.closest("details, a, .review")) return;
   const item = e.target.closest(".scitem[data-sc]");
   if (item) {
-    Object.assign(cardsUi, { sel: item.dataset.sc, pinned: true });
+    Object.assign(cardsUi, { sel: item.dataset.sc, pinned: true, jump: true });
     const qs = new URLSearchParams(location.search);
     qs.set("sc", item.dataset.sc);
     history.replaceState(null, "", "?" + qs.toString());
@@ -565,8 +610,11 @@ function hashRand(s) {
 }
 
 function resetMap() {
-  Object.assign(mapUi, { cursor: null, pos: new Map(), layoutSig: "", settled: false, userBox: null, sel: null, drawn: "", logLen: -1 });
+  Object.assign(mapUi, { cursor: null, pos: new Map(), layoutSig: "", settled: false, userBox: null, sel: null, drawn: "", logLen: -1, routeSig: "" });
   stopPlay();
+  const log = $("#maplog");
+  log.innerHTML = "";
+  log._rows = 0;
 }
 
 function actorColors() {
@@ -904,6 +952,29 @@ function fitBox(nodes) {
   return { x: x0 - pad, y: y0 - pad, w: Math.max(400, x1 - x0 + pad * 2), h: Math.max(300, y1 - y0 + pad * 2) };
 }
 
+/** 全体を収めると文字がこの倍率より小さくなるマップは、全体を収めずにこの倍率で入口の側から見せる（13px の見出しが 10px 強） */
+const MIN_FIT = 0.8;
+const ZOOM_MAX = 3;
+function canvasSize() {
+  const r = $("#mapsvg").getBoundingClientRect();
+  return { W: r.width || 800, H: r.height || 600 };
+}
+/** 表示範囲をキャンバスの縦横比に合わせる（中心と倍率はそのまま。合っていないと、点の格子の外に無地の帯が出る） */
+function toAspect(b) {
+  const { W, H } = canvasSize();
+  const u = Math.max(b.w / W, b.h / H);
+  return { x: b.x + b.w / 2 - (W * u) / 2, y: b.y + b.h / 2 - (H * u) / 2, w: W * u, h: H * u };
+}
+/** 最初の表示範囲: 全体が読める大きさで収まれば全体。収まらなければ読める倍率で、区画に並べたマップは左上（入口）から、そうでなければ中央を見せる */
+function autoBox(nodes) {
+  const fb = fitBox(nodes);
+  const { W, H } = canvasSize();
+  if (Math.max(fb.w / W, fb.h / H) <= 1 / MIN_FIT) return toAspect(fb);
+  const w = W / MIN_FIT, h = H / MIN_FIT;
+  const axis = (start, len, view) => (len <= view || !mapUi.tiles ? start + len / 2 - view / 2 : start);
+  return { x: axis(fb.x, fb.w, w), y: axis(fb.y, fb.h, h), w, h };
+}
+
 /** p（中心）・w×h の箱の縁で、toward に向かう線を切る */
 function clip(p, w, h, toward, gap = 0) {
   const dx = toward.x - p.x, dy = toward.y - p.y;
@@ -917,6 +988,127 @@ function curve(a, b, A, B, bend) {
   const s = clip(a, A.w, A.h, c, 1), e = clip(b, B.w, B.h, c, 4);
   const at = (t) => ({ x: (1 - t) ** 2 * s.x + 2 * (1 - t) * t * c.x + t * t * e.x, y: (1 - t) ** 2 * s.y + 2 * (1 - t) * t * c.y + t * t * e.y });
   return { d: `M${s.x.toFixed(1)},${s.y.toFixed(1)} Q${c.x.toFixed(1)},${c.y.toFixed(1)} ${e.x.toFixed(1)},${e.y.toFixed(1)}`, at };
+}
+
+/**
+ * 線の通り道を探す関数を作る: (from, to) → 途中で通る点の並び。まっすぐ引いて別のカードに当たらなければ null（探さない）。
+ * 1 マス ROUTE_CELL px の格子で、カード（少し太らせる）のマスを避けて最短の道を探し、見通せる点どうしを直線でつないで角を減らす
+ */
+const ROUTE_CELL = 10;
+function makeRouter(nodes) {
+  const P = mapUi.pos, S = ROUTE_CELL, M = 4, OUT = 80;
+  const bs = nodes.filter((n) => P.get(n.id)).map((n) => { const p = P.get(n.id); return { id: n.id, x0: p.x - n.w / 2 - M, y0: p.y - n.h / 2 - M, x1: p.x + n.w / 2 + M, y1: p.y + n.h / 2 + M }; });
+  if (!bs.length) return () => null;
+  const idx = new Map(bs.map((b, i) => [b.id, i + 1]));
+  const X0 = Math.min(...bs.map((b) => b.x0)) - OUT, Y0 = Math.min(...bs.map((b) => b.y0)) - OUT;
+  const cols = Math.ceil((Math.max(...bs.map((b) => b.x1)) + OUT - X0) / S) + 1, rows = Math.ceil((Math.max(...bs.map((b) => b.y1)) + OUT - Y0) / S) + 1;
+  if (cols * rows > 400000) return () => null; // 広すぎるマップでは探さない
+  const owner = new Uint16Array(cols * rows); // 0: 空き、i: i 番目のカードの中
+  bs.forEach((b, i) => {
+    for (let cy = Math.ceil((b.y0 - Y0) / S); cy <= Math.floor((b.y1 - Y0) / S); cy++)
+      for (let cx = Math.ceil((b.x0 - X0) / S); cx <= Math.floor((b.x1 - X0) / S); cx++) owner[cy * cols + cx] = i + 1;
+  });
+  const used = new Uint8Array(cols * rows); // 先に引いた線が通ったマス（同じ所に重ねすぎない）
+  const cost = new Float32Array(cols * rows), prev = new Int32Array(cols * rows), seen = new Uint32Array(cols * rows);
+  let gen = 0;
+  const cell = (p) => Math.min(rows - 1, Math.max(0, Math.round((p.y - Y0) / S))) * cols + Math.min(cols - 1, Math.max(0, Math.round((p.x - X0) / S)));
+  const pt = (c) => ({ x: X0 + (c % cols) * S, y: Y0 + Math.floor(c / cols) * S });
+  /** a → b の線分が、両端以外のカードに当たらないか */
+  const clear = (a, b, fi, ti) => {
+    const n = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / 3));
+    for (let i = 0; i <= n; i++) {
+      const o = owner[cell({ x: a.x + ((b.x - a.x) * i) / n, y: a.y + ((b.y - a.y) * i) / n })];
+      if (o && o !== fi && o !== ti) return false;
+    }
+    return true;
+  };
+  const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
+  return (from, to) => {
+    const fi = idx.get(from), ti = idx.get(to), a = P.get(from), b = P.get(to);
+    if (!fi || !ti || fi === ti || clear(a, b, fi, ti)) return null;
+    const open = (c) => !owner[c] || owner[c] === fi || owner[c] === ti;
+    const start = cell(a), goal = cell(b), gx = goal % cols, gy = Math.floor(goal / cols);
+    // A*（優先度つきの列は二分ヒープ）
+    const hk = [], hv = [];
+    const push = (k, v) => {
+      let i = hk.length;
+      hk.push(k); hv.push(v);
+      for (let p; i && hk[(p = (i - 1) >> 1)] > k; i = p) { hk[i] = hk[p]; hv[i] = hv[p]; hk[p] = k; hv[p] = v; }
+    };
+    const pop = () => {
+      const top = hv[0], k = hk.pop(), v = hv.pop();
+      if (hk.length) {
+        let i = 0;
+        for (;;) {
+          let c = 2 * i + 1;
+          if (c >= hk.length) break;
+          if (c + 1 < hk.length && hk[c + 1] < hk[c]) c++;
+          if (hk[c] >= k) break;
+          hk[i] = hk[c]; hv[i] = hv[c]; i = c;
+        }
+        hk[i] = k; hv[i] = v;
+      }
+      return top;
+    };
+    gen++;
+    seen[start] = gen; cost[start] = 0; prev[start] = -1;
+    push(0, start);
+    let found = false;
+    for (let steps = 0; hk.length && steps < 60000; steps++) {
+      const c = pop();
+      if (c === goal) { found = true; break; }
+      const cx = c % cols, cy = Math.floor(c / cols);
+      for (const [dx, dy] of DIRS) {
+        const nx = cx + dx, ny = cy + dy;
+        if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+        const n = ny * cols + nx;
+        if (!open(n) || (dx && dy && (!open(cy * cols + nx) || !open(ny * cols + cx)))) continue; // 斜めに角をかすめない
+        const g = cost[c] + (dx && dy ? 1.414 : 1) * (1 + 0.5 * used[n]);
+        if (seen[n] === gen && cost[n] <= g) continue;
+        seen[n] = gen; cost[n] = g; prev[n] = c;
+        const hx = Math.abs(nx - gx), hy = Math.abs(ny - gy);
+        push(g + Math.max(hx, hy) + 0.414 * Math.min(hx, hy), n);
+      }
+    }
+    if (!found) return null;
+    const cells = [];
+    for (let c = goal; c !== -1; c = prev[c]) cells.push(c);
+    cells.reverse();
+    for (const c of cells) if (!owner[c] && used[c] < 6) used[c]++;
+    // 向きが変わる所だけ残し、見通せる点まで直線でつなぐ
+    const corners = [a];
+    for (let i = 1; i < cells.length - 1; i++) if (cells[i] - cells[i - 1] !== cells[i + 1] - cells[i]) corners.push(pt(cells[i]));
+    corners.push(b);
+    const out = [];
+    for (let i = 0; i < corners.length - 1; ) {
+      let j = corners.length - 1;
+      while (j > i + 1 && !clear(corners[i], corners[j], fi, ti)) j--;
+      if (j < corners.length - 1) out.push(corners[j]);
+      i = j;
+    }
+    return out.length ? out : null;
+  };
+}
+
+/** 点の並びを、角を丸めた線にする（at: 線の上の位置 0..1 → 座標） */
+function polyPath(pts, r = 14) {
+  const len = [0];
+  for (let i = 1; i < pts.length; i++) len.push(len[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y));
+  const toward = (p, q, d) => { const l = Math.hypot(q.x - p.x, q.y - p.y) || 1; return { x: p.x + ((q.x - p.x) / l) * d, y: p.y + ((q.y - p.y) / l) * d }; };
+  const xy = (p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+  let d = `M${xy(pts[0])}`;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const p = pts[i];
+    d += ` L${xy(toward(p, pts[i - 1], Math.min(r, (len[i] - len[i - 1]) / 2)))} Q${xy(p)} ${xy(toward(p, pts[i + 1], Math.min(r, (len[i + 1] - len[i]) / 2)))}`;
+  }
+  d += ` L${xy(pts.at(-1))}`;
+  const at = (t) => {
+    const want = t * len.at(-1);
+    let i = 1;
+    while (i < pts.length - 1 && len[i] < want) i++;
+    return toward(pts[i - 1], pts[i], want - len[i - 1]);
+  };
+  return { d, at };
 }
 
 function renderMap() {
@@ -978,7 +1170,7 @@ function nodeSvg(n, p, o) {
 function drawMap(g, full) {
   const svg = $("#mapsvg");
   const P = mapUi.pos;
-  const box = mapUi.userBox ?? fitBox(full.nodes);
+  const box = mapUi.userBox ? toAspect(mapUi.userBox) : autoBox(full.nodes);
   svg.setAttribute("viewBox", `${box.x} ${box.y} ${box.w} ${box.h}`);
   mapUi.box = box;
   const dots = `<defs><pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#d9d9e0"/></pattern></defs><rect x="${box.x}" y="${box.y}" width="${box.w}" height="${box.h}" fill="url(#dots)"/>`;
@@ -992,6 +1184,22 @@ function drawMap(g, full) {
   const sel = mapUi.sel;
   const touches = (a, b) => !sel || a === sel || b === sel;
   const pairs = new Set(g.edges.map((e) => `${e.from}\t${e.to}`));
+  // 線の通り道: まっすぐ引くと別の画面のカードの下をくぐる線は、カードを避ける道を探す（配置が変わるまで使い回す。ドラッグ中は探さない）
+  const sig = full.nodes.map((n) => { const p = P.get(n.id); return p ? `${n.id}:${Math.round(p.x)}:${Math.round(p.y)}:${n.w}:${n.h}` : ""; }).join("|");
+  if (!mapUi.dragNode && mapUi.routeSig !== sig) Object.assign(mapUi, { routeSig: sig, router: makeRouter(full.nodes), routes: new Map() });
+  const routeOf = (from, to) => {
+    if (mapUi.dragNode || !mapUi.router) return null;
+    const k = `${from}\t${to}`;
+    if (!mapUi.routes.has(k)) mapUi.routes.set(k, mapUi.router(from, to));
+    return mapUi.routes.get(k);
+  };
+  /** from → to の線（shift: 同じ道を通る線どうしをずらす px） */
+  const lineOf = (from, to, A, B, a, b, bend, shift = 0) => {
+    const r = routeOf(from, to);
+    if (!r) return curve(a, b, A, B, bend);
+    const mid = shift ? r.map((p) => ({ x: p.x + shift, y: p.y + shift })) : r;
+    return polyPath([clip(a, A.w, A.h, mid[0], 1), ...mid, clip(b, B.w, B.h, mid.at(-1), 4)]);
+  };
   const markers = new Map();
   const mk = (c) => (markers.has(c) || markers.set(c, `ar${markers.size}`), markers.get(c));
   const lines = [], labels = [], out = [];
@@ -1005,7 +1213,8 @@ function drawMap(g, full) {
   for (const e of [...g.edges].sort((a, b) => prio(a) - prio(b))) {
     const A = byId.get(e.from), B = byId.get(e.to), a = P.get(e.from), b = P.get(e.to);
     if (!A || !B || !a || !b) continue;
-    const { d, at } = curve(a, b, A, B, pairs.has(`${e.to}\t${e.from}`) ? 24 : 0);
+    const back = pairs.has(`${e.to}\t${e.from}`);
+    const { d, at } = lineOf(e.from, e.to, A, B, a, b, back ? 24 : 0, back && e.from > e.to ? 6 : 0);
     const hot = recent(e.changed);
     const color = hot ? (e.kind === "crawl" ? C.ink : C.accent) : e.nav ? C.g5 : e.inRun ? C.accent : e.explored ? C.ink2 : C.g5;
     const width = hot ? 2.6 : e.inRun ? 1.8 : e.explored ? 1.5 : 1.1;
@@ -1032,7 +1241,9 @@ function drawMap(g, full) {
     for (const t of g.trails) {
       const A = byId.get(t.from), B = byId.get(t.to), a = P.get(t.from), b = P.get(t.to);
       if (!A || !B || !a || !b) continue;
-      const { d } = curve(a, b, A, B, -(12 + 6 * (order.indexOf(t.actor) % 5)));
+      // 担当ごとに少しずらす
+      const k = order.indexOf(t.actor) % 5;
+      const { d } = lineOf(t.from, t.to, A, B, a, b, -(12 + 6 * k), 3 + 2 * k);
       const c = colors.get(t.actor) || C.ink3;
       const fade = touches(t.from, t.to) ? 1 : 0.12;
       trails.push(`<path d="${d}" fill="none" stroke="${c}" stroke-width="${t.latest ? 3.5 : 2.5}" stroke-opacity="${(t.latest ? 0.9 : 0.4) * fade}" stroke-linecap="round" ${t.latest ? `class="flow" stroke-dasharray="8 6"` : ""}><title>${esc(`${actorName(t.actor)}: ${t.from} → ${t.to}`)}</title></path>`);
@@ -1088,18 +1299,18 @@ function renderMapSel(g) {
   const el = $("#mapsel");
   const n = mapUi.sel && mapUi.sel !== NAV ? g.nodes.find((x) => x.id === mapUi.sel) : null;
   el.hidden = !n;
-  if (!n) return void (el.innerHTML = "");
+  if (!n) return void setHtml(el, "", true);
   const a = n.access ?? {};
   const rows = g.users.map((u) => {
     const x = a[u];
     const [t, c, i] = x ? ACCESS[x.state] ?? [x.state, "", "help"] : ["未確認", "", "help"];
     return `<span>${esc(userName(u))}</span>${badge([t, c, i])}<span class="why">${esc(x?.reason ?? "")}</span>`;
   }).join("");
-  el.innerHTML = `<div class="sec-h">選んだ画面<span class="aside"><a data-unsel>選択を解除</a></span></div>
+  setHtml(el, `<div class="sec-h">選んだ画面<span class="aside"><a data-unsel>選択を解除</a></span></div>
     <div class="title">${esc(n.heading || n.head || n.id)}</div>
     <div class="path">${esc(n.id)}</div>
     <div style="display:flex;gap:6px;flex-wrap:wrap;margin:var(--s2) 0 var(--s3)">${n.area ? badge([n.area.label, "line"]) : ""}${originBadge(n) ? badge(originBadge(n)) : ""}</div>
-    ${g.users.length ? `<div class="sec-h" style="margin-bottom:var(--s2)">利用者ごとに開けるか</div><div class="accrows">${rows}</div>` : `<div class="note">利用者ごとに開けるかは、seed を 2 つ以上指定した crawl で確かめます</div>`}`;
+    ${g.users.length ? `<div class="sec-h" style="margin-bottom:var(--s2)">利用者ごとに開けるか</div><div class="accrows">${rows}</div>` : `<div class="note">利用者ごとに開けるかは、seed を 2 つ以上指定した crawl で確かめます</div>`}`);
 }
 
 function renderMapSummary(g) {
@@ -1109,13 +1320,13 @@ function renderMapSummary(g) {
   const found = sc.filter((s) => s.confirmed && s.origin !== "base").length;
   const colors = actorColors();
   const active = [...g.actors.values()].filter((a) => a.active);
-  $("#mapstats").innerHTML = `<div class="sec-h">${mapUi.cursor === null ? "いまの画面マップ" : "この時点の画面マップ"}</div><div class="stats">
+  setHtml($("#mapstats"), `<div class="sec-h">${mapUi.cursor === null ? "いまの画面マップ" : "この時点の画面マップ"}</div><div class="stats">
       <div class="stat"><b>${sc.filter((s) => s.confirmed).length}</b><span>画面${found ? `（この実行で +${found}）` : ""}</span></div>
       <div class="stat"><b>${trs.filter((t) => t.inRun).length}</b><span>この実行で通った遷移</span></div>
       <div class="stat"><b>${trs.filter((t) => t.source === "explore").length}</b><span>探索済みの遷移</span></div>
       <div class="stat"><b>${trs.filter((t) => t.source !== "explore").length}</b><span>クローラーのみの遷移</span></div>
     </div>
-    <div class="actors">動いている担当: ${active.length ? active.map((a) => `<span class="who" style="background:${colors.get(a.id) || C.ink3}">${esc(actorName(a.id))}</span>`).join("") : "なし"}</div>`;
+    <div class="actors">動いている担当: ${active.length ? active.map((a) => `<span class="who" style="background:${colors.get(a.id) || C.ink3}">${esc(actorName(a.id))}</span>`).join("") : "なし"}</div>`);
 }
 
 function renderMapBar(upto) {
@@ -1160,11 +1371,23 @@ function renderMapLog(upto) {
   const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 4;
   const wasFilled = el.childElementCount > 0;
   const colors = actorColors();
-  el.innerHTML = evs.length ? evs.map((ev, i) => {
-    const [ic, cls, text] = logText(ev);
+  const cls = (i) => `mlog${i >= upto ? " future" : ""}${i === upto - 1 ? " cur" : ""}`;
+  const row = (ev, i) => {
+    const [ic, c, text] = logText(ev);
     const a = ev.actor ?? ev.scenarioId;
-    return `<div class="mlog ${i >= upto ? "future" : ""} ${i === upto - 1 ? "cur" : ""}" data-i="${i}">${icon(ic, cls)}<span>${a ? `<span class="who" style="background:${colors.get(a) || C.ink3}">${esc(actorName(a))}</span>` : ""}${esc(text)}</span></div>`;
-  }).join("") : `<div class="note">まだ変化はありません</div>`;
+    return `<div class="${cls(i)}" data-i="${i}">${icon(ic, c)}<span>${a ? `<span class="who" style="background:${colors.get(a) || C.ink3}">${esc(actorName(a))}</span>` : ""}${esc(text)}</span></div>`;
+  };
+  // 行は増えるだけなので、増えた分を足し、時点が動いた範囲の行だけ見た目を直す（再生の 1 コマごとに全行を作り直さない）
+  const had = el._rows ?? 0;
+  if (!evs.length || had > evs.length || el.childElementCount !== had) {
+    el.innerHTML = evs.length ? evs.map(row).join("") : `<div class="note">まだ変化はありません</div>`;
+  } else {
+    if (evs.length > had) el.insertAdjacentHTML("beforeend", evs.slice(had).map((ev, k) => row(ev, had + k)).join(""));
+    const prev = el._upto ?? 0;
+    for (let i = Math.max(0, Math.min(prev, upto) - 1); i <= Math.min(Math.max(prev, upto), had - 1); i++) el.children[i].className = cls(i);
+  }
+  el._rows = evs.length;
+  el._upto = upto;
   if (mapUi.cursor !== null) el.querySelector(".mlog.cur")?.scrollIntoView({ block: "nearest" });
   else if (atBottom || !wasFilled) el.scrollTop = el.scrollHeight;
 }
@@ -1247,6 +1470,7 @@ function initMapView() {
     const inv = svg.getScreenCTM().inverse();
     const p0 = svgPoint(e, inv);
     drag = node ? { id: node.dataset.id, inv, p0, moved: false } : { pan: { ...mapUi.box }, inv, p0, moved: false };
+    svg.classList.toggle("dragging", !node);
     e.preventDefault();
   });
   window.addEventListener("mousemove", (e) => {
@@ -1257,6 +1481,7 @@ function initMapView() {
     if (drag.id) {
       const pos = mapUi.pos.get(drag.id);
       Object.assign(pos, { x: p.x, y: p.y, pinned: true });
+      mapUi.dragNode = true; // 動かしている間は線をまっすぐ引き、放したときに通り道を探す
     } else {
       mapUi.userBox = { ...drag.pan, x: drag.pan.x - (p.x - drag.p0.x), y: drag.pan.y - (p.y - drag.p0.y) };
     }
@@ -1266,8 +1491,12 @@ function initMapView() {
   window.addEventListener("mouseup", () => {
     if (drag && !drag.moved) mapUi.sel = drag.id && mapUi.sel !== drag.id ? drag.id : null; // 画面をクリック: その画面の遷移だけ強調
     drag = null;
+    if (mapUi.dragNode) { mapUi.dragNode = false; mapUi.ver++; }
+    svg.classList.remove("dragging");
     queueRender();
   });
+  // 表示範囲はキャンバスの大きさで決まる
+  window.addEventListener("resize", () => { if (view === "map") { mapUi.drawn = ""; queueRender(); } });
   // 画面にカーソルを置くと、クローラーが撮ったサムネイルを大きく出す
   const tip = $("#thumbtip");
   // サムネイルは knowledge/screens/（git に入れない）にあるので、別の環境で撮ったものは無いことがある
@@ -1292,11 +1521,18 @@ function initMapView() {
   }, true);
   svg.addEventListener("dblclick", (e) => {
     const node = e.target.closest(".node");
-    if (node) { delete mapUi.pos.get(node.dataset.id).pinned; mapUi.ver++; queueRender(); }
+    // 固定を外したら、配置をやり直して元の場所へ戻す
+    if (node && mapUi.pos.get(node.dataset.id)?.pinned) { delete mapUi.pos.get(node.dataset.id).pinned; mapUi.layoutSig = ""; mapUi.ver++; queueRender(); }
   });
   const zoom = (k, p) => {
     const b = mapUi.box;
     p ??= { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+    // 拡大は ZOOM_MAX 倍まで、縮小は全体が収まる大きさの少し先まで（際限なく縮めるとマップを見失う）
+    const { W, H } = canvasSize();
+    const fb = fitBox(mapUi.graph?.nodes ?? []);
+    const widest = Math.max(fb.w, (fb.h * W) / H, W / MIN_FIT) * 1.5;
+    k = Math.min(Math.max(k, W / ZOOM_MAX / b.w), Math.max(widest / b.w, 1));
+    if (k === 1) return;
     mapUi.userBox = { x: p.x - (p.x - b.x) * k, y: p.y - (p.y - b.y) * k, w: b.w * k, h: b.h * k };
     queueRender();
   };
@@ -1316,7 +1552,12 @@ function initMapView() {
   });
   $("#mapsel").addEventListener("click", (e) => { if (e.target.closest("[data-unsel]")) { mapUi.sel = null; queueRender(); } });
   $("#maplive").addEventListener("click", () => { stopPlay(); mapUi.cursor = null; queueRender(); });
-  $("#mapfit").addEventListener("click", () => { mapUi.userBox = null; queueRender(); });
+  // 1 回目: 最初の表示範囲に戻す。そこで全体が見えていなければ、もう 1 回で全体を収める
+  $("#mapfit").addEventListener("click", () => {
+    const whole = toAspect(fitBox(mapUi.graph?.nodes ?? []));
+    mapUi.userBox = !mapUi.userBox && whole.w > mapUi.box.w + 1 ? whole : null;
+    queueRender();
+  });
   $("#mapspeed").addEventListener("change", (e) => { mapUi.speed = Number(e.target.value); if (mapUi.playing) { stopPlay(); togglePlay(); } });
   for (const [id, k] of [["#showcrawl", "showCrawl"], ["#mergenav", "mergeNav"], ["#showtrails", "showTrails"]])
     $(id).addEventListener("change", (e) => { mapUi[k] = e.target.checked; queueRender(); });
@@ -1359,7 +1600,12 @@ async function refreshRuns() {
   const runs = await fetch("/api/runs").then((r) => r.json());
   const sel = $("#runs");
   const prev = sel.value;
-  sel.innerHTML = runs.map((r) => `<option value="${esc(r.id)}">${esc(r.id)}</option>`).join("");
+  // 変わったときだけ作り直す（3 秒ごとに作り直すと、開いている一覧が動く）
+  const ids = runs.map((r) => r.id).join("\n");
+  if (sel._ids !== ids) {
+    sel._ids = ids;
+    sel.innerHTML = runs.map((r) => `<option value="${esc(r.id)}">${esc(r.id)}</option>`).join("");
+  }
   const want = new URLSearchParams(location.search).get("run");
   if (!currentRun) {
     const first = want && runs.some((r) => r.id === want) ? want : runs[0]?.id;
@@ -1370,11 +1616,11 @@ async function refreshRuns() {
   sel.value = currentRun || prev;
 }
 $("#runs").addEventListener("change", (e) => { followLatest = false; open(e.target.value); });
-setInterval(refreshRuns, 3000);
+setInterval(() => refreshRuns().catch(() => {}), 3000);
 setInterval(() => state && state.startedAt && !state.endedAt && renderRunInfo(), 1000);
 reset();
 initMapView();
-refreshRuns();
+refreshRuns().catch(() => {});
 </script>
 </body>
 </html>

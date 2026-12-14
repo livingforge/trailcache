@@ -39,6 +39,13 @@ export const config = {
    * それ以外の外部オリジンへの通信はブロックする
    */
   allowedOrigins: allowedOrigins(),
+  /**
+   * ログインを始める場所（TRAILCACHE_LOGIN_PATH。パスか完全な URL）。未指定なら baseURL のパスを開いて飛ばされた先を探す。
+   * 入口（baseURL）からはログイン画面に行けないアプリ（ポータルと業務の入口が別・ログイン画面だけ別のパス）向け。
+   * seed-login（prepare のログインの seed も）はここを開いて入力し、ログインなしの crawl はここも起点にする。
+   * 別オリジンの URL なら、そのオリジンへの通信も許可する
+   */
+  loginPath: loginPath(),
   model: process.env.TRAILCACHE_MODEL ?? "claude-opus-5-5",
   explorerEffort: (process.env.TRAILCACHE_EXPLORER_EFFORT ?? "medium") as Effort,
   generatorEffort: (process.env.TRAILCACHE_GENERATOR_EFFORT ?? "high") as Effort,
@@ -94,6 +101,11 @@ export function entryPath(): string {
   }
 }
 
+/** ログインを始める場所: 設定（TRAILCACHE_LOGIN_PATH）があればそこ、無ければアプリの入口 */
+export function loginEntry(): string {
+  return config.loginPath ?? entryPath();
+}
+
 /** baseURL のフォルダー（/app/login.jsp → /app/、/app → /app/、パスが無ければ /） */
 export function basePath(): string {
   const p = entryPath().split("?")[0];
@@ -111,18 +123,36 @@ export function setOutDir(root: string): void {
 
 function allowedOrigins(): string[] {
   const raw = process.env.TRAILCACHE_ALLOWED_ORIGINS ?? "";
-  return raw
+  const list = raw
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean)
     .map((s) => new URL(s).origin);
+  // ログインを始める場所が別オリジンなら、そこへの通信も許可する（明示して設定した場所なので）
+  const login = loginPath();
+  if (login && /^https?:/i.test(login) && !list.includes(new URL(login).origin)) list.push(new URL(login).origin);
+  return list;
+}
+
+/** TRAILCACHE_LOGIN_PATH: アプリと同じオリジンならパス＋クエリに、別オリジンなら完全な URL のままにする。未指定は undefined */
+function loginPath(): string | undefined {
+  const raw = (process.env.TRAILCACHE_LOGIN_PATH ?? "").trim();
+  if (!raw) return undefined;
+  if (!/^https?:/i.test(raw)) return raw.startsWith("/") ? raw : `/${raw}`;
+  const u = new URL(raw);
+  // baseURL が未設定・不正なら比べられない（CLI が別に止める）。完全な URL のまま持つ
+  let base = "";
+  try {
+    base = new URL(process.env.BASE_URL ?? "").origin;
+  } catch {}
+  return u.origin === base ? u.pathname + u.search : u.href;
 }
 
 /**
  * サーバーと CLI で知識・生成物の置き場所・許可オリジンが一致しているかの判定に使う（食い違えばサーバーを再起動する）。
  * bin/trailcache.mjs の envKey() と同じ計算
  */
-export const envKey = () => JSON.stringify([path.resolve(knowledgeRoot()), path.resolve(outRoot()), process.env.TRAILCACHE_ALLOWED_ORIGINS ?? "", config.logoutOnEnd, config.exclusiveLogin]);
+export const envKey = () => JSON.stringify([path.resolve(knowledgeRoot()), path.resolve(outRoot()), process.env.TRAILCACHE_ALLOWED_ORIGINS ?? "", config.logoutOnEnd, config.exclusiveLogin, process.env.TRAILCACHE_LOGIN_PATH ?? ""]);
 
 /** 拒否時にサーバ側で既定のフォールバックモデルに切り替える（Claude API のベータ機能） */
 export const FALLBACK_BETA = "server-side-fallback-2026-07-01";

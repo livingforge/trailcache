@@ -30,7 +30,8 @@ import { loadReplayCache, scenarioKey } from "./replay-cache.ts";
 import { replayInSession, replayPrefix, runReplay } from "./replay.ts";
 import { buildPlan, findPrefixTrail, readPlan, renderPlan, renderScenarioPlan, seedForScenario, seedOfUser, wavesOf, writePlan, type Plan, type PlanUser } from "./plan.ts";
 import { renderMarkdown } from "./report.ts";
-import { DECISION_LABEL, DECISIONS, generationBlockedReason, readReview, writeReview, type Decision, type ReviewEntry } from "./review.ts";
+import { addNote, DECISION_LABEL, DECISIONS, generationBlockedReason, readNotes, readReview, writeReview, type Decision, type ReviewEntry } from "./review.ts";
+import { destinationChoices, renderChoices } from "./destinations.ts";
 import { FinishShape, ScenarioSchema, type ExplorationReport, type FinishInput, type Scenario } from "./schema.ts";
 import { deleteSeed, getSeed, listSeeds, saveSeed, SEED_NAME, seedCallCode, type Seed } from "./seeds.ts";
 import { loginKey } from "./login-lock.ts";
@@ -146,6 +147,7 @@ const schemas: Record<string, z.ZodType> = {
     all: z.boolean().optional(),
     nav: z.boolean().optional(),
   }),
+  note: z.object({ ...Ids, text: z.string().optional() }),
   review: z.object({
     run_id: z.string(),
     scenario_id: z.string().optional(),
@@ -278,6 +280,8 @@ export class TrailcacheService {
           return ok(renderFlowMap({ focus: args.focus, depth: args.depth, all: args.all, nav: args.nav }));
         case "review":
           return this.review(args as Parameters<TrailcacheService["review"]>[0]);
+        case "note":
+          return this.note(args.run_id, args.scenario_id, args.text);
         default:
           return await this.browserTool(cmd, args);
       }
@@ -547,8 +551,40 @@ export class TrailcacheService {
         return ok(out.join("\n"));
       }
     }
+    const choices = this.renderDestinationChoices(run, need);
+    if (choices) out.push(``, choices);
     out.push(``, this.renderOrder(run, plan));
     return ok(out.join("\n"));
+  }
+
+  /**
+   * 行き先の候補が複数ある手順（画面マップからの推定）を、探索が要るシナリオについて並べる。
+   * 親が探索の前に利用者に確かめ、答えを note で記録する（補足を記録済みのシナリオは出さない）
+   */
+  private renderDestinationChoices(run: Run, need: string[]): string {
+    const noted = readNotes(run.dir);
+    const blocks = run.scenarios
+      .filter((s) => need.includes(s.id) && !noted[s.id]?.length)
+      .map((s) => renderChoices(destinationChoices(s), s.id))
+      .filter(Boolean);
+    if (!blocks.length) return "";
+    return (
+      `## 行き先の候補が複数ある手順（画面マップからの推定。探索の前に確認）\n${blocks.join("\n")}\n` +
+      `→ 仕様の文面から 1 つに決まるものは、そのままでよい。決まらないものだけ、探索担当を起動する前に利用者に確認し、答えを記録する:\n` +
+      `  ${CLI} note <SID>@${run.id} "手順N の「…」は「…」（→ 行き先）を指す"（begin で探索担当に渡る）`
+    );
+  }
+
+  /** 利用者からの補足を記録する（begin の「利用者からの補足」に載る） */
+  private note(runId: string, sid: string, text?: string): CmdResult {
+    const run = this.getRun(runId);
+    if (!run.scenarios.some((s) => s.id === sid)) return fail(`シナリオが見つかりません: ${sid}`);
+    if (!text?.trim()) {
+      const have = readNotes(run.dir)[sid] ?? [];
+      return ok(have.length ? have.map((n) => `- ${n}`).join("\n") : `${sid} の補足はありません（${CLI} note ${sid}@${runId} "…" で記録）`);
+    }
+    const all = addNote(run.dir, sid, text.trim());
+    return ok(`recorded: ${sid} の補足 ${all.length} 件（begin で探索担当に渡ります）`);
   }
 
   /**
@@ -723,6 +759,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
         prefixText,
         b.commons,
         b.review,
+        b.choices,
         b.context,
         b.origins,
         b.seeds,

@@ -25,7 +25,7 @@ trailcache check    <SID>@<RUN> <kind> [<locator>] [--value V] [--within "<locat
              #       download_name / download_contains（--value: 直前のダウンロードのファイル名 / 中身に含まれる文字列）
              # --not: 否定（含まれない・一致しない）。contains_text / has_text / has_value / url_contains / title_contains / download_* で使える
 trailcache snapshot <SID>@<RUN> [<locator>] [--frame "<locator>"]   # locator で範囲を絞る（省略時 body。iframe の中も載る）
-trailcache probe    <SID>@<RUN> <locator> [--frame "<locator>"]     # 一致件数と候補を見る（操作しない）
+trailcache probe    <SID>@<RUN> <locator> [--frame "<locator>"]     # 一致件数と候補を見る（操作しない。全フレームを横断して探す）
 trailcache tab      <SID>@<RUN> [<page>] [--close]                 # ページ（タブ・ウィンドウ）の一覧 / <page> に切り替え / --close で閉じる
 trailcache undo     <SID>@<RUN> [N]                                # 直近 N 件（既定1）の記録を外す。誤操作をテストに残さない
 trailcache resume-replay <SID>@<RUN> [SKIP]                        # リプレイの引き継ぎ中: 失敗した操作の代わりが成功したら、前回の残りの操作を LLM なしで再生
@@ -86,7 +86,7 @@ trailcache check    <SID>@<RUN> <kind> [<locator>] [--value V] [--within "<locat
              # --not: 否定（含まれない・一致しない）。contains_text / has_text / has_value / url_contains / title_contains / download_* で使える
 trailcache nav      <SID>@<RUN> back|forward|reload --step N       # ブラウザの戻る・進む・再読み込み（画面の中の「戻る」ボタンは act click）
 trailcache tab      <SID>@<RUN> [<page>] [--close]                 # ページ（タブ・ウィンドウ）の一覧 / 切り替え / クローズ
-trailcache probe    <SID>@<RUN> <locator>                          # 一致件数と候補を見る（操作しない）
+trailcache probe    <SID>@<RUN> <locator>                          # 一致件数と候補を見る（操作しない。全フレームを横断して探す）
 trailcache snapshot <SID>@<RUN> [<locator>]                        # 範囲を絞って画面を見る
 trailcache undo     <SID>@<RUN> [N]                                # 直近 N 件の記録を外す
 trailcache resume-replay <SID>@<RUN> [SKIP]                        # 前回の残りを再生（SKIP: 自分で済ませた「前回の残り」の件数。失敗した操作の代わりは数えない）
@@ -138,6 +138,8 @@ trailcache plan   <RUN> [--users -]           # LLM なし: 共通操作の計�
                                        #   [{"name":"sato","user":"sato@example.com","password":"…","labels":["佐藤"],"covers":"佐藤でログイン済み"}]
 trailcache prepare <RUN>                      # LLM なし: 探索の前に機械で済むことをまとめて行う
                                        #   仕分け（triage）→ リプレイ（replay）→ テストユーザーごとのログインの seed（seed-login）→ 画面マップ（crawl）→ 探索の順番
+                                       # 画面マップができると、行き先の候補が複数ある手順（似た名前のリンクが同じ画面・フレームに並び、行き先が違う）を出す。
+                                       #   仕様から決まらないものは、探索の前に利用者に確認して note で記録する
                                        # 機械で決められない所（推定でログインできない利用者 LOGIN-<name>・未分類のボタン MAP）だけ探索担当に任せる案内が出る。
                                        # 済んだらもう一度 prepare を実行すると続きから進む（triage 以下は個別のコマンドとしても使える）
 # 時間のかかるコマンド（prepare / auto-gen / triage / replay / crawl / test-all）は 90 秒で応答を区切る:
@@ -174,12 +176,18 @@ trailcache seed-login <name> --user <id> --password <pw> [--covers "佐藤でロ
                                        #   ふつうは TRAILCACHE_LOGOUT=1 と一緒に使う。生成テストの実行（test・test-all）は別プロセスなので、探索と同時に走らせない
                                        # LLM なし: ログイン画面の利用者名・パスワード欄とログインボタンを推定して操作し、ログイン済みの seed を作る
                                        # ログイン画面は --path（既定は baseURL のパス。http://host/app/ なら /app/）を開いて飛ばされた先。別ドメインの IdP なら TRAILCACHE_ALLOWED_ORIGINS に足す
+                                       # ログインを始める場所が入口（baseURL）と違うアプリでは、TRAILCACHE_LOGIN_PATH（設定ファイルの loginPath。パスか完全な URL）に書く:
+                                       #   seed-login と prepare のログインの seed はそこを開いて入力し（--path が優先）、ログインなしの crawl はそこも起点にする。
+                                       #   別オリジンの URL なら、そのオリジンへの通信も許可される
                                        # 推定できないときは、--run があればその run にログインの仕事 LOGIN-<name> を用意する
                                        #   （trailcache-explorer を「LOGIN-<name>@<RUN> を探索してください。」で起動。begin にやり方が出る）。
                                        #   探索担当が save-seed して finish すると、サーバーが新しいブラウザで seed を再生して確かめる
                                        #   （ログインできなければ seed を残さない）。--run が無ければ失敗を返す
 trailcache crawl  [--run <RUN>] [--seed sato,suzuki] [--start /products] [--max 20] [--no-probe] [--no-access]
                                        # 開始位置（--start）の既定は baseURL のパス（http://host/app/ なら /app/。サーバーの直下 / ではない）
+                                       # --seed を付けた crawl は、seed の再生が終わった画面（ログイン後の画面）から始め、入口はその次にたどる
+                                       #   （入口がログイン画面そのもののアプリ・ログインすると業務の画面が別の場所で開くアプリでも、ログイン後の画面が起点になる）
+                                       # フレームで組んだ画面は、中のページも（入れ子のフレームも）画面としてたどる
                                        # ログイン後の画面を URL で直接開くとログインが切れる・ウィンドウが閉じるアプリ（画面を離れるとセッションを切る処理がある）では、
                                        #   気付いた時点でログインし直し、seed の再生が終わった画面からリンク・ボタンを押してたどる（LLM なし。画面マップの leaveGuard に覚え、
                                        #   次からは最初からそうする。押して行けない画面はたどれない。--start と、ほかの利用者の画面を開けるかの確認は使えない）
@@ -207,6 +215,8 @@ trailcache map [<SID>@<RUN>] [--focus /cart] [--depth 1] [--all] [--nav]
                                        # <SID>@<RUN>: そのシナリオが通った画面の順路 / --focus: その画面から --depth 本以内だけ
                                        # --all: クローラーが見つけただけの遷移も点線で / --nav: 共通ナビも画面ごとの線にする
 trailcache report <RUN>                       # 実現可能性レポート（report.md）を書き出し要約を表示
+trailcache note   <SID>@<RUN> "補足"          # 探索の前に利用者に確かめたこと（行き先の候補が複数ある手順でどれを指すか、など）を記録する。
+                                       # begin の「利用者からの補足」で探索担当に渡る（レビューと違い、生成してよいかには関わらない）。補足を省くと一覧
 trailcache review <RUN>                       # レビュー結果の一覧（ダッシュボードでの承認・回答・コメント）
 trailcache review <SID>@<RUN> approve|reexplore|exclude [--notes "..."]   # チャットで受けた判断を記録する
 trailcache status <RUN>                       # シナリオごとの探索・レビュー・生成状況

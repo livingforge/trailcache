@@ -97,7 +97,7 @@ export function init({ root, pkgRoot, argv, CONFIG_FILE, cli }) {
     const baseURL = flag(argv, "--base-url");
     const configFile = path.join(root, CONFIG_FILE);
     if (!fs.existsSync(configFile)) {
-      write(CONFIG_FILE, JSON.stringify({ baseURL: baseURL ?? "", allowedOrigins: [], source: [] }, null, 2) + "\n");
+      write(CONFIG_FILE, JSON.stringify({ baseURL: baseURL ?? "", loginPath: "", allowedOrigins: [], source: [] }, null, 2) + "\n");
     } else if (baseURL) {
       const c = JSON.parse(fs.readFileSync(configFile, "utf8"));
       write(CONFIG_FILE, JSON.stringify({ ...c, baseURL }, null, 2) + "\n");

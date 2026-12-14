@@ -56,6 +56,7 @@ function loadConfig() {
   }
   const map = {
     baseURL: "BASE_URL",
+    loginPath: "TRAILCACHE_LOGIN_PATH",
     allowedOrigins: "TRAILCACHE_ALLOWED_ORIGINS",
     source: "TRAILCACHE_SOURCE",
     knowledgeDir: "TRAILCACHE_KNOWLEDGE_DIR",
@@ -429,6 +430,7 @@ const envKey = () => {
     // 終わりにログアウトするか・同じ利用者を同時に 1 つに絞るか（サーバーが起動時に読むので、変えたら再起動する）
     process.env.TRAILCACHE_LOGOUT === "1",
     process.env.TRAILCACHE_EXCLUSIVE_LOGIN === "1",
+    process.env.TRAILCACHE_LOGIN_PATH ?? "",
   ]);
 };
 
@@ -643,6 +645,10 @@ async function main() {
         ...(flags.all ? { all: true } : {}),
         ...(flags.nav ? { nav: true } : {}),
       });
+      break;
+    case "note":
+      // note <SID>@<RUN> "利用者に確かめたこと" … 記録（begin で探索担当に渡る）/ note <SID>@<RUN> … 一覧
+      result = await send("note", { ...parseTarget(positional[0]), text: positional.slice(1).join(" ") || flags.notes });
       break;
     case "review": {
       // review <RUN> … 一覧 / review <SID>@<RUN> approve|reexplore|exclude [--notes "..."] … 記録

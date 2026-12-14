@@ -709,7 +709,7 @@ export class BrowserSession {
     const shot = await this.shot("goto");
     this.record({ specStep: input.step, intent: input.intent, kind: "goto", code: composeCode(parts), screenshot: shot, from, ...stepMeta(pv, fx) }, undefined, parts);
     const snap = await this.ariaPage();
-    return { ok: true, text: `url: ${this.urlPath()}\ntitle: ${await this.page.title()}${effectsText(fx, this)}\npage:\n${truncate(forBudget(snap), 2500)}${await scrollNote(this.page)}` };
+    return { ok: true, text: `url: ${this.urlPath()}\ntitle: ${await this.page.title()}${effectsText(fx, this)}\npage:\n${truncate(forBudget(snap, 2500), 2500)}${await scrollNote(this.page)}` };
   }
 
   /** ブラウザの「戻る」「進む」「再読み込み」。画面の中の要素を使わない移動なので、記録の種類は goto と同じ */
@@ -768,14 +768,21 @@ export class BrowserSession {
     const file = path.join(this.opts.runDir, "snapshots", this.opts.scenarioId, `${String(++this.shotSeq).padStart(3, "0")}.yml`);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, snap);
-    return { ok: true, text: `${this.pageHeader()}url: ${this.urlPath()}\n${truncate(input.scope ? snap : forBudget(snap), 5000)}${await scrollNote(this.page)}` };
+    return { ok: true, text: `${this.pageHeader()}url: ${this.urlPath()}\n${truncate(input.scope ? snap : forBudget(snap, 5000), 5000)}${await scrollNote(this.page)}` };
   }
 
   private async probe(input: z.infer<typeof ProbeInput>): Promise<ToolOutcome> {
     const spec = input.target as LocatorSpec;
     const loc = toLocator(this.page, spec);
     const count = await loc.count();
-    return { ok: count > 0, text: `${this.pageHeader()}locator: ${toCode(spec, this.pageVar)}\ncount: ${count}\n${count === 0 ? await this.nearMisses(spec) : ""}${await this.candidates(loc, count)}${count === 0 ? await scrollNote(this.page) : ""}` };
+    // フレームで組んだ画面では、ほかのフレームの一致も 1 回で返す（0 件のときは nearMisses が同じ一覧を含む）
+    const elsewhere = count === 0 ? { total: 0, text: await this.nearMisses(spec) } : await this.frameHits(spec);
+    const cands = await this.candidates(loc, count);
+    const found = count > 0 || /^(?:ほかのフレーム|フレームの中)の一致/m.test(elsewhere.text);
+    return {
+      ok: found,
+      text: `${this.pageHeader()}locator: ${toCode(spec, this.pageVar)}\ncount: ${count}\n${count === 0 ? elsewhere.text : ""}${cands}${count > 0 && elsewhere.text ? `\n${elsewhere.text}` : ""}${found ? "" : await scrollNote(this.page)}`,
+    };
   }
 
   private async act(input: z.infer<typeof ActInput>): Promise<ToolOutcome> {
@@ -813,6 +820,8 @@ export class BrowserSession {
       this.failedAttempts++;
       const hint = count === 0 ? "一致する要素がありません。snapshot で確認してください（iframe の中なら frame を指定）。" : "複数一致。within / exact / name で一意に絞り込んでください。";
       const near = count === 0 ? await this.nearMisses(spec) : "";
+      if (/^(?:ほかのフレーム|フレームの中)の一致/m.test(near))
+        return { ok: false, text: `not executed: ${locCode} は 0 件一致。この指定では当たりませんが、別のフレームに一致があります。下の一覧から選び、--frame を合わせて指定してください。\n${near}${await scrollNote(this.page)}` };
       return { ok: false, text: `not executed: ${locCode} は ${count} 件一致。${hint}\n${near}${await this.candidates(loc, count)}${count === 0 ? await scrollNote(this.page) : ""}` };
     }
     const actedOn = this.page;
@@ -1456,15 +1465,19 @@ export class BrowserSession {
     }
     const notes = layerNotes(layers);
     if (notes.length) snap += `\n${notes.join("\n")}`;
-    const frames = await this.frameSections(page.mainFrame(), undefined, 0);
+    const frames = await this.frameSections(page);
     if (frames.length) snap += `\n${frames.join("\n")}`;
     this.lastAria.set(page, snap);
     return snap;
   }
 
-  private async frameSections(parent: Frame, parentSpec: LocatorSpec | undefined, depth: number): Promise<string[]> {
+  /**
+   * 画面の中のフレーム（iframe・frameset の frame）を、外側から順に並べる（入れ子は 3 段まで。--frame で指定できるのは 2 段まで）。
+   * スナップショットのフレームごとの見出しと、フレームを横断した候補の一覧（frameHits）で使う
+   */
+  private async frameList(parent: Frame, parentSpec?: LocatorSpec, depth = 0): Promise<FrameInfo[]> {
     if (depth >= 3) return [];
-    const out: string[] = [];
+    const out: FrameInfo[] = [];
     const siblings = parent.childFrames();
     for (const [i, child] of siblings.entries()) {
       const attrs = await child
@@ -1496,19 +1509,67 @@ export class BrowserSession {
         origin = new URL(url).origin;
       } catch {}
       const blocked = /^https?:/.test(origin) && origin !== new URL(this.opts.baseURL).origin && !config.allowedOrigins.includes(origin);
-      const body = blocked ? "" : await child.locator("body").ariaSnapshot({ timeout: 3_000 }).catch(() => "");
-      // 入れ子は外側から " >> " でつなぐ（CLI の --frame がそのまま受け付ける形）
-      const how = parentSpec?.frame
-        ? "3 段目の入れ子の iframe（--frame では指定できません）"
-        : parentSpec
-          ? `入れ子の iframe。--frame "${toCli(parentSpec)} >> ${toCli(base)}"`
-          : `--frame "${toCli(base)}"`;
-      out.push(`- ${FRAME_HEAD} [${how}] (${url}):`);
-      if (blocked) out.push(`  （通信をブロックしたオリジン ${origin} のため中身なし。TRAILCACHE_ALLOWED_ORIGINS で許可できる）`);
-      else out.push(...(body ? body.split("\n").map((l) => `  ${l}`) : ["  （空）"]));
-      out.push(...(await this.frameSections(child, spec, depth + 1)));
+      // 入れ子は外側から " >> " でつなぐ（CLI の --frame がそのまま受け付ける形）。3 段目は指定できない
+      const cli = parentSpec?.frame ? undefined : parentSpec ? `${toCli(parentSpec)} >> ${toCli(base)}` : toCli(base);
+      out.push({ frame: child, spec, cli, nested: !!parentSpec, url, origin, blocked });
+      out.push(...(await this.frameList(child, spec, depth + 1)));
     }
     return out;
+  }
+
+  private async frameSections(page: Page): Promise<string[]> {
+    const out: string[] = [];
+    for (const f of await this.frameList(page.mainFrame())) {
+      const body = f.blocked ? "" : await f.frame.locator("body").ariaSnapshot({ timeout: 3_000 }).catch(() => "");
+      const how = !f.cli ? "3 段目の入れ子の iframe（--frame では指定できません）" : f.nested ? `入れ子の iframe。--frame "${f.cli}"` : `--frame "${f.cli}"`;
+      out.push(`- ${FRAME_HEAD} [${how}] (${f.url}):`);
+      if (f.blocked) out.push(`  （通信をブロックしたオリジン ${f.origin} のため中身なし。TRAILCACHE_ALLOWED_ORIGINS で許可できる）`);
+      else out.push(...(body ? body.split("\n").map((l) => `  ${l}`) : ["  （空）"]));
+    }
+    return out;
+  }
+
+  /**
+   * フレームを横断した候補の一覧: 指定したロケーター（--frame を除く）が、ほかのフレーム（と、フレームの外）で何件当たるかと、その中身。
+   * フレームで組んだ画面では、同じ名前・似た名前のリンクがメニューのフレームと本文のフレームの両方にあり、
+   * フレームごとに probe しないと候補がそろわない。1 回でそろえて、どのフレームのどれを使うかを選べるようにする。
+   * 自動では置き換えない（記録するコードは、探索担当が確かめた指定だけにする）
+   */
+  private async frameHits(spec: LocatorSpec): Promise<{ total: number; text: string }> {
+    const frames = (await this.frameList(this.page.mainFrame())).filter((f) => f.cli && !f.blocked);
+    if (!frames.length) return { total: 0, text: "" };
+    const { frame: own, ...bare } = spec;
+    const ownCli = own ? JSON.stringify(own) : "";
+    const rows: string[] = [];
+    let total = 0;
+    let places = 0;
+    const add = async (where: string, loc: Locator) => {
+      const n = await loc.count().catch(() => 0);
+      if (!n) return;
+      total += n;
+      places++;
+      rows.push(`- ${where}: ${n} 件`);
+      for (let i = 0; i < Math.min(n, FRAME_HIT_CANDIDATES); i++) rows.push(`  候補[${i}]: ${truncate((await this.aria(loc.nth(i))).replace(/\n\s*/g, " | "), 160)}`);
+      if (n > FRAME_HIT_CANDIDATES) rows.push(`  ...ほか ${n - FRAME_HIT_CANDIDATES} 件`);
+    };
+    // フレームを指定して探したときは、フレームの外（最上位の文書）も見る
+    if (own) await add("フレームの外（--frame なし）", toLocator(this.page, bare));
+    for (const f of frames) {
+      if (ownCli && JSON.stringify(f.spec) === ownCli) continue;
+      await add(`--frame "${f.cli}" (${this.frameUrl(f.url)})`, toLocator(this.page, { ...bare, frame: f.spec }));
+    }
+    if (!rows.length) return { total: 0, text: "" };
+    return { total, text: `${own ? "ほかのフレームの一致" : "フレームの中の一致"}（${places} か所・計 ${total} 件。使うものに合わせて --frame を付ける。自動では選ばない）:\n${rows.join("\n")}\n` };
+  }
+
+  /** フレームの URL の短い書き方（アプリ内はパス＋クエリ） */
+  private frameUrl(url: string): string {
+    try {
+      const u = new URL(url);
+      return u.origin === new URL(this.opts.baseURL).origin ? u.pathname + u.search : url;
+    } catch {
+      return url;
+    }
   }
 
   /**
@@ -1518,10 +1579,12 @@ export class BrowserSession {
    * 自動では置き換えない（記録するコードは、探索担当が確かめた指定だけにする）
    */
   private async nearMisses(spec: LocatorSpec): Promise<string> {
+    // そのままの指定で、ほかのフレーム（フレームの外）に当たるもの。当たるなら、名前の近い要素からフレームの中のそのままの一致は外す（二重に出さない）
+    const inFrames = await this.frameHits(spec);
     const wanted = spec.by === "role" ? spec.name : ["text", "label", "placeholder", "title"].includes(spec.by) ? spec.value : undefined;
-    if (!wanted || !looseKey(wanted)) return "";
+    if (!wanted || !looseKey(wanted)) return inFrames.text;
     const key = looseKey(wanted);
-    const out: string[] = [];
+    const out: string[] = inFrames.text ? [inFrames.text.trimEnd()] : [];
     const snap = await this.ariaPage();
     let frame = "";
     const seen = new Set<string>();
@@ -1532,7 +1595,7 @@ export class BrowserSession {
       if (!m) continue;
       const name = m[2].replace(/\\(.)/g, "$1");
       // 表記をそろえれば一致するのに、そのままでは一致しない名前だけ（そのままで一致するなら、別の理由で 0 件）
-      if (!looseKey(name).includes(key) || (name.toLowerCase().includes(wanted.toLowerCase()) && !frame)) continue;
+      if (!looseKey(name).includes(key) || (name.toLowerCase().includes(wanted.toLowerCase()) && (!frame || inFrames.total > 0))) continue;
       const id = `${m[1]}|${name}|${frame}`;
       if (!seen.has(id)) hits.push({ role: m[1], name, frame });
       seen.add(id);
@@ -1766,6 +1829,19 @@ const NAV_LABEL = { back: "ブラウザの「戻る」", forward: "ブラウザ�
 
 const SNAP_FAILED = "（画面全体の取得が 3 秒で終わらなかった。要素がとても多い画面です。snapshot に範囲（例: role=dialog、form、特定の行）を指定するか、probe で探す）";
 const SNAP_MAIN_ONLY = "（画面全体の取得が 3 秒で終わらなかったので、main だけを載せる。ヘッダー・メニューは省略）";
+/** フレームを横断した候補の一覧で、フレームごとに中身を出す件数 */
+const FRAME_HIT_CANDIDATES = 3;
+interface FrameInfo {
+  frame: Frame;
+  /** フレームの要素の指定（入れ子なら frame に外側） */
+  spec: LocatorSpec;
+  /** CLI の --frame に書く形。3 段目の入れ子は指定できないので undefined */
+  cli?: string;
+  nested: boolean;
+  url: string;
+  origin: string;
+  blocked: boolean;
+}
 const SNAP_FRAMESET = "（frameset の画面。中身は下の各 frame の中にある。要素は --frame を付けて指定する）";
 /** スナップショットの中の、iframe・frame ごとの見出し */
 const FRAME_HEAD = "iframe の中";
@@ -1883,9 +1959,11 @@ const LAYER_HIDDEN = '（画面に見えているが aria-hidden="true" の部�
 
 /**
  * 上限で切る前に並べ替える: 開いているダイアログ → main → そのほか。長いナビゲーション（リンクの多いメニュー）は 1 行にまとめる。
- * 先頭から切ると、ヘッダーとメニューで上限を使い切り、本文が届かない
+ * 先頭から切ると、ヘッダーとメニューで上限を使い切り、本文が届かない。
+ * max（この後で切る上限）を渡すと、全体が収まらないときにフレーム（iframe・frame）ごとの中身を上限の取り分までにする:
+ * フレームで組んだ画面では、前のフレーム（メニュー）だけで上限を使い切り、後ろのフレーム（本文）が丸ごと届かない
  */
-export function forBudget(snap: string): string {
+export function forBudget(snap: string, max?: number): string {
   const blocks: string[][] = [];
   for (const line of snap.split("\n")) {
     if (/^\S/.test(line) || !blocks.length) blocks.push([line]);
@@ -1898,8 +1976,23 @@ export function forBudget(snap: string): string {
     const links = b.filter((l) => /^\s*- link\b/.test(l)).length;
     return `${b[0].replace(/:$/, "")}（リンク ${links} 件。長いので省略。必要なら snapshot role=navigation で見る）`;
   };
+  const isFrame = (b: string[]) => b[0].startsWith(`- ${FRAME_HEAD} [`);
+  const frames = blocks.filter(isFrame).length;
+  const share = max && frames && snap.length > max ? Math.max(400, Math.floor((max * 0.7) / frames)) : 0;
+  const cap = (b: string[]) => {
+    if (!share || !isFrame(b) || b.join("\n").length <= share) return b;
+    const kept = [b[0]];
+    let size = b[0].length;
+    for (const line of b.slice(1)) {
+      if (size + line.length + 1 > share) break;
+      kept.push(line);
+      size += line.length + 1;
+    }
+    const how = b[0].match(/\[(?:入れ子の iframe。)?(--frame ".*?")\] \(/)?.[1];
+    return [...kept, `  …（このフレームの続き ${b.length - kept.length} 行は省略。${how ? `snapshot ${how} で全部見る` : "範囲を絞った snapshot で見る"}）`];
+  };
   return blocks
-    .map((b, i) => ({ b, i, r: rank(b) }))
+    .map((b, i) => ({ b: cap(b), i, r: rank(b) }))
     .sort((x, y) => x.r - y.r || x.i - y.i)
     .map(({ b }) => fold(b))
     .join("\n");

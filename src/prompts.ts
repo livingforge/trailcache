@@ -1,4 +1,4 @@
-import { CLI, entryPath } from "./config.ts";
+import { CLI, loginEntry } from "./config.ts";
 /**
  * Explorer / Generator のルール。
  * API 直結モード（src/explorer.ts, src/generator.ts）と、Claude Code などのサブエージェントモード（CLI の begin /
@@ -72,6 +72,11 @@ ${PAGES_DIALOGS_FRAMES}
 - 書かれた ID・パスワードでログインできなければ、別の値を試さずに blocked にし、試した ID（パスワードは書かない）と画面の表示を note に書く
 - 誤った入力でエラーになることを確かめる手順（「誤ったパスワードを入力する」など）は別。その手順の入力としてなら、仕様に無い値を使ってよい
 
+## 行き先の候補が複数あるとき
+- 手順の指すリンク・画面の候補が複数あり行き先が違うときは、仕様の文面と「利用者からの補足」から決まるものを使う。
+  決まらなければ 1 つずつ開いて回らず、その時点で ambiguous で finish し、--question に候補と行き先を並べる
+- フレームのある画面では、フレームごとに probe しない。--frame なしの probe 1 回で全フレームの一致と --frame の指定が返る（act が 0 件のときも）
+
 ## トークン節約
 - act の結果には画面の差分（+追加 / -削除）だけが返る。画面全体が必要なときだけ snapshot を使い、できるだけ scope で範囲を絞る
 - 当て推量で何度も試さない。画面を確認して2〜3通り試しても見つからない機能は「存在しない」と判断してよい
@@ -131,10 +136,10 @@ export function loginTaskRules(t: { ref: string; name: string; user: string; pas
 - 利用者: ${t.user}
 - パスワード: ${t.password}
 - 作る seed: ${t.name}（満たす前提: ${t.covers}）
-- 推定で開いた入口: ${t.path ?? entryPath()}（未ログインで開くとログイン画面に移るはずの場所。違うかもしれません。トップ画面のログインへのリンクなども見てください）
+- 推定で開いた入口: ${t.path ?? loginEntry()}（未ログインで開くとログイン画面に移るはずの場所。違うかもしれません。トップ画面のログインへのリンクなども見てください）
 
 ## 進め方（コマンドには毎回 ${t.ref} を指定。操作・検証はすべて --step 0）
-1. goto でアプリの入口（${t.path ?? entryPath()}）を開き、ログイン画面に移ったら snapshot で入力欄とボタンを確かめる。
+1. goto でアプリの入口（${t.path ?? loginEntry()}）を開き、ログイン画面に移ったら snapshot で入力欄とボタンを確かめる。
    移った先の URL（/auth/…/login.jsp;jsessionid=…、別ドメインの IdP の …?state=… など）を直接 goto しない: 毎回変わる値が入っていて、seed を再生すると開けない
 2. 利用者名とパスワードを入力してログインする。利用者名 → 次へ → パスワード の2段階や、ログイン方法の選択がある画面もある
 3. ログインできたことを check で確かめる（ログイン後の画面の見出し、利用者名・ログアウトの表示など）

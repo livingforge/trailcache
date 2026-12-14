@@ -139,17 +139,21 @@ async function captureScreen(p: Page): Promise<CrawlRecord | undefined> {
 
 /**
  * ページの iframe（フレームで組んだ画面の frame も）に表示しているアプリの画面。name は iframe の title・name・id。
- * 中の画面はページの URL に現れないので、そのままでは画面マップに入らない（図に画面も画像も出ない）。中のページも画面としてたどる
+ * 中の画面はページの URL に現れないので、そのままでは画面マップに入らない（図に画面も画像も出ない）。中のページも画面としてたどる。
+ * 入れ子のフレーム（frameset の中の frameset、iframe の中の iframe）も、中のページごとに拾う
  */
-async function innerScreens(page: Page): Promise<{ url: string; name: string; frame: Frame }[]> {
-  const out: { url: string; name: string; frame: Frame }[] = [];
+async function innerScreens(page: Page): Promise<{ url: string; name: string; target: string; frame: Frame }[]> {
+  const out: { url: string; name: string; target: string; frame: Frame }[] = [];
+  const seen = new Set<string>();
   for (const f of page.frames()) {
-    if (f.parentFrame() !== page.mainFrame() || !isAppUrl(f.url())) continue;
+    if (f === page.mainFrame() || !isAppUrl(f.url()) || seen.has(screenKey(f.url()))) continue;
+    seen.add(screenKey(f.url()));
     const name = await f
       .frameElement()
       .then((el) => el.evaluate((e) => ((x: Element) => x.getAttribute("title") || x.getAttribute("name") || x.id || "")(e as unknown as Element)))
       .catch(() => "");
-    out.push({ url: screenKey(f.url()), name, frame: f });
+    // target: リンクの target に書かれる名前（フレームの name 属性）
+    out.push({ url: screenKey(f.url()), name, target: f.name(), frame: f });
   }
   return out;
 }
@@ -287,16 +291,20 @@ export function parseAria(snapshot: string): {
 /** 記録の ID（EX-1002, TR_3002, ORD12345）。行の名前を短くするときに使う */
 const RECORD_ID = /\b[A-Za-z]{1,6}[-_]?\d{3,}\b/g;
 
-/** 新しいタブ・ウィンドウで開くリンク（target が _self・_parent・_top 以外）の行き先（絶対 URL） */
-async function newTabHrefs(page: Page): Promise<Set<string>> {
-  const hrefs = await page
+/**
+ * 新しいタブ・ウィンドウで開くリンク（target が _self・_parent・_top 以外）の行き先（絶対 URL）。
+ * frameNames: この crawl で見たフレームの名前。フレームで組んだ画面のメニュー（target="body" など）は、
+ * 隣のフレームに開くリンクで、新しいタブではない（中のページを単独で開いていると、フレームが無いので区別できない）
+ */
+async function newTabHrefs(page: Page, frameNames: Set<string>): Promise<Set<string>> {
+  const links = await page
     .evaluate(() =>
       [...document.querySelectorAll<HTMLAnchorElement>("a[href][target]")]
         .filter((a) => a.target && !["_self", "_parent", "_top"].includes(a.target.toLowerCase()))
-        .map((a) => a.href),
+        .map((a) => ({ href: a.href, target: a.target })),
     )
-    .catch(() => [] as string[]);
-  return new Set(hrefs);
+    .catch(() => [] as { href: string; target: string }[]);
+  return new Set(links.filter((l) => !frameNames.has(l.target)).map((l) => l.href));
 }
 
 /**
@@ -436,8 +444,14 @@ async function crawlOne(
    * （画面を離れるときにセッションを切る処理がある）。seed のときだけ。気付いたら画面マップに覚え、次からは最初からこうする
    */
   let byClick = !!opts.seed && !!loadScreenMap().leaveGuard;
-  /** 次の画面は、移動せずに今開いている画面（seed の再生が終わった画面）を読む */
-  let startHere = byClick;
+  /**
+   * 次の画面は、移動せずに今開いている画面（seed の再生が終わった画面）を読む。
+   * seed でログインした crawl は、いつもログイン後の画面から始める: 入口（baseURL のパス）がログイン画面そのもののアプリや、
+   * ログインすると業務の画面が別の場所・別ウィンドウで開くアプリでは、入口を開き直してもログイン後の画面に着かない。
+   * 入口はその次にたどる（--start を指定したときは、指定した場所から）
+   */
+  const landedOnApp = () => !session.page.isClosed() && isAppUrl(session.page.url());
+  let startHere = byClick || (!!opts.seed && !opts.start && landedOnApp());
   /** 画面 → 押すと移れる画面（この crawl で見たリンク・押したボタン）。リンクを押してたどる道順に使う */
   const edges = new Map<string, Edge[]>();
   const addEdge = (from: string, e: Edge) => {
@@ -560,6 +574,8 @@ async function crawlOne(
   };
   /** 開くと別の画面に移ったリンク先（この利用者では開けない画面の候補。crawl の最後に記録する） */
   const redirects: { pattern: string; access: Omit<ScreenAccess, "at"> }[] = [];
+  /** この crawl で見たフレームの名前（リンクの target がこれなら、新しいタブではなく隣のフレームに開く） */
+  const frameNames = new Set<string>();
   const notes: string[] = [];
   const probes: ProbeStats = { pressed: 0, navigated: 0, opened: 0, revealed: 0 };
   /** ログインが失われてログインし直した回数と、そのきっかけになった画面（同じ画面でまた失われたら飛ばす） */
@@ -573,13 +589,17 @@ async function crawlOne(
     // 開始位置の既定は baseURL のパス（/app/ の下で動くアプリで、サーバーの直下 / をたどらない）
     const entry = opts.start ?? entryPath();
     const queue: { path: string; from?: string }[] = [{ path: entry }];
+    // 最初の 1 件は seed の再生が終わった画面に読み替えるので、入口はその次に並べる（同じ画面なら飛ばされる）
+    if (startHere && !byClick) queue.push({ path: entry });
+    // ログインなしの crawl: 設定したログインの場所（TRAILCACHE_LOGIN_PATH）も起点にする（入口からリンクで行けないログイン画面を画面マップに入れる）
+    if (!opts.seed && !opts.start && config.loginPath && urlPattern(config.loginPath) !== urlPattern(entry)) queue.push({ path: config.loginPath });
     const visited = new Set<string>();
     let previous: string | undefined;
     while (queue.length && pages.length < opts.max) {
       let { path: target, from } = queue.shift()!;
       // リンクを押してたどるときの最初の画面: 開き直さず、今開いている画面（seed の再生が終わった画面）から始める
-      if (byClick && startHere) {
-        if (opts.start) notes.push(`--start ${opts.start} は使えません（URL を直接開くとログインが切れるアプリ）。seed の再生が終わった画面から始めます`);
+      if (startHere) {
+        if (byClick && opts.start) notes.push(`--start ${opts.start} は使えません（URL を直接開くとログインが切れるアプリ）。seed の再生が終わった画面から始めます`);
         target = screenKey(session.page.url());
       }
       if (visited.has(urlPattern(target))) continue;
@@ -603,9 +623,20 @@ async function crawlOne(
       try {
         // 一覧のデータが遅れて届く画面（届く前の画面を基準にすると、後から出た行のリンクを「ボタンを押したら出た」と取り違える）、
         // ログインを確かめてから移動する画面、何度も移るリダイレクト（アプリ → IdP → IdP のログイン画面）: URL と通信が落ち着くまで待つ
-        if (byClick) {
-          const r = startHere ? { status: 0, nav: [] } : await walkTo(target);
+        if (startHere) {
           startHere = false;
+          page = session.page;
+          // seed の再生が終わった直後は、まだ画面ができていないことがある（ログインを確かめてから中身を出す SPA）。
+          // 開き直さずに、始まっている通信が止むまで待つ（開き直すと、URL を直接開けないアプリでログインが切れる）
+          const w = watchSettle(page);
+          try {
+            await page.waitForLoadState("networkidle", { timeout: 10_000 }).catch(() => {});
+            await w.settle({ max: 3_000 });
+          } finally {
+            w.dispose();
+          }
+        } else if (byClick) {
+          const r = await walkTo(target);
           page = session.page;
           if (typeof r === "string") {
             notes.push(`${target}: ${r}`);
@@ -722,9 +753,12 @@ async function crawlOne(
           if (!visited.has(urlPattern(p))) queue.push({ path: p, from: landed });
         }
       };
-      collectLinks([...parsed.links, ...(await hrefLinks(page, parsed.elements))], await newTabHrefs(page));
+      // フレームの名前を先に覚える（この画面のリンクが、中のフレームを target にしていることもある）
+      const inners = await innerScreens(page);
+      for (const fr of inners) if (fr.target) frameNames.add(fr.target);
+      collectLinks([...parsed.links, ...(await hrefLinks(page, parsed.elements))], await newTabHrefs(page, frameNames));
       // iframe・frame の中に表示しているアプリの画面も、画面としてたどる（遷移は「iframe の中に表示」として残す）
-      for (const fr of await innerScreens(page)) {
+      for (const fr of inners) {
         if (urlPattern(fr.url) === urlPattern(landed) || DANGEROUS.test(fr.url) || links.some((x) => x.to === fr.url)) continue;
         links.push({ code: `// iframe${fr.name ? `「${fr.name}」` : ""}の中に表示（中の要素は --frame で指定）`, to: fr.url, label: `iframe${fr.name ? `: ${fr.name}` : ""}` });
         if (byClick) {
@@ -808,7 +842,7 @@ async function crawlOne(
               };
               const freshLinks = r.snapshot.links.filter((l) => !have.has(`${l.target.value}|${l.target.name}`) && !r.hrefsBefore?.has(abs(l.url)));
               const freshHref = (await hrefLinks(session.page, fresh)).filter((l) => !r.hrefsBefore?.has(abs(l.url)));
-              collectLinks([...freshLinks, ...freshHref], await newTabHrefs(session.page), `${code} `, b.target);
+              collectLinks([...freshLinks, ...freshHref], await newTabHrefs(session.page, frameNames), `${code} `, b.target);
             }
           } else if (r.note) notes.push(`${pattern} の「${b.target.name}」: ${r.note}`);
           recordProbe(key, { at: new Date().toISOString(), effect, ...(r.to ? { to: r.to } : {}), ...(r.note ? { note: r.note } : {}) });
@@ -1080,7 +1114,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * ログイン済みの seed を LLM なしで作る。
- *   1. ログイン画面を探す: URL の形では決めず、入口（既定は baseURL のパス）を開いて飛ばされた先を見る。入口がログイン不要のトップ画面なら、
+ *   1. ログイン画面を探す: URL の形では決めず、入口（--path、無ければ TRAILCACHE_LOGIN_PATH、無ければ baseURL のパス）を開いて飛ばされた先を見る。入口がログイン不要のトップ画面なら、
  *      そこのログインへのリンクを 1 回だけ押す。どちらでもなければ /login を開く
  *      （記録した操作はそのまま seed になる。入口を開くところから記録するので、毎回変わる URL ― SSO の state、;jsessionid= ― を直接開かない）
  *   2. 利用者名・パスワードの欄とログインボタンを名前から推定して操作する（利用者名 → 次へ → パスワード の二段階にも対応）
@@ -1144,7 +1178,9 @@ export async function seedLogin(
     const ready = (f: Awaited<ReturnType<typeof loginFormOf>>) => !!f.user && !!(f.pw ? f.button ?? f.next : f.next ?? f.button);
 
     // 1. ログイン画面を探す
-    const entry = opts.path ?? entryPath();
+    // 場所を明示した（--path・TRAILCACHE_LOGIN_PATH）ときは、そこだけを見る（リンクを押す・よくある場所を開く、の推定をしない）
+    const explicit = opts.path ?? config.loginPath;
+    const entry = explicit ?? entryPath();
     /** 入口からログイン画面に行けないときに試す、よくある場所（baseURL のフォルダーの下の login） */
     const guess = `${basePath()}login`;
     let nav = await settled("goto", { path: entry, intent: "アプリの入口を開く（未ログインならログイン画面に移る）" });
@@ -1152,7 +1188,7 @@ export async function seedLogin(
     let via: "redirect" | "link" | "direct" = urlPattern(screenKey(session.page.url())) === urlPattern(entry) ? "direct" : "redirect";
     tried.push(via === "direct" ? entry : `${entry} → ${where()}`);
     let form = await loginFormOf(session.page);
-    if (!opts.path && !ready(form)) {
+    if (!explicit && !ready(form)) {
       // 入口がログイン不要のトップ画面: そこのログインへのリンク・ボタンを 1 回だけ押す
       const link = await loginLinkOf(session.page);
       if (link) {

@@ -208,9 +208,14 @@ function sendFile(res: http.ServerResponse, file: string) {
 /** events.jsonl を先頭から送り、その後は追記分を送り続ける */
 function streamEvents(req: http.IncomingMessage, res: http.ServerResponse, file: string) {
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+  res.flushHeaders(); // 送るイベントが無くても、つながったことをすぐ伝える（続きからの再接続では最初の送信まで間が空く）
   sseClients++;
-  let offset = 0;
-  let partial = "";
+  // 各イベントの id は「その行の終わりのバイト位置」。切れた接続を EventSource が張り直すと Last-Event-ID で届くので、
+  // 続きから送る（先頭から送り直すと、ダッシュボードの表示が二重になる）
+  const last = Number(req.headers["last-event-id"]);
+  let offset = Number.isSafeInteger(last) && last > 0 && fs.existsSync(file) ? Math.min(last, fs.statSync(file).size) : 0;
+  // 行の途中まで（書き込み中）の分。文字の途中で切れても壊れないよう、バイト列のまま持つ
+  let partial: Buffer = Buffer.alloc(0);
   const tick = () => {
     if (!fs.existsSync(file)) return;
     const size = fs.statSync(file).size;
@@ -219,10 +224,16 @@ function streamEvents(req: http.IncomingMessage, res: http.ServerResponse, file:
     const buf = Buffer.alloc(size - offset);
     fs.readSync(fd, buf, 0, buf.length, offset);
     fs.closeSync(fd);
+    const data = Buffer.concat([partial, buf]);
+    const base = offset - partial.length;
     offset = size;
-    const lines = (partial + buf.toString("utf8")).split("\n");
-    partial = lines.pop() ?? "";
-    for (const line of lines) if (line.trim()) res.write(`data: ${line}\n\n`);
+    let start = 0;
+    for (let nl = data.indexOf(10); nl >= 0; nl = data.indexOf(10, start)) {
+      const line = data.toString("utf8", start, nl).trim();
+      start = nl + 1;
+      if (line) res.write(`id: ${base + start}\ndata: ${line}\n\n`);
+    }
+    partial = data.subarray(start);
   };
   tick();
   const timer = setInterval(tick, 400);

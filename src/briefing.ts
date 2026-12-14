@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { config } from "./config.ts";
-import { readReview } from "./review.ts";
+import { destinationChoices, renderChoices } from "./destinations.ts";
+import { readNotes, readReview } from "./review.ts";
 import { loadScreenMap, renderScreenMap } from "./screen-map.ts";
 import { renderSeeds } from "./seeds.ts";
 import { extractSourceHints } from "./source-hints.ts";
@@ -14,7 +15,7 @@ import type { Scenario } from "./schema.ts";
  */
 export function explorerBriefing(o: BriefingInput): string {
   const s = briefingSections(o);
-  return [s.context, s.origins, s.commons, s.seeds, s.review, s.source, s.map].filter(Boolean).join("\n\n");
+  return [s.context, s.origins, s.commons, s.seeds, s.review, s.choices, s.source, s.map].filter(Boolean).join("\n\n");
 }
 
 type BriefingInput = { runDir: string; scenario: Scenario; context: string; handoff?: boolean; /** このシナリオの共通操作（src/plan.ts） */ commons?: string };
@@ -23,9 +24,9 @@ type BriefingInput = { runDir: string; scenario: Scenario; context: string; hand
  * 事前知識を節ごとに返す（無い節は空文字）。CLI の begin は、出力が長くて途中で切られても困らないよう、
  * シナリオに固有で欠かせないもの（共通操作・レビュー・テストユーザー）を先に、参考情報（ソース・画面マップ）を後ろに並べる。
  */
-export function briefingSections(o: BriefingInput): Record<"context" | "origins" | "commons" | "seeds" | "review" | "source" | "map", string> {
+export function briefingSections(o: BriefingInput): Record<"context" | "origins" | "commons" | "seeds" | "review" | "choices" | "source" | "map", string> {
   const { scenario } = o;
-  const out = { context: "", origins: "", commons: "", seeds: "", review: "", source: "", map: "" };
+  const out = { context: "", origins: "", commons: "", seeds: "", review: "", choices: "", source: "", map: "" };
   out.context = `## 仕様の共通情報（テストユーザー・テストデータなど）\n${o.context || "(なし)"}`;
   // クローラーが気付いたアプリの性質は、共通情報と一緒に必ず渡す（修復の引き継ぎでも）
   if (loadScreenMap().leaveGuard)
@@ -56,7 +57,21 @@ export function briefingSections(o: BriefingInput): Record<"context" | "origins"
     out.review = `## 前回の探索へのレビュー（反映すること）\n${[review.comment && `- コメント: ${review.comment}`, qa].filter(Boolean).join("\n")}`;
   }
 
+  // 利用者からの補足（探索の前に親が確かめたこと）。レビューと同じく、反映することとして前に置く
+  const notes = readNotes(o.runDir)[scenario.id] ?? [];
+  if (notes.length) out.review = [out.review, `## 利用者からの補足（探索の前に確認したこと。このとおりに進める）\n${notes.map((n) => `- ${n}`).join("\n")}`].filter(Boolean).join("\n\n");
+
   if (o.handoff) return out;
+
+  // 行き先の候補が複数ある手順（画面マップからの推定）。候補を先に渡して、フレームごと・リンクごとに探し直す手間を省く
+  const choices = destinationChoices(scenario);
+  if (choices.length)
+    out.choices =
+      `## 行き先の候補が複数ある手順（画面マップからの推定。LLM なし）\n${renderChoices(choices)}\n` +
+      (notes.length
+        ? `どれを指すかは「利用者からの補足」に従う。`
+        : `仕様の文面（タイトル・期待結果も）から 1 つに決まるなら、それを使う。決まらないときは全部を順に試さない: ` +
+          `候補を --question に並べて ambiguous で finish する（利用者に確認してから探索し直す方が速い）。`);
 
   const source = readRunFile(o.runDir, "source.md");
   if (source) out.source = `## 対象アプリのソースから抽出したヒント（静的解析。存在の手掛かりであり、実際に確かめること）\n${source}`;
