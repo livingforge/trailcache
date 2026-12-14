@@ -46,6 +46,10 @@
    EOF
    ```
    `name` は英数字の seed 名、`labels` は仕様での呼び方（「佐藤でログイン」の「佐藤」）、`covers` は仕様の前提条件の書き方。
+   `user`・`password` は仕様に書かれたものをそのまま渡す（推測・補完しない。CLI は仕様の文面に無い値を受け付けない）。
+   仕様に書かれていなければ渡さずにユーザーに聞き、ユーザーが直接指定した値には `"from_user": true` を付ける。
+   PowerShell では `<<'EOF'` が使えない。JSON を UTF-8 のファイルに保存して `--users <file>`（start は `--scenarios <file>`）で渡すか、
+   パイプの前に `$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` を実行する（しないと日本語が ? になり、CLI が受け付けない）。
 3. 表示された **ダッシュボード URL をユーザーに伝える**（探索の様子をライブで見られる。レビューもここでできる）。
 
 ## 2. 探索の前に機械で済むことをまとめて行う（LLM なし）

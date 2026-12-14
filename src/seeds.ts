@@ -19,8 +19,18 @@ export interface SeedStep {
   kind: RecordedStep["kind"];
   code: string;
   call: ToolCall;
-  /** この操作の後、この画面になるのを待つ（base の seed の終わり。tests/seeds/index.ts でだけ使う） */
+  /**
+   * この操作の後、この画面になるのを待つ（base の seed の終わり、ログイン画面へ移る操作）。
+   * アプリ内はパス（/login）、別ドメインはホスト付き（idp.example.com/login）。;jsessionid= のような区切りの中のパラメーターは比べない
+   */
   waitAfter?: string;
+  /** この操作の後に操作対象になっているページの変数名（最初のページ page 以外のとき。ログインボタンで開いた別ウィンドウなど） */
+  on?: string;
+  /**
+   * この操作の後、このページ（変数名）を以降の「最初のページ（page）」にする。
+   * 別ウィンドウで終わる seed の上に積んだ seed で、元の seed の終わりに付く（その後の操作は page として記録されている）
+   */
+  rebind?: string;
 }
 
 export interface Seed {
@@ -32,11 +42,22 @@ export interface Seed {
   steps: SeedStep[];
   /** 前提を満たし終えた時点の画面（seed の関数はこの URL になるのを待って終わる） */
   endPath?: string;
+  /**
+   * 前提を満たし終えた時点で操作していたページの変数名（最初のページ page 以外のとき）。
+   * ログインすると業務の画面が別ウィンドウで開くアプリでは、seed はそのウィンドウで終わる。seed の関数はそのページを返し、
+   * テスト・探索・クロールはそのページを「最初のページ（page）」として続ける
+   */
+  endPage?: string;
   createdAt: string;
   createdBy: string;
 }
 
 export const SEED_NAME = /^[A-Za-z0-9][\w-]{0,40}$/;
+
+/** seed の終わりで操作するページが、始めのページと違う（別ウィンドウで終わる）。テストは page = await seeds['<name>'](page) で受け取る */
+export const seedSwitchesPage = (seed: Seed | undefined): boolean => !!seed && (!!seed.endPage || seed.steps.some((s) => !!s.rebind));
+/** テストに書く seed の呼び出し（1 行） */
+export const seedCallCode = (name: string): string => `${seedSwitchesPage(getSeed(name)) ? "page = " : ""}await seeds[${q(name)}](page);`;
 
 const seedsDir = () => path.join(config.knowledgeDir, "seeds");
 export const seedsModulePath = () => path.join(config.seedTestsDir, "index.ts");
@@ -77,12 +98,13 @@ export function deleteSeed(name: string): void {
   fs.rmSync(path.join(seedsDir(), `${name}.json`), { force: true });
   if (writeSeedsModule()) return;
   if (fs.existsSync(seedsModulePath()))
-    fs.writeFileSync(seedsModulePath(), `// 自動生成（trailcache save-seed）。seed はありません。\nimport type { Page } from '@playwright/test';\n\nexport const seeds: Record<string, (page: Page) => Promise<void>> = {};\n`);
+    fs.writeFileSync(seedsModulePath(), `// 自動生成（trailcache save-seed）。seed はありません。\nimport type { Page } from '@playwright/test';\n\nexport const seeds: Record<string, (page: Page) => Promise<Page>> = {};\n`);
 }
 
 /**
  * tests/seeds/index.ts: すべての seed を、検証済みの操作を並べた関数として書き出す。
  * 生成テストは最初に await seeds['<name>'](page) を呼び、テストごとに前提を満たし直す（ログイン状態を共有しない）。
+ * 関数は、前提を満たし終えた時点で操作していたページを返す（ふつうは渡した page。ログイン後の画面が別ウィンドウで開くアプリでは、そのウィンドウ）。
  */
 export function writeSeedsModule(): string | undefined {
   removeLegacySetupFiles();
@@ -97,16 +119,27 @@ export function writeSeedsModule(): string | undefined {
     `// あるテストがログアウトしても、ほかのテストには影響しません。`,
     `import { ${usesExpect ? "expect, " : ""}type Page } from '@playwright/test';`,
     ``,
-    `export const seeds: Record<string, (page: Page) => Promise<void>> = {`,
+    `export const seeds: Record<string, (page: Page) => Promise<Page>> = {`,
     ...seeds.flatMap((seed) => [
       `  /** 満たす前提: ${seed.covers.join("、")} */`,
       `  ${q(seed.name)}: async (page) => {`,
       ...seed.steps.flatMap((s) => [
         ...s.code.split("\n").map((l) => `    ${l}`),
-        ...(s.waitAfter ? [`    await page.waitForURL((u) => u.pathname === ${q(s.waitAfter)});`] : []),
+        // 別ウィンドウで終わる seed の上に積んだ分は、そのウィンドウを page として記録してある
+        ...(s.rebind ? [`    page = ${s.rebind};`] : []),
+        ...(s.waitAfter
+          ? [
+              s.waitAfter.startsWith("/")
+                ? `    await ${pageAfter(s)}.waitForURL((u) => u.pathname.replace(/;[^/]*/g, '') === ${q(s.waitAfter)});`
+                : `    await ${pageAfter(s)}.waitForURL((u) => u.host + u.pathname.replace(/;[^/]*/g, '') === ${q(s.waitAfter)});`,
+            ]
+          : []),
       ]),
+      // 別ウィンドウで終わる seed は、そのウィンドウを返す
+      ...(seed.endPage ? [`    page = ${seed.endPage};`] : []),
       // 画面遷移（ログイン後のリダイレクトなど）が終わるのを待つ
       ...(seed.endPath ? [`    await page.waitForURL((u) => u.pathname === ${q(seed.endPath)});`] : []),
+      `    return page;`,
       `  },`,
     ]),
     `};`,
@@ -115,6 +148,9 @@ export function writeSeedsModule(): string | undefined {
   fs.writeFileSync(file, out.join("\n"));
   return file;
 }
+
+/** その操作の後に操作対象になっているページの変数名（付け替えた後は page） */
+const pageAfter = (s: SeedStep) => (s.rebind ? "page" : (s.on ?? "page"));
 
 /** 以前の形式（seed ごとの setup ファイル + storageState）で自動生成したファイルを消す */
 function removeLegacySetupFiles(): void {

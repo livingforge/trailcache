@@ -1,4 +1,4 @@
-import type { BrowserSession } from "./browser-tools.ts";
+import { undeclaredUses, type BrowserSession } from "./browser-tools.ts";
 import type { ExplorationReport, ExploreMode, FinishInput, RecordedStep, Scenario } from "./schema.ts";
 
 /**
@@ -51,6 +51,13 @@ export function buildReport(o: {
   if (o.finish) Object.assign(f, completeFinish(scenario, session.steps, f).finish);
   // 引き継ぎ後に undo でリプレイ分を外した場合も正しく数える
   const replayed = session.steps.filter((s) => session.replayedSeqs.has(s.seq)).length;
+  // 宣言の無い変数を使った記録が残ったまま保存するとき（差し戻しても直らなかった・リプレイ）は、確認事項として残す
+  const undeclared = undeclaredUses(session.steps);
+  if (undeclared.length)
+    f.open_questions = [
+      ...f.open_questions,
+      `記録したコードが宣言の無い変数（${undeclared.map((u) => u.name).join(", ")}）を使っている。そのページを開く操作が記録に無いので、テストはそのままでは動かない（探索し直すか、開く操作をテストに足す）`,
+    ];
   return {
     scenario,
     feasibility: f.feasibility,

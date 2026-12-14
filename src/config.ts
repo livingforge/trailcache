@@ -69,6 +69,27 @@ export const config = {
   dashboardPort: Number(process.env.DASHBOARD_PORT ?? 4300),
 };
 
+/**
+ * アプリの入口（baseURL のパス。http://host/app/ なら /app/、パスが無ければ /）。crawl の開始位置と seed-login の入口の既定。
+ * "/" で決め打ちすると、コンテキストパスの下で動くアプリ（Tomcat の /app/ など）ではサーバーの直下を開いてしまう
+ */
+export function entryPath(): string {
+  try {
+    const u = new URL(config.baseURL);
+    return (u.pathname || "/") + u.search;
+  } catch {
+    return "/";
+  }
+}
+
+/** baseURL のフォルダー（/app/login.jsp → /app/、/app → /app/、パスが無ければ /） */
+export function basePath(): string {
+  const p = entryPath().split("?")[0];
+  if (p.endsWith("/")) return p;
+  const last = p.slice(p.lastIndexOf("/") + 1);
+  return last.includes(".") ? p.slice(0, p.lastIndexOf("/") + 1) : `${p}/`;
+}
+
 /** 生成物の置き場所を切り替える（smoke テスト用。子プロセスの Playwright にも伝わるよう環境変数も設定する） */
 export function setOutDir(root: string): void {
   process.env.TRAILCACHE_OUT_DIR = root;

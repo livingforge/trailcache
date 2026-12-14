@@ -10,10 +10,11 @@ import { chromium, type Browser } from "@playwright/test";
 import { z } from "zod";
 import { ensureApp } from "./app.ts";
 import { explorerBriefing, writeSourceHints } from "./briefing.ts";
-import { BrowserSession, browserToolSpecs, emitMapUpdate, executeLogged } from "./browser-tools.ts";
+import { BrowserSession, browserToolSpecs, emitMapUpdate, executeLogged, undeclaredText, undeclaredUses } from "./browser-tools.ts";
 import { fileURLToPath } from "node:url";
 import { CLI, config } from "./config.ts";
-import { crawl, extraAuthStep, isLoginPage, seedLogin } from "./crawler.ts";
+import { crawl, extraAuthStep, seedLogin } from "./crawler.ts";
+import { isAppUrl, isLoginScreen, stableUrl } from "./auth-gate.ts";
 import { EventLog, makeRunId } from "./events.ts";
 import { renderFlowMap, renderScenarioFlow } from "./flow-map.ts";
 import { mapSnapshot } from "./screen-map.ts";
@@ -31,7 +32,7 @@ import { buildPlan, findPrefixTrail, readPlan, renderPlan, renderScenarioPlan, s
 import { renderMarkdown } from "./report.ts";
 import { DECISION_LABEL, DECISIONS, generationBlockedReason, readReview, writeReview, type Decision, type ReviewEntry } from "./review.ts";
 import { FinishShape, ScenarioSchema, type ExplorationReport, type FinishInput, type Scenario } from "./schema.ts";
-import { deleteSeed, getSeed, listSeeds, saveSeed, SEED_NAME, type Seed } from "./seeds.ts";
+import { deleteSeed, getSeed, listSeeds, saveSeed, SEED_NAME, seedCallCode, type Seed } from "./seeds.ts";
 import { parseSpecDetailed, readSpecText, specPreamble } from "./spec-parser.ts";
 import { readTestIndex, recordTest } from "./test-index.ts";
 
@@ -90,6 +91,8 @@ const UserZ = z.object({
   password: z.string(),
   labels: z.array(z.string()).default([]),
   covers: z.string().optional(),
+  /** 仕様の文面に無い ID・パスワードを、ユーザーが直接指定した（付けないと、仕様に無い値は受け付けない） */
+  from_user: z.boolean().optional(),
 });
 const IdsZ = z.object(Ids);
 
@@ -289,6 +292,12 @@ export class TrailcacheService {
   // ---- 親（オーケストレーター） -----------------------------------------------------
 
   private async start(specPath: string | undefined, scenarios?: Scenario[], source?: string[], users?: UserInput[], givenContext?: string): Promise<CmdResult> {
+    // Windows では PowerShell から呼ばれることがある。here-document が無く、パイプの既定の文字コードでは日本語が ? になる
+    const psNote =
+      process.platform === "win32"
+        ? `\n（PowerShell では <<'EOF' が使えません。JSON を UTF-8 のファイルに保存して --scenarios <file> で渡すか、パイプの前に ` +
+          `$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) を実行してください。しないと日本語が ? になります）`
+        : "";
     const jsonExample =
       `{ "context": "<仕様の共通情報（対象URL・テストユーザー・テストデータなど。仕様の文面のまま）>",\n` +
       `  "scenarios": [{ "id": "S1", "title": "...", "preconditions": [], "steps": [], "expected": [] }] }`;
@@ -297,7 +306,7 @@ export class TrailcacheService {
       return fail(
         `仕様ファイルを指定してください: ${CLI} start <spec.md> [--scenarios -] [--source dir,dir]\n` +
           `仕様ファイルが無いときは、シナリオを JSON で直接渡せます（--scenarios <file.json> または標準入力）:\n` +
-          `${CLI} start --scenarios - <<'EOF'\n${jsonExample}\nEOF`,
+          `${CLI} start --scenarios - <<'EOF'\n${jsonExample}\nEOF${psNote}`,
       );
     if (specPath && !fs.existsSync(specPath)) return fail(`仕様ファイルが見つかりません: ${specPath}`);
     // UTF-8 のテキストとして読めない仕様（Excel・Word・PDF・Shift_JIS など）は文面を使わない（文字化けを探索担当に渡さない）
@@ -306,7 +315,7 @@ export class TrailcacheService {
       return fail(
         `仕様ファイル ${specPath} は UTF-8 のテキストとして読めません（Excel・Word・PDF などのバイナリ、または Shift_JIS などの文字コード）。\n` +
           `仕様を読んで、シナリオと共通情報を JSON にして標準入力で渡してください（仕様に書かれていることだけを忠実に。手順や期待結果を追加・推測しない）:\n` +
-          `${CLI} start ${specPath} --scenarios - <<'EOF'\n${jsonExample}\nEOF`,
+          `${CLI} start ${specPath} --scenarios - <<'EOF'\n${jsonExample}\nEOF${psNote}`,
       );
     if (specText !== undefined && !list.length) {
       // まず LLM なしで読む。読み取れない箇所が 1 つでもあれば、取りこぼさないよう親（LLM）に抽出を任せる
@@ -315,13 +324,17 @@ export class TrailcacheService {
         return fail(
           `仕様を LLM なしでは読み取れませんでした（${parsed.scenarios.length ? parsed.issues.slice(0, 5).join(" / ") + (parsed.issues.length > 5 ? ` ほか ${parsed.issues.length - 5} 件` : "") : "「## ID: タイトル」の見出しが無い"}）。\n` +
             `仕様を読んでシナリオを JSON 配列に抽出し、標準入力で渡してください（仕様に書かれていることだけを忠実に。手順や期待結果を追加・推測しない）:\n` +
-            `${CLI} start ${specPath} --scenarios - <<'EOF'\n[{ "id": "S1", "title": "...", "preconditions": [], "steps": [], "expected": [] }]\nEOF`,
+            `${CLI} start ${specPath} --scenarios - <<'EOF'\n[{ "id": "S1", "title": "...", "preconditions": [], "steps": [], "expected": [] }]\nEOF${psNote}`,
         );
       list = parsed.scenarios;
     }
+    const context = givenContext?.trim() || (specText !== undefined ? specPreamble(specText) : "");
+    if (users?.length) {
+      const missing = credentialsNotInSpec(users, [context, specText ?? "", JSON.stringify(list)]);
+      if (missing.length) return fail(credentialsError(missing));
+    }
     const id = makeRunId(specPath ?? "scenarios");
     const dir = path.join(config.runsDir, id);
-    const context = givenContext?.trim() || (specText !== undefined ? specPreamble(specText) : "");
     const run: Run = { id, dir, events: new EventLog(dir, true), scenarios: list, context, generateStarted: false, genStatus: new Map(), loginTasks: {} };
     this.runs.set(id, run);
     fs.writeFileSync(path.join(dir, "scenarios.json"), JSON.stringify(list, null, 2));
@@ -357,6 +370,10 @@ export class TrailcacheService {
   private plan(runId: string, users?: UserInput[]): CmdResult {
     const run = this.getRun(runId);
     let plan = this.planOf(run);
+    if (users?.length) {
+      const missing = credentialsNotInSpec(users, [run.context, JSON.stringify(run.scenarios)]);
+      if (missing.length) return fail(credentialsError(missing));
+    }
     if (users) writePlan(run.dir, (plan = buildPlan(run.scenarios, run.context, users.map(toPlanUser))));
     return ok(`${renderPlan(plan, run.scenarios)}\n\n${this.renderOrder(run, plan)}`);
   }
@@ -702,7 +719,14 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
     const prev = this.live.get(key);
     this.live.delete(key);
     await prev?.session.stop();
-    const session = new BrowserSession(await this.getBrowser(), { runDir: run.dir, scenarioId: sid, events: run.events, baseURL: config.baseURL });
+    const session = new BrowserSession(await this.getBrowser(), {
+      runDir: run.dir,
+      scenarioId: sid,
+      events: run.events,
+      baseURL: config.baseURL,
+      // この仕事で入力してよいのは、渡された利用者名・パスワードと、仕様の共通情報にある値（会社コードなど）だけ
+      fillGuard: (v) => v === t.user || v === t.password || run.context.includes(v),
+    });
     await session.start();
     const scenario: Scenario = {
       id: sid,
@@ -758,7 +782,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
     return result;
   }
 
-  /** seed を新しいブラウザコンテキストで再生し、ログイン画面（パスワード欄のある画面）のままでないことを確かめる */
+  /** seed を新しいブラウザコンテキストで再生し、アプリに戻っていてログイン画面のままでないことを確かめる */
   private async verifySeed(name: string): Promise<{ ok: boolean; reason?: string }> {
     const dir = path.resolve(".trailcache", "seed-verify");
     const s = new BrowserSession(await this.getBrowser(), { runDir: dir, scenarioId: `verify-${name}`, events: new EventLog(dir, true), baseURL: config.baseURL });
@@ -766,7 +790,8 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
     try {
       const r = await s.execute("use-seed", { name, intent: "保存した seed でログインできるか確かめる" });
       if (!r.ok) return { ok: false, reason: r.text.split("\n")[0] };
-      if (await isLoginPage(s.page)) return { ok: false, reason: `再生後の画面 ${new URL(s.page.url()).pathname} にパスワード欄がある（ログイン画面のまま）` };
+      if (!isAppUrl(s.page.url())) return { ok: false, reason: `再生後の画面がアプリの外（${stableUrl(s.page.url())}。ログインが済んでいない）` };
+      if (await isLoginScreen(s.page)) return { ok: false, reason: `再生後の画面 ${new URL(s.page.url()).pathname} がログイン画面のまま` };
       // 確認コードを打った記録は、次の再生では通らない（コードが毎回変わる）。その手前の入力画面で止まる seed も同じ
       const extra = await extraAuthStep(s.page);
       if (extra) return { ok: false, reason: `再生後の画面 ${new URL(s.page.url()).pathname} が二段階認証の入力（${extra}）。確認コードは毎回変わるので seed にできない` };
@@ -853,6 +878,11 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
     const run = this.getRun(run_id);
     const l = this.getLive(run_id, scenario_id);
     if (l.login) return this.finishLogin(run, scenario_id, l, finish);
+    // 記録はそのままテストのコードになる。宣言の無い変数（開いた操作が記録に無い page2 など）を使っていたら、保存する前に直させる
+    l.session.flushLatePages();
+    const undeclared = undeclaredUses(l.session.steps);
+    if (undeclared.length && finish.feasibility !== "blocked")
+      return fail(`finish を受け付けませんでした（探索は続いています）: ${undeclaredText(undeclared)}`);
     // 「実現可能」と言うには、全手順の操作と全期待結果の検証が記録されている必要がある（機械で確かめる）
     const { unverified } = completeFinish(l.scenario, l.session.steps, finish);
     if (unverified.length && (finish.feasibility === "feasible" || finish.feasibility === "feasible_with_assumptions"))
@@ -1274,7 +1304,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
       `## 探索の結果: ${report.feasibility} — ${report.summary}\n` +
       (review?.comment ? `レビューのコメント（テストに反映すること）: ${review.comment}\n` : "") +
       (tri?.error ? `\n## 仕分けでの失敗（直す前のテストを今のアプリで実行した結果）\n${tri.error}\n` : "") +
-      (d?.seedChanged ? `\n## 前提の seed が変わった\nテストの最初の seed の呼び出しを await seeds['${report.seed ?? ""}'](page); にする${report.seed ? "" : "（seed なし。呼び出しを消す）"}\n` : "") +
+      (d?.seedChanged ? `\n## 前提の seed が変わった\nテストの最初の seed の呼び出しを ${report.seed ? seedCallCode(report.seed) : "await seeds[''](page);"} にする${report.seed ? "" : "（seed なし。呼び出しを消す）"}\n` : "") +
       (hunks.length
         ? `\n## 変わった操作（- 前回 / + 今回。この差分だけをテストに反映する）\n\`\`\`diff\n${renderHunks(hunks, d!.before, d!.after)}\n\`\`\``
         : `\n## 操作は前回と同じ\n探索し直しても操作は変わらなかった。失敗の原因は画面の変更ではない（データ・実行順・実行のたびに変わる値など）。test を実行して出力から原因を調べる`)
@@ -1510,7 +1540,27 @@ function readJson<T>(file: string, fallback: T): T {
   }
 }
 
-type UserInput = { name: string; user: string; password: string; labels: string[]; covers?: string };
+type UserInput = { name: string; user: string; password: string; labels: string[]; covers?: string; from_user?: boolean };
+
+/**
+ * 渡されたテストユーザーの ID・パスワードのうち、仕様の文面（共通情報・シナリオ）に無いもの。
+ * 親（LLM）が読み取れなかった ID を推測・補完して渡すと、仕様に無いアカウントでログインを試すことになるので、機械で止める
+ */
+function credentialsNotInSpec(users: UserInput[], texts: string[]): string[] {
+  const hay = texts.join("\n");
+  const out: string[] = [];
+  for (const u of users) {
+    if (u.from_user) continue;
+    if (!hay.includes(u.user)) out.push(`${u.name} の user「${u.user}」`);
+    if (u.password && !hay.includes(u.password)) out.push(`${u.name} の password`);
+  }
+  return out;
+}
+
+const credentialsError = (missing: string[]) =>
+  `仕様に書かれていない認証情報は使えません: ${missing.join("、")} が、仕様の共通情報・シナリオに見当たりません。\n` +
+  `- 仕様に書かれた ID・パスワードを、書かれたとおりに渡してください（推測・補完しない）\n` +
+  `- 仕様に書かれていなければ、渡さずにユーザーに聞いてください。ユーザーが直接指定した値なら、その利用者に "from_user": true を付けて渡せます`;
 
 const toPlanUser = (u: UserInput): PlanUser => ({ name: u.name, user: u.user, password: u.password, labels: u.labels, covers: u.covers ?? (u.labels[0] ? `${u.labels[0]}でログイン済み` : "ログイン済み") });
 

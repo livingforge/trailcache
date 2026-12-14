@@ -9,7 +9,7 @@ import { LocatorZ, q, toCli, toCode, toLocator, type LocatorSpec } from "./locat
 import type { EventLog } from "./events.ts";
 import type { DialogRecord, RecordedStep, ToolCall } from "./schema.ts";
 import { isScreenUrl, recordSteps, urlPattern, type MapDiff } from "./screen-map.ts";
-import { getSeed, listSeeds, saveSeed, SEED_NAME, type Seed } from "./seeds.ts";
+import { getSeed, listSeeds, saveSeed, SEED_NAME, seedCallCode, type Seed } from "./seeds.ts";
 
 /**
  * 探索用のブラウザツール群。公式 MCP との違い（トークン節約・精度のための工夫）:
@@ -161,13 +161,15 @@ export const browserToolSpecs = [
     schema: UseSeedInput,
     description:
       "前提条件を満たす検証済みの操作（seed）を再生してから始める（LLM なし。ログインし直すので、ほかの探索・テストとログイン状態を共有しない）。操作を記録する前に1回だけ使える。生成テストも同じ seed を使う。" +
-      "step を付けると手順の途中でも再生できる（手順の中で別の利用者としてログインするとき。テストには seeds['<name>'](page) の呼び出しとして記録される）。",
+      "step を付けると手順の途中でも再生できる（手順の中で別の利用者としてログインするとき。テストには seeds['<name>'](page) の呼び出しとして記録される）。" +
+      "ログイン後の画面が別ウィンドウで開く seed では、再生の後はそのウィンドウが最初のページ（page）になる。",
   },
   {
     name: "save-seed",
     schema: SaveSeedInput,
     description:
-      "前提条件を満たした今の状態を seed として保存し、後続のシナリオで再利用できるようにする。それまでに記録した操作がすべて前提（step: 0）のときだけ使える。",
+      "前提条件を満たした今の状態を seed として保存し、後続のシナリオで再利用できるようにする。それまでに記録した操作がすべて前提（step: 0）のときだけ使える。" +
+      "操作で開いた別ウィンドウ（ログイン後の業務の画面など）を操作中でもよい。その場合、以降はそのウィンドウが最初のページ（page）になる。",
   },
   {
     name: "resume-replay",
@@ -248,6 +250,11 @@ export class BrowserSession {
   /** 開いた元のページの popup イベントで捕まえたページ（記録するコードを waitForEvent('popup') にする） */
   private readonly popups = new WeakSet<Page>();
   private pageSeq = 0;
+  /**
+   * 開いた操作が記録に無いページ（記録の外で開いた・開いた操作を undo で外した）。
+   * テストのコードには変数の宣言が無いので、このページへの操作は記録しない（切り替え・操作を断る）
+   */
+  private readonly undeclared = new Set<string>();
   /** 今の操作中に開いたページ */
   private openedDuringOp: Page[] = [];
   /** 直前の act を始めた時刻（一時的なお知らせの履歴をそこから見る） */
@@ -271,10 +278,22 @@ export class BrowserSession {
   private readonly heavyPages = new Set<string>();
   /** main だけでも打ち切られた画面。次からは画面全体の取得をせず、ダイアログだけを知らせる */
   private readonly veryHeavyPages = new Set<string>();
+  /** 許可していない別ドメインへの移動として止めた宛先（オリジン） */
+  readonly blockedNavigations = new Set<string>();
 
   constructor(
     private readonly browser: Browser,
-    private readonly opts: { runDir: string; scenarioId: string; events: EventLog; baseURL: string },
+    private readonly opts: {
+      runDir: string;
+      scenarioId: string;
+      events: EventLog;
+      baseURL: string;
+      /**
+       * 入力してよい値か（ログインの seed を作る仕事で、渡された利用者名・パスワード以外を試させないため）。
+       * false を返した値の fill / type は実行しない
+       */
+      fillGuard?: (value: string) => boolean;
+    },
   ) {
     this.tracePath = path.join(opts.runDir, "traces", `${opts.scenarioId}.zip`);
     this.shotsDir = path.join(opts.runDir, "shots", opts.scenarioId);
@@ -287,7 +306,18 @@ export class BrowserSession {
     const allowed = new Set([origin, ...config.allowedOrigins]);
     this.context = await this.browser.newContext({ baseURL: this.opts.baseURL, viewport: { width: 1280, height: 800 } });
     // 探索範囲を対象アプリ（と許可したオリジン）に限定する（外部決済などへは出ない）
-    await this.context.route((url) => !allowed.has(url.origin), (route) => route.abort("blockedbyclient"));
+    await this.context.route(
+      (url) => !allowed.has(url.origin),
+      (route) => {
+        // 画面ごと止めた移動（未ログインで別ドメインの IdP に飛ばされたなど）は、案内できるよう宛先を覚える
+        // （iframe の中の移動は除く。埋め込みの外部ウィジェットは画面の移動ではない）
+        const req = route.request();
+        try {
+          if (req.isNavigationRequest() && !req.frame().parentFrame()) this.blockedNavigations.add(new URL(req.url()).origin);
+        } catch {}
+        return route.abort("blockedbyclient");
+      },
+    );
     await this.context.tracing.start({ screenshots: true, snapshots: true, sources: false });
     // 数秒で消えるお知らせ（トースト）の文言を、ページの中で覚えておく（LLM が次の操作を考える間に消えるので）
     await this.context.addInitScript({ content: WATCH_LIVE_REGIONS });
@@ -392,7 +422,7 @@ export class BrowserSession {
       downloads.push({ name, page: this.names.get(p) ?? "page", filename, file });
     }
     const fx: OpEffects = {
-      opened: opened.map((p) => ({ name: this.names.get(p)!, opener: this.names.get(this.openers.get(p) ?? this.page) ?? "page", event: this.popups.has(p) ? "popup" : "page" })),
+      opened: opened.map((p) => this.openedInfo(p)),
       closed: closed.map((p) => this.names.get(p)!),
       dialogs,
       downloads,
@@ -413,6 +443,91 @@ export class BrowserSession {
     return fx;
   }
 
+  /**
+   * 開いたページの、記録するコードでの待ち方。開いた元のページに変数があれば、そのページの popup イベントで待つ。
+   * 無ければ（seed の中で開いて変数の無いページが開いた、など）コンテキストの page イベントで待つ
+   */
+  private openedInfo(p: Page): OpEffects["opened"][number] {
+    const opener = this.openers.get(p);
+    const openerName = opener && this.names.get(opener);
+    return { name: this.names.get(p)!, opener: openerName ?? this.pageVar, event: openerName && this.popups.has(p) ? "popup" : "page" };
+  }
+
+  /**
+   * 操作の外で開いたページ（押してから少し遅れて window.open するボタンなど。操作の後の待ちが終わってから開く）を、
+   * 開く原因になった直前の操作の記録に入れる（その操作のコードを、開くのを待つ形に組み直す）。
+   * 入れないと、ページに名前（page2）だけが付いて宣言の無いコードが記録され、テストが ReferenceError で落ちる。
+   * 戻り値は探索担当への知らせ（無ければ空文字）
+   */
+  private claimLatePages(): string {
+    const late = this.openedDuringOp.splice(0).filter((p) => !p.isClosed());
+    if (!late.length) return "";
+    const st = [...this.steps].reverse().find((s) => s.kind !== "page" && this.codeParts.has(s.seq));
+    const notes: string[] = [];
+    for (const p of late) {
+      const name = this.names.get(p);
+      if (!name) continue;
+      if (!st) {
+        this.undeclared.add(name);
+        notes.push(`新しいページ ${name} が開いていますが、開いた操作が記録にありません（${UNDECLARED_HOW(name)}）`);
+        continue;
+      }
+      const parts = this.codeParts.get(st.seq)!;
+      parts.fx.opened.push(this.openedInfo(p));
+      st.code = composeCode(parts);
+      st.opens = [...(st.opens ?? []), name];
+      notes.push(
+        `直前の操作の少し後に、新しいページ ${name}（${this.urlOf(p)}）が開きました。記録済みの操作「${parts.action}」に、${name} が開くのを待つコードを足しました。` +
+          `${name} を操作するには tab ${name}`,
+      );
+    }
+    return notes.join("\n");
+  }
+
+  /**
+   * 操作の少し後に開いたページがあれば、記録に入れてそちらに切り替える（seed-login が、ログイン後に別ウィンドウで開く業務の画面を追う）。
+   * 切り替えたら true
+   */
+  async followLatePages(): Promise<boolean> {
+    const late = this.openedDuringOp.filter((p) => !p.isClosed());
+    if (!late.length) return false;
+    this.claimLatePages();
+    const target = late.at(-1)!;
+    const name = this.names.get(target);
+    if (!name || this.undeclared.has(name)) return false;
+    await target.waitForLoadState("domcontentloaded").catch(() => {});
+    await this.switchTo(target);
+    await this.settle();
+    // 開く原因になった操作の後は、このページを操作している（seed の再生で、開くのを待って切り替える目印）
+    const st = [...this.steps].reverse().find((s) => s.opens?.includes(name));
+    if (st) st.pageAfter = name;
+    return true;
+  }
+
+  /**
+   * いま操作しているページを、以降の「最初のページ（page）」にする（seed の終わりで呼ぶ）。
+   * ログインすると業務の画面が別ウィンドウで開くアプリでは、seed はそのウィンドウで終わる。テストは page = await seeds['<name>'](page) で
+   * そのウィンドウを page として受け取るので、探索の記録も同じ名前にそろえる。
+   * seed の中で開いたほかのページ（残ったログイン画面など）はテストに変数が無いので、名前を外す（開いたままだが操作の対象にしない）。
+   * keep: seed の再生より前からあったページ（手順の途中の use-seed。シナリオのコードに変数がある）
+   */
+  private rebindPrimary(keep: Set<Page> = new Set()): void {
+    const cur = this.page;
+    const wasPrimary = this.names.get(cur) === "page";
+    for (const [p, n] of [...this.names]) {
+      if (p === cur) continue;
+      if (keep.has(p) && (wasPrimary || n !== "page")) continue;
+      this.names.delete(p);
+      this.undeclared.delete(n);
+    }
+    this.names.set(cur, "page");
+  }
+
+  /** finish の前に呼ぶ: 最後の操作の後に開いたページも記録に入れる */
+  flushLatePages(): void {
+    this.claimLatePages();
+  }
+
   /** 閉じたページの代わりに操作するページ（開いた元 → 最初のページ → 最後に開いたページ） */
   private fallbackPage(closed: Page): Page | undefined {
     const opener = this.openers.get(closed);
@@ -422,7 +537,9 @@ export class BrowserSession {
   }
 
   async execute(name: string, rawInput: unknown): Promise<ToolOutcome> {
+    const late = this.claimLatePages();
     const out = await this.dispatch(name, rawInput);
+    if (late) out.text = `${late}\n${out.text}`;
     // 引き継ぎ中は、失敗した操作の代わりが成功したら残りを再生できることを思い出させる
     if (out.ok && (name === "act" || name === "check") && this.resume && this.resume.remaining() > 0)
       out.text += `\n（引き継ぎ中: 失敗した操作の代わりが済んだら resume-replay で前回の残り ${this.resume.remaining()} 件を LLM なしで再生できる）`;
@@ -434,6 +551,9 @@ export class BrowserSession {
     rawInput = withIntent(name, rawInput as Record<string, unknown>);
     this.currentCall = { name, input: { ...(rawInput as Record<string, unknown>) } };
     try {
+      // 開いた操作が記録に無いページへの操作は、宣言の無い変数を使うコードになるので記録しない
+      if ((name === "goto" || name === "act" || name === "check") && this.undeclared.has(this.pageVar))
+        return { ok: false, text: `error: 操作中のページ ${this.pageVar} は、開いた操作が記録にありません（${UNDECLARED_HOW(this.pageVar)}）\n${this.pageList()}` };
       switch (name) {
         case "goto":
           return await this.goto(GotoInput.parse(rawInput));
@@ -527,6 +647,13 @@ export class BrowserSession {
   }
 
   private async act(input: z.infer<typeof ActInput>): Promise<ToolOutcome> {
+    if ((input.action === "fill" || input.action === "type") && input.value && this.opts.fillGuard && !this.opts.fillGuard(input.value))
+      return {
+        ok: false,
+        text:
+          "not executed: この仕事では、渡された利用者名・パスワード（と仕様の共通情報にある値）だけを入力できます。別の ID・パスワードを推測して試さないでください。" +
+          "渡された値でログインできなければ、save-seed せずに blocked で finish し、--summary に画面の表示を書いてください",
+      };
     let spec = input.target as LocatorSpec;
     const pv = this.pageVar;
     let loc = toLocator(this.page, spec);
@@ -822,8 +949,29 @@ export class BrowserSession {
 
   private async tab(input: z.infer<typeof TabInput>): Promise<ToolOutcome> {
     if (!input.name) return { ok: true, text: this.pageList() };
-    const p = this.pageByName(input.name);
+    let p = this.pageByName(input.name);
+    let lateNote = "";
+    if (!p) {
+      // 直前の操作の少し後に開くページ（リプレイでは操作の直後にこの切り替えが来る）: 開くのを少し待つ
+      for (let i = 0; i < 50 && !p; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        p = this.pageByName(input.name);
+      }
+      lateNote = this.claimLatePages();
+      if (lateNote) lateNote += "\n";
+    }
     if (!p || p.isClosed()) return { ok: false, text: `ページ ${input.name} は${p ? "閉じています" : "ありません"}。\n${this.pageList()}` };
+    if (this.undeclared.has(input.name)) {
+      if (!input.close) return { ok: false, text: `${lateNote}ページ ${input.name} は、開いた操作が記録にありません（${UNDECLARED_HOW(input.name)}）\n${this.pageList()}` };
+      // 記録に無いページを閉じる操作は、記録しない（テストにはそのページが無い）
+      await p.close({ runBeforeUnload: false });
+      this.undeclared.delete(input.name);
+      if (this.page.isClosed()) {
+        const back = this.fallbackPage(p);
+        if (back) await this.switchTo(back);
+      }
+      return { ok: true, text: `${input.name} を閉じました（記録に無いページなので、閉じる操作も記録していません）。操作するページ: ${this.pageVar}\n${this.pageList()}` };
+    }
     if (input.close) {
       const from = this.urlPath();
       const openBefore = this.beginOp();
@@ -840,19 +988,26 @@ export class BrowserSession {
     await this.settle();
     this.record({ specStep: this.currentStep(), intent: input.intent, kind: "page", code: `await ${input.name}.bringToFront();`, from, page: input.name });
     const snap = await this.ariaPage();
-    return { ok: true, text: `${input.name} に切り替えました（以降の操作は ${input.name} に対して行う）\nurl: ${this.urlPath()}\ntitle: ${await this.page.title()}\npage:\n${truncate(snap, 2500)}` };
+    return { ok: true, text: `${lateNote}${input.name} に切り替えました（以降の操作は ${input.name} に対して行う）\nurl: ${this.urlPath()}\ntitle: ${await this.page.title()}\npage:\n${truncate(snap, 2500)}` };
   }
 
   private undo(input: z.infer<typeof UndoInput>): ToolOutcome {
     if (this.steps.length === 0) return { ok: false, text: "記録された操作がありません" };
     const removed = this.steps.splice(-input.count);
     for (const s of removed) this.codeParts.delete(s.seq);
+    // 外した操作で開いたページは、テストでは開かない（変数の宣言が消える）。開いたままなら、以後そのページへの操作は記録しない
     const lostPages = removed.flatMap((s) => s.opens ?? []);
+    for (const n of lostPages) {
+      const lp = this.pageByName(n);
+      if (lp && !lp.isClosed()) this.undeclared.add(n);
+    }
+    const stillUsed = undeclaredUses(this.steps).map((u) => u.name);
     return {
       ok: true,
       text:
         `記録から外した ${removed.length} 件（ブラウザの状態は戻っていません）:\n${removed.map((s) => `- ${s.code.replace(/\n/g, " ")}`).join("\n")}\n残り ${this.steps.length} 件` +
-        (lostPages.length ? `\n注意: 外した操作で開いた ${lostPages.join(", ")} はテストでは開きません（このあと ${lostPages.join(", ")} を操作する記録は使えません）` : ""),
+        (lostPages.length ? `\n注意: 外した操作で開いた ${lostPages.join(", ")} はテストでは開きません（${UNDECLARED_HOW(lostPages[0])}）` : "") +
+        (stillUsed.length ? `\n注意: 残っている記録が ${stillUsed.join(", ")} を使っています。その操作も undo で外してください（このままでは finish できません）` : ""),
     };
   }
 
@@ -899,10 +1054,27 @@ export class BrowserSession {
     };
     const notReached = async (after: string, p: string) =>
       fail(`${after}の後、15 秒待っても ${p} になりません${await this.whereNow()}（ログインに失敗した・アプリの応答が遅い・アプリが変わった可能性）`);
+    // seed の再生より前からあったページ（手順の途中の use-seed では、シナリオのコードに変数がある）
+    const keep = new Set(this.names.keys());
+    // 開くページの名前（page1, page2 …）を、seed を記録したときと同じにする（ほかに名前の付いたページが無いときだけ）
+    if (![...this.names.values()].some((n) => n !== "page")) this.pageSeq = 0;
+    /** 記録したときに操作していたページに切り替える（操作の少し後に開くページは、開くのを待つ） */
+    const follow = async (name: string | undefined, after: string) => {
+      if ((name ?? "page") === this.pageVar) return undefined;
+      const sw = await this.execute("tab", { name: name ?? "page", intent: "seed を記録したときと同じページに切り替える" });
+      return sw.ok ? undefined : fail(`${after}の後、ページ ${name ?? "page"} に切り替えられません（記録したときは別ウィンドウが開いた。アプリが変わった可能性）\n${sw.text}`);
+    };
     for (const st of seed.steps) {
       const out = await this.execute(st.call.name, st.call.input);
       if (!out.ok) return fail(`${st.code}（アプリが変わった可能性）\n${out.text}`);
+      const lost = await follow(st.on, st.code);
+      if (lost) return lost;
+      if (st.rebind) this.rebindPrimary(keep);
       if (st.waitAfter && !(await this.reachPath(st.waitAfter))) return notReached(st.code, st.waitAfter);
+    }
+    if (seed.endPage) {
+      const lost = await follow(seed.endPage, "最後の操作");
+      if (lost) return lost;
     }
     if (seed.endPath) {
       if (!(await this.reachPath(seed.endPath))) return notReached("最後の操作", seed.endPath);
@@ -910,6 +1082,8 @@ export class BrowserSession {
       await this.page.waitForLoadState("networkidle", { timeout: 3_000 }).catch(() => {});
     }
     drop();
+    // seed の終わりで操作しているページ（別ウィンドウのこともある）を、以降の最初のページ（page）にする
+    this.rebindPrimary(keep);
     return { ok: true, text: "" };
   }
 
@@ -927,18 +1101,23 @@ export class BrowserSession {
         ok: false,
         text: `${replayed.text}\n（別の利用者でログイン中なら、先に画面のログアウトを act で操作してから use-seed してください）`,
       };
-    this.record({ specStep: step, intent, kind: "goto", code: `await seeds[${q(seed.name)}](page);`, from });
+    // 別ウィンドウで終わる seed は、そのウィンドウを page として受け取る（page = await seeds['<name>'](page);）
+    const code = seedCallCode(seed.name);
+    this.record({ specStep: step, intent, kind: "goto", code, from });
     return {
       ok: true,
-      text:
-        `seed '${seed.name}' の操作 ${seed.steps.length} 件を再生しました（現在 ${this.urlPath()}）: ${seed.covers.join("、")}\n` +
-        `recorded: await seeds[${q(seed.name)}](page);`,
+      text: `seed '${seed.name}' の操作 ${seed.steps.length} 件を再生しました（現在 ${this.urlPath()}）: ${seed.covers.join("、")}\nrecorded: ${code}`,
     };
   }
 
-  /** 今の画面が path（URL パターンで比べる）になるまで待つ */
+  /**
+   * 今の画面が p になるまで待つ。パス（/login）はアプリのドメインの画面で、URL パターンで比べる（別ドメインの IdP の同じパスでは止まらない）。
+   * ホスト付き（idp.example.com/login）は別ドメインの画面
+   */
   private async reachPath(p: string, timeout = 15_000): Promise<boolean> {
-    return this.page.waitForURL((u) => urlPattern(u.pathname) === urlPattern(p), { timeout }).then(
+    const app = new URL(this.opts.baseURL).origin;
+    const at = (u: URL) => (p.startsWith("/") ? u.origin === app && urlPattern(u.pathname) === urlPattern(p) : u.host + u.pathname.replace(/;[^/]*/g, "") === p);
+    return this.page.waitForURL(at, { timeout }).then(
       () => true,
       () => false,
     );
@@ -954,32 +1133,43 @@ export class BrowserSession {
     const nonPre = this.steps.filter((s) => s.specStep !== 0);
     if (nonPre.length)
       return { ok: false, text: `save-seed は前提の操作（step: 0）だけを記録した時点で使ってください（手順の操作が ${nonPre.length} 件記録済み）` };
-    // テストは seed の状態から最初のページ（page）で始まるので、ほかのタブ・ウィンドウが開いていると状態を再現できない
-    if (this.pageVar !== "page" || this.openPages().length > 1)
-      return { ok: false, text: `save-seed は最初のページ（page）だけが開いている状態で使ってください（tab で page に戻り、ほかのページを閉じる）。\n${this.pageList()}` };
     const base = this.seed ? getSeed(this.seed) : undefined;
     const own = this.steps.filter((s) => s.call);
     if (!base && own.length === 0) return { ok: false, text: "前提を満たす操作が記録されていません" };
+    // seed は、いま操作しているページで終わる（ログインすると業務の画面が別ウィンドウで開くアプリでは、そのウィンドウ）。
+    // seed の関数はそのページを返すので、そのページを開いた操作が記録に入っている必要がある
+    this.claimLatePages();
+    const endPage = this.pageVar !== "page" ? this.pageVar : undefined;
+    const undeclared = undeclaredUses(this.steps);
+    if (undeclared.length) return { ok: false, text: `save-seed できません: ${undeclaredText(undeclared)}` };
+    if (endPage && !this.steps.some((s) => s.opens?.includes(endPage)))
+      return { ok: false, text: `save-seed できません: 操作中のページ ${endPage} を開いた操作が記録にありません（${UNDECLARED_HOW(endPage)}）\n${this.pageList()}` };
     const seed: Seed = {
       name: input.name,
       covers: [...new Set([...(base?.covers ?? []), ...input.covers])],
       base: base?.name,
       // base の操作も展開して持つ（seed の関数を単独で実行できるように）
       steps: [
-        ...(base?.steps ?? []).map((s, i, arr) => (i === arr.length - 1 && base?.endPath ? { ...s, waitAfter: base.endPath } : s)),
-        ...own.map((s) => ({ intent: s.intent, kind: s.kind, code: s.code, call: s.call! })),
+        // base の終わり: その画面になるのを待つ。別ウィンドウで終わる base なら、以降の操作はそのウィンドウを page として記録してある
+        ...(base?.steps ?? []).map((s, i, arr) =>
+          i === arr.length - 1 ? { ...s, ...(base?.endPath ? { waitAfter: base.endPath } : {}), ...(base?.endPage ? { rebind: base.endPage } : {}) } : s,
+        ),
+        ...own.map((s) => ({ intent: s.intent, kind: s.kind, code: s.code, call: s.call!, ...(s.pageAfter ? { on: s.pageAfter } : {}) })),
       ],
       endPath: new URL(this.page.url()).pathname,
+      ...(endPage ? { endPage } : {}),
       createdAt: new Date().toISOString(),
       createdBy: `${path.basename(this.opts.runDir)}/${this.opts.scenarioId}`,
     };
     saveSeed(seed);
     // 前提の操作は seed に移し、このシナリオも seed から始める扱いにする（生成テストは seeds['<name>'](page) + 開始画面への goto）
-    const diff = recordSteps(own, this.titles, `${this.opts.scenarioId}@${path.basename(this.opts.runDir)}`);
+    const diff = recordSteps(own, this.titles, `${this.opts.scenarioId}@${path.basename(this.opts.runDir)}`, this.opts.runDir);
     emitMapUpdate(this.opts.events, diff, { actor: this.opts.scenarioId, scenarioId: this.opts.scenarioId, by: "explore" });
     this.steps.length = 0;
     this.codeParts.clear();
     this.seed = seed.name;
+    // テストは seed の関数が返したページ（いま操作しているページ）を page として続ける
+    this.rebindPrimary();
     const start = this.urlPath();
     this.record(
       { specStep: 0, intent: `seed '${seed.name}' の状態で開始画面を開く`, kind: "goto", code: `await page.goto(${q(start)});` },
@@ -989,6 +1179,7 @@ export class BrowserSession {
       ok: true,
       text:
         `seed '${seed.name}' を保存しました（${seed.steps.length} 操作。満たす前提: ${seed.covers.join("、")}）。後続のシナリオは use-seed ${seed.name} で始められます。\n` +
+        (endPage ? `seed は別ウィンドウ（${endPage}）で終わります。以降はこのウィンドウが最初のページ（page）です（テストも page として受け取ります）。\n` : "") +
         `このシナリオの前提の操作も seed に移しました（テストは seed の状態から ${start} を開いて始まります）。このまま手順を続けてください。`,
     };
   }
@@ -997,7 +1188,7 @@ export class BrowserSession {
 
   private record(s: Omit<RecordedStep, "seq" | "url" | "call">, call: ToolCall | undefined = this.currentCall, parts?: CodeParts): void {
     const seq = ++this.seq;
-    this.steps.push({ seq, url: this.urlPath(), ...s, ...(call ? { call } : {}) });
+    this.steps.push({ seq, url: this.urlPath(), ...s, ...(this.pageVar !== "page" ? { pageAfter: this.pageVar } : {}), ...(call ? { call } : {}) });
     if (parts) this.codeParts.set(seq, parts);
   }
 
@@ -1231,6 +1422,45 @@ function effectsText(fx: OpEffects & { switched?: "opened" | "closed" }, s: Brow
   if (fx.switched === "closed") lines.push(`操作するページ: ${s.pageVar}`);
   if (fx.opened.length || fx.closed.length) lines.push(s.pageList());
   return lines.length ? `\n${lines.join("\n")}` : "";
+}
+
+/** 開いた操作が記録に無いページの直し方（探索担当への案内） */
+const UNDECLARED_HOW = (name: string) =>
+  `テストのコードに ${name} の宣言が無いので、${name} への操作は記録できません。tab ${name} --close で閉じて元のページに戻り、${name} を開く操作を act でやり直してください。新しいページとして開き直され、記録されます`;
+
+/**
+ * 記録したコードが使っているのに、それより前に宣言の無い変数（page2・download1 など）。
+ * 記録はそのままテストのコードになるので、保存（finish・save-seed）の前に確かめる。空なら問題なし
+ */
+export function undeclaredUses(steps: Pick<RecordedStep, "code">[]): { name: string; index: number; line: string }[] {
+  const declared = new Set(["page"]);
+  const out: { name: string; index: number; line: string }[] = [];
+  for (const [index, st] of steps.entries()) {
+    for (const line of st.code.split("\n")) {
+      // 文字列・正規表現・コメントの中は見ない
+      const bare = line
+        .replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`(?:[^`\\]|\\.)*`/g, "''")
+        .replace(/\(\/(?:[^/\\\n]|\\.)+\/[a-z]*\)/g, "()")
+        .replace(/\/\/.*$/, "");
+      const decl = bare.match(/^\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)/)?.[1];
+      for (const m of bare.matchAll(/(?<![\w$.])((?:page|download|dialogs?)\d+)(?![\w$])/g)) {
+        if (m[1] !== decl && !declared.has(m[1]) && !out.some((o) => o.name === m[1])) out.push({ name: m[1], index, line: line.trim() });
+      }
+      if (decl) declared.add(decl);
+    }
+  }
+  return out;
+}
+
+/** 宣言の無い変数を使っている記録の説明と直し方（finish を受け付けないときに返す） */
+export function undeclaredText(uses: ReturnType<typeof undeclaredUses>): string {
+  const first = uses[0].name;
+  return (
+    `記録したコードが、宣言の無い変数を使っています（このままではテストが動きません）:\n` +
+    uses.map((u) => `- ${u.name}: ${u.index + 1} 件目の記録「${u.line}」`).join("\n") +
+    `\n${first} を開いた操作が記録に無い（undo で外した・記録の外で開いた）のが原因です。${first} を使っている記録を undo で外し、` +
+    `tab ${first} --close で閉じてから、開く操作を act でやり直してください`
+  );
 }
 
 /**

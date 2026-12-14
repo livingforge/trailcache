@@ -1,12 +1,13 @@
 import path from "node:path";
 import type { Browser, Page } from "@playwright/test";
 import { BrowserSession, emitMapUpdate, emitPosition } from "./browser-tools.ts";
-import { config } from "./config.ts";
+import { basePath, config, entryPath } from "./config.ts";
 import { EventLog } from "./events.ts";
 import { noteButtons, recordProbe, safeButtonsOn, type ProbeEffect } from "./buttons.ts";
 import { toCode, toLocator, type LocatorSpec } from "./locator.ts";
 import { cleanHeading, loadScreenMap, NO_SEED, recordAccess, recordCrawl, stableParts, stripData, thumbsDir, urlPattern, type AccessState, type CrawlRecord, type ScreenAccess } from "./screen-map.ts";
-import { getSeed } from "./seeds.ts";
+import { getSeed, saveSeed } from "./seeds.ts";
+import { blockedNote, gotoSettled, notAllowedOrigin, hasPasswordField, isAppUrl, isLoginScreen, loadAuthGate, recordAuthGate, screenKey, stableUrl, watchSettle } from "./auth-gate.ts";
 
 /**
  * クローラー（LLM なし）: 対象アプリのリンクを幅優先でたどり、画面と操作できそうな要素を画面マップに「見えただけ（未検証）」として追加する。
@@ -119,6 +120,39 @@ const samePattern = (a: string, b: string) => urlPattern(a).replace(/(.)\/$/, "$
 
 /** サムネイル用のスクリーンショット（表示範囲だけ。撮れなければ無し） */
 const thumbOf = (page: Page): Promise<Buffer | undefined> => page.screenshot({ type: "jpeg", quality: 55, timeout: 5_000 }).catch(() => undefined);
+
+/**
+ * 開いたままのページ（ボタンで開いた別ウィンドウ）を、その場で画面として読み取る。
+ * 別ウィンドウの URL を後から開き直しても、同じ画面にならないことがある（開いた元のウィンドウや POST の値に頼る画面）。
+ * 開いた時点の見た目と要素を残しておけば、画面遷移の図に画像の無い画面が残らない
+ */
+async function captureScreen(p: Page): Promise<CrawlRecord | undefined> {
+  try {
+    await p.waitForLoadState("load", { timeout: 3_000 }).catch(() => {});
+    const snap = await p.locator("body").ariaSnapshot({ timeout: 5_000 }).catch(() => "");
+    const heading = await headingOf(p);
+    return { url: screenKey(p.url()), title: await p.title().catch(() => ""), ...(heading ? { heading } : {}), elements: parseAria(snap).elements, links: [], shot: await thumbOf(p) };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * ページの iframe（フレームで組んだ画面の frame も）に表示しているアプリの画面。name は iframe の title・name・id。
+ * 中の画面はページの URL に現れないので、そのままでは画面マップに入らない（図に画面も画像も出ない）。中のページも画面としてたどる
+ */
+async function innerScreens(page: Page): Promise<{ url: string; name: string }[]> {
+  const out: { url: string; name: string }[] = [];
+  for (const f of page.frames()) {
+    if (f.parentFrame() !== page.mainFrame() || !isAppUrl(f.url())) continue;
+    const name = await f
+      .frameElement()
+      .then((el) => el.evaluate((e) => ((x: Element) => x.getAttribute("title") || x.getAttribute("name") || x.id || "")(e as unknown as Element)))
+      .catch(() => "");
+    out.push({ url: screenKey(f.url()), name });
+  }
+  return out;
+}
 
 interface Node {
   indent: number;
@@ -262,9 +296,12 @@ async function hrefLinks(page: Page, elements: ReturnType<typeof parseAria>["ele
   return links;
 }
 
-/** ログイン画面らしい（パスワード欄がある）。名前の付いていない欄もあるので DOM で数える */
-export async function isLoginPage(page: Page): Promise<boolean> {
-  return (await page.locator("input[type=password]").count().catch(() => 0)) > 0;
+
+/** 通った URL の並び（毎回変わる値を外す）: / → idp.example.com/authorize → idp.example.com/login */
+function chainText(nav: string[]): string {
+  const out: string[] = [];
+  for (const u of nav.map(stableUrl)) if (out[out.length - 1] !== u) out.push(u);
+  return out.join(" → ");
 }
 
 /** crawl 1 回（seed 1 つ）でログインし直す上限 */
@@ -288,13 +325,8 @@ async function probeButton(
   url: string,
   target: LocatorSpec,
   o: { dirty: boolean; seeded: boolean },
-): Promise<{ effect: ProbeEffect; to?: string; note?: string; snapshot?: ReturnType<typeof parseAria>; hrefsBefore?: Set<string> }> {
-  if (o.dirty) {
-    await page.goto(url);
-    await page.waitForLoadState("domcontentloaded");
-    await page.waitForLoadState("networkidle", { timeout: 3_000 }).catch(() => {});
-    await page.waitForTimeout(300);
-  }
+): Promise<{ effect: ProbeEffect; to?: string; note?: string; snapshot?: ReturnType<typeof parseAria>; hrefsBefore?: Set<string>; popup?: CrawlRecord }> {
+  if (o.dirty) await gotoSettled(page, url);
   const loc = toLocator(page, target);
   if ((await loc.count().catch(() => 0)) === 0) return { effect: "error", note: "ボタンが見つからない" };
   // 無効なボタン（1ページ目の「前のページへ」など）は押せない。待たずに飛ばす
@@ -309,23 +341,30 @@ async function probeButton(
       .evaluateAll((els) => els.map((e) => (e as HTMLAnchorElement).href))
       .catch(() => [] as string[]),
   );
+  // 押した後の移動（ログアウト → IdP のように何度か移るものも）が終わるまで待つ
+  const w = watchSettle(page);
   try {
     await loc.first().click({ timeout: 3_000 });
+    await w.settle({ max: 6_000 });
   } catch (err) {
     return { effect: "error", note: String((err as Error).message).split("\n")[0] };
+  } finally {
+    w.dispose();
   }
-  await page.waitForLoadState("domcontentloaded").catch(() => {});
-  await page.waitForTimeout(500);
   const appOrigin = new URL(config.baseURL).origin;
   const opened = ctx.pages().filter((p) => !before.has(p));
   if (opened.length) {
     await opened[0].waitForLoadState("domcontentloaded").catch(() => {});
     const u = new URL(opened[0].url());
+    // 閉じる前に、開いたウィンドウをその場で読み取る（後から URL を開き直しても同じ画面にならないことがある）
+    const popup = u.origin === appOrigin ? await captureScreen(opened[0]) : undefined;
     for (const p of opened) await p.close().catch(() => {});
-    return u.origin === appOrigin ? { effect: "opened_tab", to: u.pathname + u.search } : { effect: "opened_tab", note: `アプリの外を新しいタブで開く（${u.origin}）` };
+    return u.origin === appOrigin
+      ? { effect: "opened_tab", to: u.pathname + u.search, ...(popup ? { popup } : {}) }
+      : { effect: "opened_tab", note: `アプリの外を新しいタブで開く（${u.origin}）` };
   }
   const u = new URL(page.url());
-  if (page.url() !== urlBefore && o.seeded && (await isLoginPage(page))) return { effect: "logged_out", to: u.pathname };
+  if (page.url() !== urlBefore && o.seeded && (await isLoginScreen(page))) return { effect: "logged_out", to: screenKey(u.href) };
   if (u.origin !== appOrigin) return { effect: "navigated", note: `アプリの外に移る（${u.origin}）` };
   if (urlPattern(u.pathname) !== urlPattern(new URL(urlBefore).pathname)) return { effect: "navigated", to: u.pathname + u.search };
   const snap = await page.locator("body").ariaSnapshot({ timeout: 5_000 }).catch(() => "");
@@ -378,7 +417,9 @@ async function crawlOne(
   try {
     const origin = new URL(config.baseURL).origin;
     // from: そのリンクを見つけた画面（ダッシュボードで、どこから来たかを描く）
-    const queue: { path: string; from?: string }[] = [{ path: opts.start ?? "/" }];
+    // 開始位置の既定は baseURL のパス（/app/ の下で動くアプリで、サーバーの直下 / をたどらない）
+    const entry = opts.start ?? entryPath();
+    const queue: { path: string; from?: string }[] = [{ path: entry }];
     const visited = new Set<string>();
     let previous: string | undefined;
     while (queue.length && pages.length < opts.max) {
@@ -387,22 +428,40 @@ async function crawlOne(
       visited.add(urlPattern(target));
       const page = session.page;
       let status = 0;
+      let nav: string[] = [];
       apiErrors.length = 0;
+      const blockedBefore = new Set(session.blockedNavigations);
+      /** 許可していない別ドメインへ飛ばされて止めた（未ログインで別ドメインの IdP に飛ばされたなど）: 記録してたどらない */
+      const blockedNow = () => {
+        const blocked = [...session.blockedNavigations].filter((o) => !blockedBefore.has(o));
+        if (!blocked.length) return false;
+        notes.push(`${target}: ${blockedNote(blocked)}`);
+        redirects.push({
+          pattern: urlPattern(target),
+          access: { state: "redirect", reason: `${blocked.join(", ")} に移る（通信を許可していない別ドメイン）`, to: new URL(blocked[0]).host, url: target },
+        });
+        return true;
+      };
       try {
-        status = (await page.goto(target))?.status() ?? 0;
-        await page.waitForLoadState("domcontentloaded");
-        // 一覧のデータが遅れて届く画面: 届く前の画面を基準にすると、後から出た行のリンクを「ボタンを押したら出た」と取り違える
-        await page.waitForLoadState("networkidle", { timeout: 3_000 }).catch(() => {});
-        await page.waitForTimeout(300);
+        // 一覧のデータが遅れて届く画面（届く前の画面を基準にすると、後から出た行のリンクを「ボタンを押したら出た」と取り違える）、
+        // ログインを確かめてから移動する画面、何度も移るリダイレクト（アプリ → IdP → IdP のログイン画面）: URL と通信が落ち着くまで待つ
+        ({ status, nav } = await gotoSettled(page, target));
       } catch (err) {
-        notes.push(`${target}: 開けません（${String((err as Error).message).split("\n")[0]}）`);
+        if (!blockedNow()) notes.push(`${target}: 開けません（${String((err as Error).message).split("\n")[0]}）`);
         continue;
       }
-      const u = new URL(page.url());
-      const landed = u.pathname + u.search;
+      if (blockedNow()) continue;
+      const landedHref = page.url();
+      const outside = notAllowedOrigin(landedHref);
+      if (outside) notes.push(`${target}: ${blockedNote([outside])}`);
+      // アプリ内はパス＋クエリ、別ドメインは完全な URL（画面マップではホスト付きのパターンになる）
+      const landed = screenKey(landedHref);
+      const external = !isAppUrl(landedHref);
+      const moved = urlPattern(landed) !== urlPattern(target);
+      const login = await isLoginScreen(page);
       // seed でログインしたのにログイン画面に戻された: ログインが失われている（直前に開いた画面でログアウトされた、
       // セッションが切れたなど）。このままたどるとログイン画面だけを集めるので、ログインし直してこの画面からやり直す
-      if (opts.seed && urlPattern(landed) !== urlPattern(target) && (await isLoginPage(page))) {
+      if (opts.seed && moved && login) {
         visited.delete(urlPattern(target));
         if (lostOn.has(urlPattern(target))) {
           visited.add(urlPattern(target));
@@ -424,15 +483,26 @@ async function crawlOne(
       }
       previous = landed;
       // リダイレクトされた（未ログインで /login に戻されたなど）場合は、着地した画面として扱う
-      if (urlPattern(landed) !== urlPattern(target)) {
-        notes.push(`${target} → ${landed} にリダイレクト`);
+      let gate = login;
+      if (moved) {
+        const chain = chainText(nav);
+        notes.push(`${target} → ${chain.includes(" → ") ? chain.split(" → ").slice(1).join(" → ") : landed} にリダイレクト`);
+        // 未ログインで入口を開いて飛ばされた先にログインの入力欄がある: そこをログイン画面として覚える（URL の形では決めない）。
+        // 利用者名だけを先に入れる画面（パスワード欄がまだ無い）も、入口から飛ばされた先ならログイン画面とみなす
+        if (!opts.seed && target === entry && !loadAuthGate() && (login || (await looksLikeLoginForm(page)))) {
+          recordAuthGate({ pattern: urlPattern(landed), url: stableUrl(landedHref), entry: target, via: "redirect", chain: nav.map(stableUrl) });
+          notes.push(`${target} を開くと ${stableUrl(landedHref)} に移るので、そこをログイン画面として覚えました`);
+          gate = true;
+        }
         if (!samePattern(landed, target))
           redirects.push({
             pattern: urlPattern(target),
-            access: (await isLoginPage(page))
+            access: gate
               ? { state: "denied", reason: `ログインが要る（${urlPattern(landed)} に移る）`, url: target }
               : { state: "redirect", reason: `${urlPattern(landed)} に移る`, to: urlPattern(landed), url: target },
           });
+        // 別ドメイン（IdP・外部サービス）の画面はたどらない（ボタンも押さない）。移ったことだけを記録する
+        if (external) continue;
         if (visited.has(urlPattern(landed))) continue;
         visited.add(urlPattern(landed));
       }
@@ -442,7 +512,6 @@ async function crawlOne(
       // 見出しとサムネイルは、ボタンを押してみる前（開いたままの状態）で取る
       const heading = await headingOf(page);
       const shot = await thumbOf(page);
-      const login = await isLoginPage(page);
       const access = await readAccess(page, status, apiErrors);
       const links: CrawledPage["links"] = [];
       // before: その要素を出すのに先に要る操作（メニューを開くボタンを押すなど）
@@ -465,6 +534,12 @@ async function crawlOne(
         }
       };
       collectLinks([...parsed.links, ...(await hrefLinks(page, parsed.elements))], await newTabHrefs(page));
+      // iframe・frame の中に表示しているアプリの画面も、画面としてたどる（遷移は「iframe の中に表示」として残す）
+      for (const fr of await innerScreens(page)) {
+        if (urlPattern(fr.url) === urlPattern(landed) || DANGEROUS.test(fr.url) || links.some((x) => x.to === fr.url)) continue;
+        links.push({ code: `// iframe${fr.name ? `「${fr.name}」` : ""}の中に表示（中の要素は --frame で指定）`, to: fr.url, label: `iframe${fr.name ? `: ${fr.name}` : ""}` });
+        if (!visited.has(urlPattern(fr.url))) queue.push({ path: fr.url, from: landed });
+      }
       const elements = [...parsed.elements];
       // ボタンを記録し、safe と判断済みのもの（タブ・LLM が分類したもの）を押して、リンク以外の遷移と隠れた要素を見つける
       const pattern = urlPattern(landed);
@@ -501,6 +576,11 @@ async function crawlOne(
             r.effect === "navigated" ? probes.navigated++ : probes.opened++;
             links.push({ code: r.effect === "opened_tab" ? `${code} // 新しいページで開く` : code, to: r.to, target: b.target });
             if (!visited.has(urlPattern(r.to))) queue.push({ path: r.to, from: landed });
+            // 開いた別ウィンドウは、その場で読み取った内容（見た目・要素）を先に記録しておく
+            if (r.popup) {
+              const popupDiff = recordCrawl([r.popup], { seed: opts.seed, since: opts.since });
+              if (opts.events) emitMapUpdate(opts.events, popupDiff, { actor, by: "crawl", note: `${pattern} の「${b.target.name}」で開いた別ウィンドウを記録` });
+            }
           } else if (r.snapshot) {
             // 同じ画面のまま: メニュー・ダイアログ・タブの中身など、押して初めて出た要素とリンクを足す
             const have = new Set(elements.map((e) => `${e.target.value}|${e.target.name}`));
@@ -525,7 +605,7 @@ async function crawlOne(
           recordProbe(key, { at: new Date().toISOString(), effect, ...(r.to ? { to: r.to } : {}), ...(r.note ? { note: r.note } : {}) });
         }
       }
-      const crawled: CrawledPage = { url: landed, title, ...(heading ? { heading } : {}), ...(login ? { login } : {}), access, elements, links };
+      const crawled: CrawledPage = { url: landed, title, ...(heading ? { heading } : {}), ...(gate ? { login: true } : {}), access, elements, links };
       pages.push(crawled);
       // スクリーンショットは画面マップに渡すだけで、結果（pages）には持たない
       const diff = recordCrawl([{ ...crawled, shot }], { seed: opts.seed, since: opts.since });
@@ -574,19 +654,23 @@ async function checkAccess(
         const page = session.page;
         apiErrors.length = 0;
         let status = 0;
+        const blockedBefore = new Set(session.blockedNavigations);
+        const blocked = () => [...session.blockedNavigations].filter((o) => !blockedBefore.has(o));
         try {
-          status = (await page.goto(t.url, { timeout: 15_000 }))?.status() ?? 0;
-          await page.waitForLoadState("domcontentloaded");
-          await page.waitForLoadState("networkidle", { timeout: 3_000 }).catch(() => {});
-          await page.waitForTimeout(300);
+          ({ status } = await gotoSettled(page, t.url));
         } catch (err) {
-          access = { state: "error", reason: String((err as Error).message).split("\n")[0].slice(0, 80), url: t.url };
+          access = blocked().length
+            ? { state: "redirect", reason: `${blocked().join(", ")} に移る（通信を許可していない別ドメイン）`, to: new URL(blocked()[0]).host, url: t.url }
+            : { state: "error", reason: String((err as Error).message).split("\n")[0].slice(0, 80), url: t.url };
           break;
         }
-        const landed = new URL(page.url());
-        const to = landed.pathname + landed.search;
+        if (blocked().length) {
+          access = { state: "redirect", reason: `${blocked().join(", ")} に移る（通信を許可していない別ドメイン）`, to: new URL(blocked()[0]).host, url: t.url };
+          break;
+        }
+        const to = screenKey(page.url());
         if (!samePattern(to, t.url)) {
-          if (await isLoginPage(page)) {
+          if (await isLoginScreen(page)) {
             if (opts.seed && attempt === 0) {
               // ログインが失われたのか、この画面にログインし直しが要るのかを、ログインし直して確かめる
               await session.stop();
@@ -628,7 +712,7 @@ export async function crawl(
   const since = new Date().toISOString();
   const one = async (seed: string | undefined) => {
     const actor = seed ? `crawl:${seed}` : "crawl";
-    opts.events?.emit("crawl_start", { actor, seed, start: opts.start ?? "/", max });
+    opts.events?.emit("crawl_start", { actor, seed, start: opts.start ?? entryPath(), max });
     let result: Awaited<ReturnType<typeof crawlOne>> | undefined;
     try {
       result = await crawlOne(browser, { start: opts.start, seed, max, events: opts.events, probe: opts.probe ?? true, shared, since });
@@ -741,73 +825,215 @@ export async function extraAuthStep(page: Page): Promise<string> {
   return hit ? `画面に「${hit.trim().replace(/^- /, "").slice(0, 40)}」` : "";
 }
 
+/** 利用者名を先に入れる二段階のログインで、パスワードの画面に進むボタン */
+const NEXT_BUTTON = /^(?:次へ|次に進む|続ける|続行|next|continue)$/i;
+
+type AriaElement = ReturnType<typeof parseAria>["elements"][number];
+const nameOf = (e: AriaElement) => e.target.name ?? "";
+/** 名前の短いものを優先（「ログイン」と「社内SSOでログイン」なら「ログイン」） */
+const shortest = (els: AriaElement[]) => [...els].sort((a, b) => nameOf(a).length - nameOf(b).length)[0];
+
+/** 画面のログインの入力欄とボタン（名前から推定）。パスワード欄が無ければ、利用者名を先に入れる二段階の一段目の形かを見る */
+async function loginFormOf(page: Page): Promise<{ user?: AriaElement; pw?: AriaElement; button?: AriaElement; next?: AriaElement }> {
+  const snap = await page.locator("body").ariaSnapshot({ timeout: 5_000 }).catch(() => "");
+  const { elements } = parseAria(snap);
+  const roleIs = (e: AriaElement, role: string) => e.target.by === "role" && e.target.value === role;
+  const boxes = elements.filter((e) => roleIs(e, "textbox"));
+  const pw = boxes.find((e) => PASSWORD_FIELD.test(nameOf(e)));
+  // パスワード欄があれば、名前で分からなくてもほかの欄を利用者名とみなす。無ければ（二段階の一段目）名前で分かるものだけ
+  const user = boxes.find((e) => e !== pw && USER_FIELD.test(nameOf(e))) ?? (pw ? boxes.find((e) => e !== pw) : undefined);
+  const buttons = elements.filter((e) => roleIs(e, "button"));
+  return { user, pw, button: shortest(buttons.filter((e) => LOGIN_BUTTON.test(nameOf(e)))), next: shortest(buttons.filter((e) => NEXT_BUTTON.test(nameOf(e)))) };
+}
+
+/** ログインの入力の形がある（パスワード欄、または利用者名の欄と「ログイン」「次へ」ボタン） */
+export async function looksLikeLoginForm(page: Page): Promise<boolean> {
+  if (await hasPasswordField(page)) return true;
+  const f = await loginFormOf(page);
+  return !!f.user && !!(f.button || f.next);
+}
+
+/** ログイン不要のトップ画面にある、ログイン画面へのリンク・ボタン */
+async function loginLinkOf(page: Page): Promise<AriaElement | undefined> {
+  const snap = await page.locator("body").ariaSnapshot({ timeout: 5_000 }).catch(() => "");
+  const { elements } = parseAria(snap);
+  return shortest(elements.filter((e) => e.target.by === "role" && (e.target.value === "link" || e.target.value === "button") && LOGIN_BUTTON.test(nameOf(e)) && !DANGEROUS.test(nameOf(e))));
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * ログイン済みの seed を LLM なしで作る。
+ *   1. ログイン画面を探す: URL の形では決めず、入口（既定は baseURL のパス）を開いて飛ばされた先を見る。入口がログイン不要のトップ画面なら、
+ *      そこのログインへのリンクを 1 回だけ押す。どちらでもなければ /login を開く
+ *      （記録した操作はそのまま seed になる。入口を開くところから記録するので、毎回変わる URL ― SSO の state、;jsessionid= ― を直接開かない）
+ *   2. 利用者名・パスワードの欄とログインボタンを名前から推定して操作する（利用者名 → 次へ → パスワード の二段階にも対応）
+ *   3. アプリのドメインに戻り、ログイン画面でなくなったら save-seed し、ログイン画面の場所を画面マップに覚える（crawl の判定に使う）
+ * 推定できない画面は失敗と理由（reason）を返す（trailcache seed-login --run なら、その理由を添えて探索担当にログインを任せる。service.ts の loginTask）。
+ */
 export async function seedLogin(
   browser: Browser,
   opts: { name: string; user: string; password: string; path?: string; covers?: string },
 ): Promise<{ ok: boolean; text: string; reason?: string; from?: string; to?: string }> {
   const runDir = path.resolve(".trailcache", "seed-login");
-  const session = new BrowserSession(browser, { runDir, scenarioId: `seed-login-${opts.name}`, events: new EventLog(runDir, true), baseURL: config.baseURL });
-  await session.start();
-  const loginPath = opts.path ?? "/login";
-  const fail = (why: string) => ({ ok: false, reason: why, text: `seed '${opts.name}' を推定では作れません: ${why}` });
+  const newSession = async () => {
+    const s = new BrowserSession(browser, { runDir, scenarioId: `seed-login-${opts.name}`, events: new EventLog(runDir, true), baseURL: config.baseURL });
+    await s.start();
+    return s;
+  };
+  let session = await newSession();
+  const tried: string[] = [];
+  const fail = (why: string) => {
+    const reason = tried.length ? `${why}（ログイン画面を探して開いた場所: ${tried.join("、")}）` : why;
+    return { ok: false, reason, text: `seed '${opts.name}' を推定では作れません: ${reason}` };
+  };
   try {
     const step = async (name: string, input: Record<string, unknown>) => {
       const r = await session.execute(name, { ...input, step: 0 });
       if (!r.ok) throw new Error(r.text.split("\n").slice(0, 3).join(" "));
     };
-    await step("goto", { path: loginPath, intent: "ログイン画面を開く" });
-    // --path にログインが要る画面を指定した場合など、ログイン画面へリダイレクトされたらそこをログイン画面とみなす
-    const loginAt = new URL(session.page.url()).pathname;
-    const snap = await session.page.locator("body").ariaSnapshot({ timeout: 5_000 }).catch(() => "");
-    const { elements } = parseAria(snap);
-    const named = (e: (typeof elements)[number]) => e.target.name ?? "";
-    const boxes = elements.filter((e) => e.target.by === "role" && e.target.value === "textbox");
-    const pw = boxes.find((e) => PASSWORD_FIELD.test(named(e)));
-    const user = boxes.find((e) => e !== pw && USER_FIELD.test(named(e))) ?? boxes.find((e) => e !== pw);
-    // 名前の短いものを優先（「ログイン」と「社内SSOでログイン」なら「ログイン」）
-    const button = elements
-      .filter((e) => e.target.by === "role" && e.target.value === "button" && LOGIN_BUTTON.test(named(e)))
-      .sort((a, b) => named(a).length - named(b).length)[0];
-    if (!user || !pw || !button)
-      return fail(`${loginAt} で${[!user && "利用者名の欄", !pw && "パスワードの欄", !button && "ログインボタン"].filter(Boolean).join("・")}が見つからない`);
-    await step("act", { target: user.target, action: "fill", value: opts.user, intent: `${named(user)}を入力` });
-    await step("act", { target: pw.target, action: "fill", value: opts.password, intent: `${named(pw)}を入力` });
-    // ログイン画面に最初からお知らせ（role=alert）があるなら、エラー表示での打ち切りは使わない
-    const alertBefore = (await session.page.getByRole("alert").filter({ hasText: /\S/ }).count()) > 0;
-    await step("act", { target: button.target, action: "click", intent: `${named(button)}を押す` });
-    // ログイン画面から離れるのを待つ（応答の遅いアプリ向けに長め）。エラー表示（role=alert）が出たらそこで打ち切る
-    const leaving = session.page.waitForURL((u) => urlPattern(u.pathname) !== urlPattern(loginAt), { timeout: 15_000 }).then(
-      () => true,
-      () => false,
-    );
-    const alerted = session.page
-      .getByRole("alert")
-      .filter({ hasText: /\S/ })
-      .first()
-      .waitFor({ state: "visible", timeout: 15_000 })
-      .then(
-        () => false,
-        () => false,
-      );
-    let left = await (alertBefore ? leaving : Promise.race([leaving, alerted]));
-    // エラー表示とログイン後の画面への遷移が同時に起きることもあるので、少しだけ様子を見る
-    if (!left) left = await session.page.waitForURL((u) => urlPattern(u.pathname) !== urlPattern(loginAt), { timeout: 1_000 }).then(() => true, () => false);
-    if (!left) {
-      const alert = await session.page.getByRole("alert").first().textContent({ timeout: 500 }).catch(() => null);
-      return fail(`ログインボタンを押しても ${loginAt} のまま${alert ? `（画面の表示: ${alert.trim()}）` : ""}`);
+    /**
+     * 再生でも待つ画面（seed の操作の番号 → 画面）。ログインを確かめてから JS で移るアプリでは、入口を開いた直後にはまだログイン画面が無い。
+     * 記録した操作だけを再生すると入力欄が見つからないので、画面が移った操作に「この画面になるまで待つ」を付ける
+     */
+    const waits = new Map<number, string>();
+    const waitKey = (href: string) => {
+      const u = new URL(stableUrl(href), config.baseURL);
+      return isAppUrl(u.href) ? u.pathname : u.host + u.pathname;
+    };
+    /** 操作して、URL と通信が落ち着くまで待つ（リダイレクトの連鎖・ログインを確かめてからの移動も待つ）。通った URL を返す */
+    const settled = async (name: string, input: Record<string, unknown>) => {
+      const w = watchSettle(session.page);
+      const before = name === "goto" ? "" : urlPattern(screenKey(session.page.url()));
+      try {
+        await step(name, input);
+        await w.settle();
+        const after = urlPattern(screenKey(session.page.url()));
+        const moved = name === "goto" ? after !== urlPattern(String(input.path)) : after !== before;
+        if (moved) waits.set(session.steps.length - 1, waitKey(session.page.url()));
+        return [...w.nav];
+      } finally {
+        w.dispose();
+      }
+    };
+    const blocked = () => {
+      const origins = new Set([...session.blockedNavigations, notAllowedOrigin(session.page.url())].filter(Boolean));
+      return origins.size ? blockedNote([...origins]) : "";
+    };
+    const where = () => (/^https?:/i.test(session.page.url()) ? stableUrl(session.page.url()) : `開けなかった画面（${session.page.url()}）`);
+    const ready = (f: Awaited<ReturnType<typeof loginFormOf>>) => !!f.user && !!(f.pw ? f.button ?? f.next : f.next ?? f.button);
+
+    // 1. ログイン画面を探す
+    const entry = opts.path ?? entryPath();
+    /** 入口からログイン画面に行けないときに試す、よくある場所（baseURL のフォルダーの下の login） */
+    const guess = `${basePath()}login`;
+    let nav = await settled("goto", { path: entry, intent: "アプリの入口を開く（未ログインならログイン画面に移る）" });
+    if (blocked()) return fail(blocked());
+    let via: "redirect" | "link" | "direct" = urlPattern(screenKey(session.page.url())) === urlPattern(entry) ? "direct" : "redirect";
+    tried.push(via === "direct" ? entry : `${entry} → ${where()}`);
+    let form = await loginFormOf(session.page);
+    if (!opts.path && !ready(form)) {
+      // 入口がログイン不要のトップ画面: そこのログインへのリンク・ボタンを 1 回だけ押す
+      const link = await loginLinkOf(session.page);
+      if (link) {
+        nav = [...nav, ...(await settled("act", { target: link.target, action: "click", intent: `${nameOf(link)}を押す` }))];
+        if (blocked()) return fail(blocked());
+        via = "link";
+        tried.push(`「${nameOf(link)}」→ ${where()}`);
+        form = await loginFormOf(session.page);
+      }
+      if (!ready(form)) {
+        // 最後の手: よくある場所（baseURL のフォルダーの下の login。/login、/app/login）を直接開く。入口から辿った記録は使わないので、ブラウザごとやり直す
+        await session.stop();
+        session = await newSession();
+        waits.clear();
+        nav = await settled("goto", { path: guess, intent: "ログイン画面を開く" });
+        via = "direct";
+        tried.push(urlPattern(screenKey(session.page.url())) === urlPattern(guess) ? guess : `${guess} → ${where()}`);
+        form = await loginFormOf(session.page);
+      }
     }
-    await session.page.waitForLoadState("domcontentloaded");
+    const loginAt = session.page.url();
+    const loginPatterns = new Set([urlPattern(screenKey(loginAt))]);
+
+    // 2. 入力してログインする
+    if (!form.user || !(form.pw ? form.button ?? form.next : form.next ?? form.button))
+      return fail(
+        `${where()} で${[!form.user && "利用者名の欄", !form.pw && !form.next && "パスワードの欄（または「次へ」ボタン）", form.pw && !form.button && !form.next && "ログインボタン"].filter(Boolean).join("・")}が見つからない`,
+      );
+    const user = form.user;
+    await step("act", { target: user.target, action: "fill", value: opts.user, intent: `${nameOf(user)}を入力` });
+    if (!form.pw) {
+      // 二段階（利用者名 → 次へ → パスワード）。IdP では次の画面の URL が変わることもある
+      const next = (form.next ?? form.button)!;
+      await settled("act", { target: next.target, action: "click", intent: `${nameOf(next)}を押す` });
+      form = await loginFormOf(session.page);
+      loginPatterns.add(urlPattern(screenKey(session.page.url())));
+      if (!form.pw) return fail(`${where()} で利用者名を入れて「${nameOf(next)}」を押しても、パスワードの欄が出ない`);
+    }
+    const pw = form.pw!;
+    const button = (form.button ?? form.next)!;
+    if (!button) return fail(`${where()} でログインボタンが見つからない`);
+    await step("act", { target: pw.target, action: "fill", value: opts.password, intent: `${nameOf(pw)}を入力` });
+    // ログイン画面に最初からお知らせ（role=alert）があるなら、エラー表示での打ち切りは使わない
+    const alerts = () => session.page.getByRole("alert").filter({ hasText: /\S/ });
+    const alertBefore = (await alerts().count()) > 0;
+    const w = watchSettle(session.page);
+    let done = false;
+    try {
+      await step("act", { target: button.target, action: "click", intent: `${nameOf(button)}を押す` });
+      // 3. ログインが済んだ = アプリのドメインに戻り、ログイン画面でなくなった（パスワード欄が無く、ログイン画面の場所から離れたか入力欄が消えた）。
+      // URL が変わったかだけで決めると、IdP の中で画面が進んだだけ（ID → パスワード → 同意）でも済んだとみなしてしまう
+      const loggedIn = async () => {
+        const href = session.page.url();
+        if (!isAppUrl(href) || (await hasPasswordField(session.page))) return false;
+        if (!loginPatterns.has(urlPattern(screenKey(href)))) return true;
+        return !(await toLocator(session.page, user.target).first().isVisible().catch(() => false));
+      };
+      // 応答の遅いアプリ向けに長め。エラー表示（role=alert）が出たら、少しだけ様子を見て打ち切る（表示と遷移が同時に起きることもある）
+      const deadline = Date.now() + 15_000;
+      let alertAt = 0;
+      while (Date.now() < deadline && !session.page.isClosed()) {
+        // ログインすると業務の画面が別ウィンドウで開くアプリ: 押した少し後に開いたウィンドウも追う（seed はそのウィンドウで終わる）
+        await session.followLatePages();
+        if (await loggedIn()) {
+          done = true;
+          break;
+        }
+        if (!alertBefore && !alertAt && (await alerts().first().isVisible().catch(() => false))) alertAt = Date.now();
+        if (alertAt && Date.now() - alertAt > 1_000) break;
+        await sleep(200);
+      }
+      // ログイン後のリダイレクト（IdP → /callback → /）が終わるまで待つ
+      if (done) await w.settle();
+      nav = [...nav, ...w.nav];
+    } finally {
+      w.dispose();
+    }
+    if (!done) {
+      const alert = await alerts().first().textContent({ timeout: 500 }).catch(() => null);
+      const stay = isAppUrl(session.page.url()) ? `${where()} のまま` : `アプリに戻らない（${where()}）`;
+      return fail(`ログインボタンを押しても ${stay}${alert ? `（画面の表示: ${alert.trim()}）` : ""}`);
+    }
     // 二段階認証（メールの確認コードなど）の画面に移っただけなら、ログインは済んでいない。
     // 確認コードは毎回変わるので、記録した操作の再生（seed）では通れない
     const extra = await extraAuthStep(session.page);
     if (extra) return fail(`パスワードの後に追加の認証を求められた（${new URL(session.page.url()).pathname}。${extra}）。確認コードは毎回変わるので、seed の再生ではログインできない`);
     const r = await session.execute("save-seed", { name: opts.name, covers: [opts.covers ?? `${opts.name}でログイン済み`], intent: "ログイン済みの状態を seed にする" });
     if (!r.ok) return fail(r.text);
-    const landed = new URL(session.page.url()).pathname;
+    const saved = getSeed(opts.name);
+    if (saved && waits.size) {
+      for (const [i, p] of waits) if (saved.steps[i]) saved.steps[i].waitAfter = p;
+      saveSeed(saved);
+    }
+    // ログイン画面の場所を覚える（crawl・アクセス確認が、別ドメインや /auth/…/login.jsp のような場所でもログイン画面と分かるように）。
+    // 入口そのものがログイン画面（direct）なら覚えない: ログイン後に同じ場所が業務の画面になるので、場所では判定できない
+    if (via !== "direct") recordAuthGate({ pattern: urlPattern(screenKey(loginAt)), url: stableUrl(loginAt), entry, via, chain: chainText(nav).split(" → ") });
+    const landed = screenKey(session.page.url());
     return {
       ok: true,
-      text: `seed '${opts.name}' を作成（${opts.user} でログイン → ${landed}。covers: ${opts.covers ?? `${opts.name}でログイン済み`}。LLM 不使用）`,
-      from: urlPattern(loginAt),
+      text: `seed '${opts.name}' を作成（ログイン画面: ${via === "direct" ? stableUrl(loginAt) : chainText(nav.slice(0, nav.indexOf(loginAt) + 1 || undefined))}。${opts.user} でログイン → ${urlPattern(landed)}。covers: ${opts.covers ?? `${opts.name}でログイン済み`}。LLM 不使用）`,
+      from: urlPattern(screenKey(loginAt)),
       to: urlPattern(landed),
     };
   } catch (err) {

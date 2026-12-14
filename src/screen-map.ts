@@ -30,7 +30,10 @@ export interface Screen {
   title?: string;
   /** 画面の見出し（main の最上位の h1〜h3。レコード ID は除く）。SPA ではタイトルが全画面で同じことが多いので、画面の名前にはこちらを使う */
   heading?: string;
-  /** クローラーが撮ったサムネイル（knowledgeDir/screens/<file>） */
+  /**
+   * サムネイル（knowledgeDir/screens/<file>）。クローラーが撮る。クローラーが開けない画面（探索の操作でだけ開く別ウィンドウ、
+   * POST の先の画面など）は、探索のときのスクリーンショットを使う（score 0。後でクローラーが撮れたら置き換わる）
+   */
   thumb?: ScreenThumb;
   /** 最後に開いた具体的な URL（パス＋クエリ）。ほかの利用者で開けるか確かめるときに使う */
   example?: string;
@@ -103,6 +106,25 @@ export interface ScreenMap {
    * 誤ってまとめたときは、人がその項目に "off": true を書く（消すと次に保存するときにまた見つける）か、fixed に区切りを足す
    */
   params?: ParamSegment[];
+  /** ログイン画面の場所（未ログインで入口を開いたときに飛ばされた先。src/auth-gate.ts が覚えて、ログイン画面の判定に使う） */
+  authGate?: AuthGate;
+}
+
+/**
+ * ログイン画面の場所。URL の形（/login、/auth/…/login.jsp、別ドメインの IdP）では決めず、実際に飛ばされた先を覚える
+ */
+export interface AuthGate {
+  /** ログイン画面のパターン（別ドメインならホスト付き: idp.example.com/login） */
+  pattern: string;
+  /** ログイン画面の URL（毎回変わる値を外したもの。案内用。この URL を直接開く操作は記録しない） */
+  url: string;
+  /** ログインを始める入口（ここを開くとログイン画面に移る。seed もここを開くところから記録する） */
+  entry: string;
+  /** redirect: 入口を開くと飛ばされる / link: 入口のリンクから開く / direct: 入口がログイン画面 */
+  via: "redirect" | "link" | "direct";
+  /** 入口からログイン画面までに通った URL（毎回変わる値を外したもの） */
+  chain?: string[];
+  at: string;
 }
 
 /**
@@ -342,7 +364,8 @@ export function urlPattern(u: string): string {
   let host = "";
   try {
     const url = new URL(u, "http://x");
-    p = url.pathname;
+    // ;jsessionid=… のような区切りの中のパラメーター（毎回変わる）は画面の区別に使わない
+    p = url.pathname.replace(/;[^/]*/g, "");
     if (/^https?:\/\//i.test(u) && url.origin !== appOrigin()) host = url.host;
   } catch {}
   const pattern =
@@ -358,6 +381,12 @@ const RESERVED_SEGMENT = /^(?:new|create|add|edit|import|export|search|settings|
 /** 読める名前の区切り（英数字を - _ . でつないだもの。ballpoint-pen-05-black） */
 const SLUG_SEGMENT = /^[a-z0-9]+(?:[-_.][a-z0-9]+)+$/i;
 
+/**
+ * プログラムのファイル名の区切り（orderList.jsp、login.do、index.html）。画面そのものを表すので、データで変わる区切りとはみなさない
+ * （読める名前の形（英数字を . でつないだもの）に当たるので、除かないと /app/ の下の JSP の画面が全部 /app/:slug にまとまる）
+ */
+const PAGE_FILE = /\.(?:jspx?|jsf|faces|do|action|html?|xhtml|php\d?|aspx?|ashx|cgi|pl|cfm|seam)$/i;
+
 export function applyParams(pattern: string, params: ParamSegment[]): string {
   if (!params.length || !pattern.startsWith("/")) return pattern;
   const segs = pattern.split("/");
@@ -365,7 +394,7 @@ export function applyParams(pattern: string, params: ParamSegment[]): string {
     if (!segs[i] || segs[i].startsWith(":")) continue;
     const parent = segs.slice(0, i).join("/") || "/";
     const p = params.find((x) => x.parent === parent && !x.off);
-    if (p && !p.fixed?.includes(segs[i]) && !RESERVED_SEGMENT.test(segs[i])) segs[i] = p.name;
+    if (p && !p.fixed?.includes(segs[i]) && !RESERVED_SEGMENT.test(segs[i]) && !PAGE_FILE.test(segs[i])) segs[i] = p.name;
   }
   return segs.join("/") || "/";
 }
@@ -432,7 +461,7 @@ function learnParams(map: ScreenMap): boolean {
     // :scope: 下に共通する画面の、最初の区切りが 2 種類以上の名前（new・edit・:id だけが共通なのは、
     // 経費と出張のように別の業務が同じ作りをしているだけ）。その区切り自体がメニューの行き先なら業務の画面なので除く
     const navTarget = new Set(map.transitions.filter((t) => t.nav).map((t) => t.to));
-    const sub = [...kids].filter(([k]) => !navTarget.has(joinPath(parent, k))).map(([k, r]) => [k, new Set([...r].filter(Boolean))] as const);
+    const sub = [...kids].filter(([k]) => !navTarget.has(joinPath(parent, k)) && !PAGE_FILE.test(k)).map(([k, r]) => [k, new Set([...r].filter(Boolean))] as const);
     const sharedNames = (a: Set<string>, b: Set<string>) =>
       new Set([...a].filter((x) => b.has(x)).map((x) => x.split("/")[0]).filter((h) => !h.startsWith(":") && !RESERVED_SEGMENT.test(h))).size;
     const scoped = sub.filter(([k, r]) => sub.some(([k2, r2]) => k2 !== k && sharedNames(r, r2) >= 2)).map(([k]) => k);
@@ -448,12 +477,12 @@ function learnParams(map: ScreenMap): boolean {
       for (const [k] of kids) {
         if (t.to !== joinPath(parent, k)) continue;
         if (t.nav) navTo.add(k);
-        else if (SLUG_SEGMENT.test(k) && !RESERVED_SEGMENT.test(k)) (slugs.get(t.from) ?? slugs.set(t.from, new Set()).get(t.from)!).add(k);
+        else if (SLUG_SEGMENT.test(k) && !RESERVED_SEGMENT.test(k) && !PAGE_FILE.test(k)) (slugs.get(t.from) ?? slugs.set(t.from, new Set()).get(t.from)!).add(k);
       }
     }
     const best = [...slugs.values()].map((ks) => [...ks].filter((k) => !navTo.has(k))).sort((a, b) => b.length - a.length)[0] ?? [];
     if (best.length >= SLUG_MIN) {
-      const all = [...kids.keys()].filter((k) => SLUG_SEGMENT.test(k) && !RESERVED_SEGMENT.test(k) && !navTo.has(k));
+      const all = [...kids.keys()].filter((k) => SLUG_SEGMENT.test(k) && !RESERVED_SEGMENT.test(k) && !PAGE_FILE.test(k) && !navTo.has(k));
       params.push({ parent, name: ":slug", ...fixedOf(kids, all) });
       changed = true;
     }
@@ -559,11 +588,16 @@ function pushUnique(arr: string[], v: string | undefined, max: number): void {
 /**
  * 探索で記録された（成功した）操作・検証を画面マップに反映する
  * @param scenario 遷移を通ったシナリオ（<SID>@<RUN>）
+ * @param shotsRoot 記録のスクリーンショット（RecordedStep.screenshot）の基準のフォルダー（run のフォルダー）。
+ *   渡すと、サムネイルの無い画面に、その画面に着いたときのスクリーンショットを付ける
  */
-export function recordSteps(steps: RecordedStep[], titles: Map<string, string> = new Map(), scenario?: string): MapDiff {
+export function recordSteps(steps: RecordedStep[], titles: Map<string, string> = new Map(), scenario?: string, shotsRoot?: string): MapDiff {
   const map = loadScreenMap();
   const before = screenTitlesOf(map);
   const changed = new Map<Transition, MapDiff["transitions"][number]["change"]>();
+  // 画面（URL）→ その画面に最初に着いたときのスクリーンショット（入力する前の、開いたままの状態）
+  const arrivals = new Map<string, string>();
+  for (const st of steps) if (shotsRoot && st.screenshot && isScreenUrl(st.url) && !arrivals.has(st.url)) arrivals.set(st.url, path.join(shotsRoot, st.screenshot));
   for (const [url, title] of titles) if (title) screen(map, urlPattern(url)).title = title;
   // ページ（page / page1 …）ごとの、画面が変わらなかった直前のクリック・ホバー（メニューを開く操作の候補）
   const openers = new Map<string, { at: string; line: string }>();
@@ -619,6 +653,16 @@ export function recordSteps(steps: RecordedStep[], titles: Map<string, string> =
       // クローラーが先に見つけていた遷移も、探索で通ったら explore にする
       tr.source = "explore";
       if (scenario) tr.scenarios = [scenario, ...(tr.scenarios ?? []).filter((x) => x !== scenario)].slice(0, 5);
+    }
+  }
+  // サムネイルの無い画面（クローラーが開いていない・開けない画面）に、探索のスクリーンショットを付ける
+  for (const [url, file] of arrivals) {
+    const sc = map.screens[urlPattern(url)];
+    if (!sc || (sc.thumb && fs.existsSync(path.join(thumbsDir(), sc.thumb.file)))) continue;
+    try {
+      keepThumb(sc, fs.readFileSync(file), { score: 0 });
+    } catch {
+      // スクリーンショットが無い（撮れなかった・消した）なら付けない
     }
   }
   const areas = saveScreenMap(map);
@@ -741,7 +785,8 @@ export interface CrawlRecord {
   shot?: Buffer;
   /** full: データで変わる部分を除いて名前を短くした要素の、元の名前 */
   elements: { target: LocatorSpec; repeat: number; full?: string }[];
-  links: { code: string; to: string; target?: LocatorSpec; nav?: boolean }[];
+  /** label: 遷移図に出す名前（操作する要素の無い遷移。iframe の中に表示する画面など） */
+  links: { code: string; to: string; target?: LocatorSpec; nav?: boolean; label?: string }[];
 }
 
 /**
@@ -793,7 +838,7 @@ export function recordCrawl(pages: CrawlRecord[], o: { seed?: string; since?: st
     for (const l of pg.links) {
       const to = urlPattern(l.to);
       if (to === at) continue;
-      const label = l.target ? labelOf(l.target) : labelFromCode(l.code);
+      const label = l.label ?? (l.target ? labelOf(l.target) : labelFromCode(l.code));
       // メニューを開いてから押すリンク: 探索が開く操作なしで記録していた同じ遷移を、開く操作を含む形にまとめる
       const bare = l.target ? `await ${toCode(l.target)}.click();` : "";
       if (bare && l.code !== bare && l.code.endsWith(` ${bare}`)) foldBare(map, at, to, bare, l.code);
@@ -837,8 +882,9 @@ export function recordAccess(items: { pattern: string; seed?: string; access: Om
   const map = loadScreenMap();
   const before = screenTitlesOf(map);
   for (const it of items) {
-    const sc = map.screens[it.pattern];
-    if (sc) (sc.access ??= {})[it.seed ?? NO_SEED] = { ...it.access, at: new Date().toISOString() };
+    // 開くと別の画面に移る画面（未ログインの / など）は、それまで画面マップに無いことがある。移ったことを残すために足す
+    const sc = screen(map, it.pattern);
+    (sc.access ??= {})[it.seed ?? NO_SEED] = { ...it.access, at: new Date().toISOString() };
   }
   saveScreenMap(map);
   return { screens: screenChanges(before, map), transitions: [] };
@@ -905,7 +951,7 @@ function computeAreas(map: ScreenMap): Map<string, ScreenArea> {
     else if (isExternalPattern(p)) {
       const host = p.split("/")[0];
       out.set(p, { key: `origin:${host}`, label: `別オリジン（${host}）`, by: "origin" });
-    } else if (map.screens[p]?.login || p === "/" || LOGIN_PATH.test(p)) out.set(p, { key: "entry", label: "入口", by: "entry" });
+    } else if (map.screens[p]?.login || p === map.authGate?.pattern || p === "/" || LOGIN_PATH.test(p)) out.set(p, { key: "entry", label: "入口", by: "entry" });
     else rest.push(p);
   }
   // どの画面にも共通する先頭の区切り（2 画面以上がその先に続くときだけ）

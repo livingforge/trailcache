@@ -16,7 +16,7 @@ export function persistExploration(runDir: string, report: ExplorationReport, se
   fs.writeFileSync(path.join(dir, `${report.scenario.id}.json`), JSON.stringify(report, null, 2));
   // 知識の蓄積に失敗しても探索結果は残す
   try {
-    const diff = recordSteps(report.steps, session.titles, `${report.scenario.id}@${path.basename(runDir)}`);
+    const diff = recordSteps(report.steps, session.titles, `${report.scenario.id}@${path.basename(runDir)}`, runDir);
     emitMapUpdate(session.events, diff, { actor: report.scenario.id, scenarioId: report.scenario.id, by: "explore" });
   } catch (err) {
     console.error(`screen-map の更新に失敗: ${(err as Error).message}`);

@@ -30,6 +30,8 @@ export interface RecordedStep {
   page?: string;
   /** この操作で開いたページの変数名 */
   opens?: string[];
+  /** 操作の後に操作対象になっているページの変数名（最初のページ page 以外のとき。開いたページに切り替わった後など） */
+  pageAfter?: string;
   /** この操作中に表示されたダイアログ（alert / confirm / prompt / beforeunload）と応答 */
   dialogs?: DialogRecord[];
   /** 記録時点（操作後）の URL */

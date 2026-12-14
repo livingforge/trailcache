@@ -7,7 +7,7 @@ import { client, common, zodHelpers } from "./llm.ts";
 import { q } from "./locator.ts";
 import { GENERATOR_RULES } from "./prompts.ts";
 import { GeneratedTestSchema, type ExplorationReport } from "./schema.ts";
-import { getSeed, seedsImportPath } from "./seeds.ts";
+import { getSeed, seedCallCode, seedsImportPath } from "./seeds.ts";
 import { parseReset, type Plan } from "./plan.ts";
 import { pomImportPath, pomRewrite, type PageClass, type PomModel } from "./pom.ts";
 import { recordTest } from "./test-index.ts";
@@ -22,7 +22,10 @@ export function draftTest(report: ExplorationReport, opts: { pom?: PomModel; res
   const blocked = report.feasibility === "blocked";
   // Page Object: 検証済みロケーターを tests/pages のメンバーに置き換える（置き換えられないものはそのまま）
   const used = new Map<string, PageClass>();
-  const codes = report.steps.map((st) => (opts.pom ? pomRewrite(opts.pom, st, used) : st.code));
+  // 手順の途中で page を付け替える seed（別ウィンドウで終わる seed での利用者の切り替え）があると、先に作った Page Object が
+  // 古いページを指したままになるので、Page Object を使わない
+  const pom = report.steps.some((st) => st.code.startsWith("page = await seeds[")) ? undefined : opts.pom;
+  const codes = report.steps.map((st) => (pom ? pomRewrite(pom, st, used) : st.code));
   const pageClasses = [...used.values()];
   const usesSeeds = !!report.seed || codes.some((c) => c.includes("await seeds["));
   const out: string[] = [`import { test, expect } from '@playwright/test';`];
@@ -43,8 +46,9 @@ export function draftTest(report: ExplorationReport, opts: { pom?: PomModel; res
       ``,
     );
   out.push(`test${blocked ? ".fixme" : ""}(${q(`${s.id}: ${s.title}`)}, async ({ page }) => {`);
+  // seed の呼び出しを先に（別ウィンドウで終わる seed は page を付け替えるので、Page Object はその後で作る）
+  if (report.seed) out.push(`  // 前提${seed ? `（${seed.covers.join("、")}）` : ""}`, `  ${seedCallCode(report.seed)}`);
   for (const c of pageClasses) out.push(`  const ${c.varName} = new ${c.className}(page);`);
-  if (report.seed) out.push(`  // 前提${seed ? `（${seed.covers.join("、")}）` : ""}`, `  await seeds[${q(report.seed)}](page);`);
   // 手順ごとにまとめる（同じ手順番号が続く間が 1 つのまとまり）
   const groups: { specStep: number; lines: string[]; declared: string[] }[] = [];
   let expectedLabel = 0;

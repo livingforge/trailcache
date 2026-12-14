@@ -58,8 +58,11 @@ nth=0  （複数一致時の最後の手段）     title=配送日時の指定
 - feasibility: feasible | feasible_with_assumptions | blocked | ambiguous
 - status: ok | blocked | ambiguous | not_checked
 - batch は手順が確実なとき（同じ画面の入力欄を続けて埋めるなど）だけ使う。途中の画面を確認したいときは1コマンドずつ。
+- PowerShell では `<<'EOF'` が使えない。日本語を含む入力は、UTF-8 のファイルに保存して渡す（`--scenarios <file>` / `--users <file>`、classify・batch は `--file <file>`）か、パイプの前に `$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` を実行する（しないと日本語が ? になる。CLI は文字化けした入力を受け付けない）
 - seed: use-seed は seed の検証済み操作を再生する（LLM なし。毎回ログインし直すので、ほかの探索・テストとログイン状態を共有しない）。生成テストも同じ seed を使う（trailcache/tests/seeds/index.ts の関数）。
-  `--covers` は「、」かカンマ区切り。save-seed の前に記録した操作はすべて step 0（前提）である必要がある
+  `--covers` は「、」かカンマ区切り。save-seed の前に記録した操作はすべて step 0（前提）である必要がある。
+  ログインすると業務の画面が別ウィンドウで開くアプリでは、そのウィンドウを操作中のまま save-seed する。seed の再生の後は、そのウィンドウが最初のページ（page）になる
+  （テストには page = await seeds['<name>'](page); と記録される）
 - 新しいタブ・ウィンドウ: 操作で開くと自動でそちらに切り替わる（開いた順に page1, page2 …。最初のページは page）。
   元のページに戻るときは `tab page`。ウィンドウが閉じたら開いた元のページに戻る
 - ファイル: 添付は `act upload <ファイル入力かボタン> --value specs/files/a.png`。ダウンロードは操作で始まると自動で保存され（download1, download2 …）、
@@ -124,6 +127,7 @@ trailcache start  <spec.md> [--scenarios -|<file.json>] [--source dir,dir]
                                        # --scenarios があれば <spec.md> は省略できる（trailcache start --scenarios specs/x.json）
                                        # 全シナリオを見比べて共通操作の計画（plan）を作り、表示する
                                        # --source: 探索のヒントにする対象アプリのソース（既定: TRAILCACHE_SOURCE。"" で無効）
+                                       # PowerShell では <<'EOF' が使えない。日本語を含む入力は、UTF-8 のファイルに保存して渡す（--scenarios <file> / --users <file>、classify・batch は --file <file>）か、パイプの前に $OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) を実行する（しないと日本語が ? になる。CLI は文字化けした入力を受け付けない）
 trailcache plan   <RUN> [--users -]           # LLM なし: 共通操作の計画（テストユーザー・共通の前提・手順の中のログイン・同じ手順で始まるシナリオ）と、
                                        # 今の状態から決めた探索の順番（seed を作るシナリオを先に。リプレイが複数失敗していれば 1 件だけ先に）を表示
                                        # テストユーザーが読み取れていない・違うときは JSON で渡して作り直す:
@@ -151,13 +155,15 @@ trailcache replay <RUN> [--only S1,S3]        # LLM なし: 過去に成功し�
                                        # 対象の要素が見つからない操作は、置き換え表（trailcache/knowledge/substitutions.json）で代わりを試す（LLM なし）
                                        # 仕分けで kept / fixme のもの、この run で探索済みのものは飛ばす（--only で指定すれば再生する）
                                        # 失敗したシナリオは begin が失敗した操作の手前まで再生し、失敗した操作の修復だけを探索担当に任せる
-trailcache seed-login <name> --user <id> --password <pw> [--covers "佐藤でログイン済み"] [--path /login] [--run <RUN>]
+trailcache seed-login <name> --user <id> --password <pw> [--covers "佐藤でログイン済み"] [--path /] [--run <RUN>]
                                        # LLM なし: ログイン画面の利用者名・パスワード欄とログインボタンを推定して操作し、ログイン済みの seed を作る
+                                       # ログイン画面は --path（既定は baseURL のパス。http://host/app/ なら /app/）を開いて飛ばされた先。別ドメインの IdP なら TRAILCACHE_ALLOWED_ORIGINS に足す
                                        # 推定できないときは、--run があればその run にログインの仕事 LOGIN-<name> を用意する
                                        #   （trailcache-explorer を「LOGIN-<name>@<RUN> を探索してください。」で起動。begin にやり方が出る）。
                                        #   探索担当が save-seed して finish すると、サーバーが新しいブラウザで seed を再生して確かめる
                                        #   （ログインできなければ seed を残さない）。--run が無ければ失敗を返す
 trailcache crawl  [--run <RUN>] [--seed sato,suzuki] [--start /products] [--max 20] [--no-probe] [--no-access]
+                                       # 開始位置（--start）の既定は baseURL のパス（http://host/app/ なら /app/。サーバーの直下 / ではない）
                                        # LLM なし: リンクをたどって画面マップ（trailcache/knowledge/screen-map.json）に画面・要素を追加
                                        # ボタンは trailcache/knowledge/buttons.json の判断で safe のものだけ押し（1画面 8 個まで）、画面遷移・新しいタブ・
                                        # 押して出た要素とリンクも足す。データが変わりそうな名前（送信・削除・ログアウトなど）は機械で押さないと決める
@@ -172,6 +178,7 @@ trailcache crawl  [--run <RUN>] [--seed sato,suzuki] [--start /products] [--max 
 trailcache classify MAP@<RUN> <<'EOF'         # 探索担当がボタンを分類する（begin MAP@<RUN> の一覧の id。verdict: safe | side_effect | needs_input | unknown）
 [{"id":"b1","verdict":"safe","reason":"詳細を開くだけ"}]
 EOF
+                                       # ファイルで渡すなら classify MAP@<RUN> --file <json>（PowerShell ではこちら）
                                        # --seed を複数指定すると利用者ごとにたどる（--max は seed ごと）。ID らしい区切り（12, EX-1016）は :id にまとめる
                                        # テナントの区切りは :scope、一覧から開く読める名前の詳細（/items/<名前> が 5 件以上）は :slug にまとめる（screen-map.json の params）
                                        # --run: 進み具合をその run に記録し、ダッシュボードの「画面遷移」でクロールから探索まで続けて見られる

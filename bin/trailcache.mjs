@@ -295,7 +295,42 @@ function browserArgs(cmd, rest, flags) {
   }
 }
 
-const readStdin = () => fs.readFileSync(0, "utf8");
+/** PowerShell で日本語を渡すときの案内（エラーに添える） */
+const POWERSHELL_HINT =
+  `PowerShell では、パイプの前に文字コードを UTF-8 にしてください（Windows PowerShell 5.1 の既定は ASCII で、日本語が ? になります）:\n` +
+  `  $OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n` +
+  `または、JSON をファイルに保存してファイルで渡してください（--scenarios <file> / --users <file> / classify・batch は --file <file>）`;
+
+/**
+ * 標準入力・ファイルのバイト列を文字列にする。UTF-8（BOM あり・なし）と、BOM 付きの UTF-16（Windows PowerShell 5.1 の > や Out-File）を読む。
+ * 文字化けした入力は、JSON としては正しいので気づかないまま探索まで進んでしまう。ここで止めて、渡し方を案内する:
+ *   - UTF-8 として読めない（Shift_JIS で渡された）
+ *   - ASCII だけなのに ?? が並ぶ（日本語が ? に置き換わった。PowerShell のパイプの既定の文字コード）
+ */
+function decodeInput(buf, what) {
+  if (buf[0] === 0xff && buf[1] === 0xfe) return buf.subarray(2).toString("utf16le");
+  if (buf[0] === 0xfe && buf[1] === 0xff) return Buffer.from(buf.subarray(2)).swap16().toString("utf16le");
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch {
+    throw new Error(`${what}が UTF-8 ではありません（Shift_JIS などの文字コードで渡されています）。UTF-8 で渡してください。\n${POWERSHELL_HINT}`);
+  }
+  const garbled = text.includes("\uFFFD") || (!/[^\x00-\x7F]/.test(text) && /\?{2,}/.test(text));
+  if (garbled && process.env.TRAILCACHE_NO_ENCODING_CHECK !== "1") {
+    const sample = text.match(/[^\n]{0,30}(?:\?{2,}|\uFFFD)[^\n]{0,30}/)?.[0]?.trim() ?? "";
+    throw new Error(
+      `${what}の日本語が文字化けしています（「${sample}」。文字が ? に置き換わっています）。このまま進めると、シナリオや操作対象の名前が ? になります。\n` +
+        `${POWERSHELL_HINT}\n（本当に ?? を含む入力なら、環境変数 TRAILCACHE_NO_ENCODING_CHECK=1 で確認を止められます）`,
+    );
+  }
+  return text;
+}
+
+const readStdin = () => decodeInput(fs.readFileSync(0), "標準入力");
+const readTextFile = (file) => decodeInput(fs.readFileSync(file), `ファイル ${file} `);
+/** JSON の入力（"-" なら標準入力、それ以外はファイル） */
+const readJson = (src) => JSON.parse(src === "-" || src === undefined ? readStdin() : readTextFile(src));
 
 const FEASIBILITY = ["feasible", "feasible_with_assumptions", "blocked", "ambiguous"];
 const STATUS = ["ok", "blocked", "ambiguous", "not_checked"];
@@ -557,7 +592,7 @@ async function main() {
         );
         return 1;
       }
-      const scenarios = flags.scenarios === "-" ? JSON.parse(readStdin()) : flags.scenarios ? JSON.parse(fs.readFileSync(flags.scenarios, "utf8")) : undefined;
+      const scenarios = flags.scenarios ? readJson(flags.scenarios) : undefined;
       result = await send("start", {
         // 仕様ファイルは --scenarios があれば省略できる
         spec_path: positional[0] ? relToRoot(positional[0]) : undefined,
@@ -577,13 +612,13 @@ async function main() {
       result = await send("crawl", { run_id: flags.run, seeds: list(flags.seed), start: flags.start, max: num(flags.max), ...(flags["no-probe"] ? { probe: false } : {}), ...(flags["no-access"] ? { access: false } : {}) });
       break;
     case "classify": {
-      // classify MAP@<RUN> <<'EOF' [{"id":"b1","verdict":"safe","reason":"..."}] EOF
-      const body = JSON.parse(readStdin());
+      // classify MAP@<RUN> <<'EOF' [{"id":"b1","verdict":"safe","reason":"..."}] EOF（--file <json> でファイルからも渡せる）
+      const body = readJson(flags.file);
       result = await send("classify", { ...parseTarget(positional[0]), items: Array.isArray(body) ? body : body.items });
       break;
     }
     case "seed-login":
-      // seed-login <name> --user <id> --password <pw> [--path /login] [--covers "佐藤でログイン済み"] [--run <RUN>]
+      // seed-login <name> --user <id> --password <pw> [--path /] [--covers "佐藤でログイン済み"] [--run <RUN>]
       result = await send("seed-login", { name: positional[0], user: flags.user, password: flags.password ?? "", path: flags.path, covers: flags.covers, run_id: flags.run });
       break;
     case "pom":
@@ -607,7 +642,7 @@ async function main() {
     }
     case "plan": {
       // plan <RUN> … 共通操作の計画と探索の順番 / plan <RUN> --users - … テストユーザーを JSON で渡して作り直す
-      const users = flags.users === "-" ? JSON.parse(readStdin()) : flags.users ? JSON.parse(fs.readFileSync(flags.users, "utf8")) : undefined;
+      const users = flags.users ? readJson(flags.users) : undefined;
       result = await send("plan", { run_id: positional[0], users: users?.users ?? users });
       break;
     }
@@ -643,7 +678,8 @@ async function main() {
       break;
     case "batch": {
       const ids = parseTarget(positional[0]);
-      const lines = readStdin().split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+      // 1 行 1 コマンド。標準入力、または --file <ファイル>
+      const lines = (flags.file ? readTextFile(flags.file) : readStdin()).split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
       const outputs = [];
       result = { text: "", isError: false };
       for (const [i, line] of lines.entries()) {

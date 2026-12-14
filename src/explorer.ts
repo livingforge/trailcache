@@ -1,6 +1,6 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import type { Browser } from "@playwright/test";
-import { BrowserSession, browserToolDefs, executeLogged } from "./browser-tools.ts";
+import { BrowserSession, browserToolDefs, executeLogged, undeclaredText, undeclaredUses } from "./browser-tools.ts";
 import { explorerBriefing } from "./briefing.ts";
 import { config } from "./config.ts";
 import type { EventLog } from "./events.ts";
@@ -114,6 +114,8 @@ export async function exploreScenario(opts: {
   let turns = 0;
   let abortNote: string | undefined;
   let nudged = false;
+  /** 宣言の無い変数を使った記録のまま finish しようとしたのを、1 回だけ差し戻したか */
+  let sentBack = false;
 
   try {
     while (!finish) {
@@ -165,6 +167,14 @@ export async function exploreScenario(opts: {
       const results: ToolResult[] = [];
       for (const tu of toolUses) {
         if (tu.name === "finish") {
+          // 記録はそのままテストのコードになる。宣言の無い変数（開いた操作が記録に無い page2 など）を使っていたら、1 回だけ直させる
+          session.flushLatePages();
+          const undeclared = undeclaredUses(session.steps);
+          if (undeclared.length && !sentBack && (tu.input as FinishInput).feasibility !== "blocked") {
+            sentBack = true;
+            results.push({ type: "tool_result", tool_use_id: tu.id, content: `finish を受け付けませんでした: ${undeclaredText(undeclared)}`, is_error: true });
+            continue;
+          }
           finish = tu.input as FinishInput;
           results.push({ type: "tool_result", tool_use_id: tu.id, content: "ok" });
           continue;

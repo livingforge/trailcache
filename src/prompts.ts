@@ -1,4 +1,4 @@
-import { CLI } from "./config.ts";
+import { CLI, entryPath } from "./config.ts";
 /**
  * Explorer / Generator のルール。
  * API 直結モード（src/explorer.ts, src/generator.ts）と、Claude Code などのサブエージェントモード（CLI の begin /
@@ -66,6 +66,11 @@ ${PAGES_DIALOGS_FRAMES}
 - 確認コード・ワンタイムパスワードのように毎回変わる値を、別のページ（メールボックスなど）で読んで入力したときは、読む操作（一覧から最新のものを開く）も記録し、
   --question "<値> は毎回変わる。テストでは <取得元> から読み取る" で報告する（記録された値そのものは次の実行では通らない）
 
+## ログインに使う ID・パスワード
+- 使うのは、仕様の共通情報・シナリオ・「このシナリオの共通操作」に書かれた ID・パスワードだけ。書かれていない値（admin / password のようなよくある値、書かれた ID に似せた値）を推測して試さない
+- 書かれた ID・パスワードでログインできなければ、別の値を試さずに blocked にし、試した ID（パスワードは書かない）と画面の表示を note に書く
+- 誤った入力でエラーになることを確かめる手順（「誤ったパスワードを入力する」など）は別。その手順の入力としてなら、仕様に無い値を使ってよい
+
 ## トークン節約
 - act の結果には画面の差分（+追加 / -削除）だけが返る。画面全体が必要なときだけ snapshot を使い、できるだけ scope で範囲を絞る
 - 当て推量で何度も試さない。画面を確認して2〜3通り試しても見つからない機能は「存在しない」と判断してよい
@@ -102,7 +107,8 @@ export const GENERATOR_RULES = `あなたは Playwright テストの実装担当
 - waitForTimeout は使わない（auto-wait と expect に任せる）
 - 探索で検証できなかった手順・期待結果は // TODO: コメントで残す
 - feasibility が blocked の場合は test.fixme にする
-- ドラフトの seed の呼び出し（await seeds['<name>'](page)。tests/seeds/index.ts。前提のほか、手順の途中の利用者の切り替えにも使う）と Page Object（tests/pages。自動生成・編集禁止）の使い方はそのまま残す。Page Object に無い要素は検証済みのロケーターを直接書く
+- ドラフトの seed の呼び出し（await seeds['<name>'](page)。tests/seeds/index.ts。前提のほか、手順の途中の利用者の切り替えにも使う。
+  page = await seeds['<name>'](page) の形は、ログイン後の画面が別ウィンドウで開くアプリで、そのウィンドウを page として受け取るもの。形を変えない）と Page Object（tests/pages。自動生成・編集禁止）の使い方はそのまま残す。Page Object に無い要素は検証済みのロケーターを直接書く
 - テストは単独でも、ほかのテストの後に続けて実行しても同じ結果になるようにする。ほかのテストが作ったデータや変えた状態に頼らない
   - 「仕様の共通事項」にデータを初期状態に戻す方法（API など）があり、シナリオがデータを作る・変える場合は、test.beforeEach で呼ぶ（page.request.post など。URL は共通事項のとおり）
   - 申請番号・注文番号など、実行のたびに変わり得る値は探索時の値を書き写さない。画面から読み取って変数に入れ、後の操作・検証で使う（例: const id = (await page.getByRole('heading').textContent())?.match(/TR-\\d+/)?.[0]）
@@ -124,10 +130,11 @@ export function loginTaskRules(t: { ref: string; name: string; user: string; pas
 - 利用者: ${t.user}
 - パスワード: ${t.password}
 - 作る seed: ${t.name}（満たす前提: ${t.covers}）
-- 推定で開いたログイン画面: ${t.path ?? "/login"}（違うかもしれません。トップ画面のログインへのリンクなども見てください）
+- 推定で開いた入口: ${t.path ?? entryPath()}（未ログインで開くとログイン画面に移るはずの場所。違うかもしれません。トップ画面のログインへのリンクなども見てください）
 
 ## 進め方（コマンドには毎回 ${t.ref} を指定。操作・検証はすべて --step 0）
-1. goto でログイン画面を開き、snapshot で入力欄とボタンを確かめる
+1. goto でアプリの入口（${t.path ?? entryPath()}）を開き、ログイン画面に移ったら snapshot で入力欄とボタンを確かめる。
+   移った先の URL（/auth/…/login.jsp;jsessionid=…、別ドメインの IdP の …?state=… など）を直接 goto しない: 毎回変わる値が入っていて、seed を再生すると開けない
 2. 利用者名とパスワードを入力してログインする。利用者名 → 次へ → パスワード の2段階や、ログイン方法の選択がある画面もある
 3. ログインできたことを check で確かめる（ログイン後の画面の見出し、利用者名・ログアウトの表示など）
 4. save-seed ${t.ref} ${t.name} --covers "${t.covers}"
@@ -136,8 +143,11 @@ export function loginTaskRules(t: { ref: string; name: string; user: string; pas
 
 ## 守ること
 - ログイン以外の操作（データの登録・変更、パスワードの変更、ログアウト）をしない。誤った操作は undo で記録から外す（記録はそのまま seed になる）
-- save-seed は最初のページ（page）でログインが済んだ状態で行う。新しいタブ・ポップアップでログインする方式（外部の SSO など）は seed にできないので blocked にする
-- 2〜3通り試してもログインできなければ、粘らずに blocked にする
+- save-seed はログインが済み、アプリの画面を操作している状態で行う。同じタブで別ドメインの IdP に移ってログインする方式も、
+  ログインすると業務の画面が別ウィンドウ（ポップアップ）で開く方式も seed にできる。別ウィンドウが開いたら、そのウィンドウを操作中のまま
+  （tab で元のページに戻らずに）check と save-seed をする。以降はそのウィンドウが最初のページ（page）になる
+- 入力するのは上の「利用者」と「パスワード」だけ（仕様の共通情報に書かれた会社コードなどは入力してよい）。別の ID・パスワードを推測して試さない（サーバーも受け付けない）
+- 入力欄やボタンの探し方を 2〜3 通り試してもログインできなければ、粘らずに blocked にする
 - パスワードの後に確認コード（メールやアプリで毎回変わるコード）を求められたら、seed にできない（記録したコードは次の再生で通らない）。save-seed せずに blocked にし、--summary に「二段階認証」と書く。
   その利用者のログインは、各シナリオの探索担当が手順の中で行う
 - finish の後、サーバーが新しいブラウザで seed を再生して、本当にログインできるかを確かめる`;
@@ -167,6 +177,7 @@ ${CLI} classify ${ref} <<'EOF'
 [{"id":"b1","verdict":"safe","reason":"詳細画面を開くだけ"},{"id":"b2","verdict":"side_effect","reason":"カートに入れる"}]
 EOF
 \`\`\`
+   PowerShell では <<'EOF' が使えない。JSON を UTF-8 のファイルに保存して \`${CLI} classify ${ref} --file <ファイル>\` で渡す（パイプで渡すと日本語が ? になる）
 3. finish は不要。classify の結果を見て、最終返答は「MAP: 分類 N 個（safe a・side_effect b・needs_input c・unknown d）」の1行
 
 ## ボタンの一覧
