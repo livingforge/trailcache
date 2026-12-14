@@ -1,0 +1,1380 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="review-token" content="__REVIEW_TOKEN__" />
+<title>trailcache</title>
+<link rel="stylesheet" href="/style.css" />
+<style>
+  /* この画面だけの配置（色・文字・部品は style.css。見本は docs/dashboard-mockup/style-guide.html） */
+  body { display: flex; flex-direction: column; }
+  .view { flex: 1; min-height: 0; display: none; }
+  .view.on { display: flex; }
+  .live { display: inline-flex; align-items: center; gap: 6px; }
+  .live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--g5); }
+  .live.on::before { background: var(--ok); }
+  .empty { padding: 64px var(--s5); color: var(--ink-3); text-align: center; }
+
+  /* ---- テストシナリオ ---- */
+  #scview.on { display: grid; grid-template-columns: 300px minmax(0, 1fr) 400px; }
+  .sclist { background: var(--surface); border-right: 1px solid var(--line); overflow: auto; }
+  .sclist .head { padding: var(--s4) var(--s4) var(--s2); display: flex; align-items: center; gap: var(--s2); font-weight: 700; font-size: var(--fs-sm); color: var(--ink-2); }
+  .sclist .head span { margin-left: auto; font-weight: 400; color: var(--ink-3); }
+  .runstats { padding: var(--s2) var(--s4) var(--s3); border-bottom: 1px solid var(--line); }
+  .runstats .stat { padding: var(--s2) var(--s3); }
+  .runstats .stat b { font-size: var(--fs-xl); }
+  .runstats .note { margin-top: var(--s2); }
+  .scitem { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 2px 10px; padding: 10px var(--s4); cursor: pointer; border-left: 2px solid transparent; }
+  .scitem:hover { background: var(--g1); }
+  .scitem.on { background: var(--accent-soft); border-left-color: var(--accent); }
+  .scitem .ico { margin-top: 3px; }
+  .scitem .t { font-size: var(--fs-md); line-height: 1.5; }
+  .scitem .t b { color: var(--ink-2); margin-right: 6px; font-weight: 600; }
+  .scitem .m { grid-column: 2; display: flex; gap: 4px; flex-wrap: wrap; }
+  .scitem .now { grid-column: 2; font-size: var(--fs-sm); color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .scmain { overflow: auto; padding: var(--s5) var(--s5) 48px; }
+  .schead h1 { margin: 0 0 var(--s2); font-size: var(--fs-2xl); line-height: 1.4; }
+  .schead h1 .sid { color: var(--ink-3); margin-right: 10px; font-weight: 600; }
+  .schead .badges { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .schead .meta { color: var(--ink-3); font-size: var(--fs-sm); margin-left: 4px; }
+  .summary { margin: var(--s4) 0; font-size: var(--fs-lg); line-height: 1.7; color: var(--g8); }
+  .summary.bad { padding: var(--s3); border-radius: var(--r-md); background: var(--bad-soft); }
+  .scmain > .callout { margin: var(--s4) 0; }
+  .callout.info { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-line); }
+  .callout .think { margin-top: 4px; color: var(--ink-2); font-size: var(--fs-sm); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .card-box { background: var(--surface); border-radius: var(--r-md); box-shadow: 0 0 0 1px var(--line); margin-bottom: var(--s4); }
+  .card-box > .sec-h { padding: var(--s3) var(--s4) 0; }
+  .card-box > .body { padding: var(--s2) var(--s4) var(--s4); }
+  .res { display: grid; grid-template-columns: 76px max-content minmax(0, 1fr); gap: var(--s2) var(--s3); align-items: baseline; font-size: var(--fs-md); }
+  .res .no { color: var(--ink-3); font-size: var(--fs-sm); font-weight: 600; }
+  .grp-h { display: flex; align-items: center; gap: var(--s2); padding: var(--s3) var(--s4) var(--s1); font-size: var(--fs-sm); font-weight: 700; color: var(--ink-2); }
+  .acts { padding: 0 var(--s2) var(--s2); }
+  .act { position: relative; display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; gap: 10px; padding: 7px 10px; border-radius: var(--r-sm); cursor: pointer; }
+  .act::before { content: ""; position: absolute; left: 19px; top: 28px; bottom: -8px; width: 1px; background: var(--line); }
+  .act:last-child::before { display: none; }
+  .act:hover { background: var(--g1); }
+  .act.sel { background: var(--accent-soft); }
+  .act .ai { width: 20px; height: 20px; border-radius: 50%; background: var(--g2); color: var(--ink-2); display: grid; place-items: center; position: relative; z-index: 1; }
+  .act .ai .ico { width: 12px; height: 12px; }
+  .act.fail .ai { background: var(--bad-soft); color: var(--bad); }
+  .act.chk .ai { background: var(--ok-soft); color: var(--ok); }
+  .act.run .ai { background: var(--accent-soft); color: var(--accent); }
+  .act .at { font-size: var(--fs-md); line-height: 1.5; }
+  .act .at code { display: block; margin-top: 2px; color: var(--ink-3); font-size: var(--fs-xs); white-space: pre-wrap; word-break: break-all; }
+  .act.fail .at { color: var(--bad); }
+  .act.think { cursor: default; }
+  .act.think:hover { background: none; }
+  .act.think .at { color: var(--ink-3); font-size: var(--fs-sm); }
+  .act .scr { color: var(--ink-3); line-height: 21px; }
+  .review .body > :first-child { margin-top: var(--s1); }
+  .review .q { display: flex; gap: 6px; align-items: flex-start; margin: var(--s3) 0 var(--s1); font-size: var(--fs-md); }
+  .review .q .ico { margin-top: 4px; color: var(--warn); }
+  .review label { display: block; margin: var(--s3) 0 var(--s1); font-size: var(--fs-sm); color: var(--ink-2); }
+  .review .btns { display: flex; gap: var(--s2); margin-top: var(--s3); align-items: center; flex-wrap: wrap; }
+  .review .msg { font-size: var(--fs-sm); color: var(--ink-2); }
+  .review .msg.err { color: var(--bad); }
+  details { margin-top: var(--s2); }
+  details > summary { cursor: pointer; font-size: var(--fs-sm); color: var(--ink-2); display: flex; align-items: center; gap: 6px; }
+  details > summary::-webkit-details-marker { display: none; }
+  details > summary::before { content: ""; width: 0; height: 0; border: 4px solid transparent; border-left: 5px solid var(--ink-3); margin-right: 2px; }
+  details[open] > summary::before { transform: rotate(90deg) translateX(2px); }
+  details pre { margin-top: var(--s2) !important; max-height: 320px; }
+  .links { display: flex; gap: var(--s3); flex-wrap: wrap; font-size: var(--fs-sm); margin-bottom: var(--s2); }
+  .preview { border-left: 1px solid var(--line); background: var(--surface); overflow: auto; }
+  .preview .pv-t { font-size: var(--fs-lg); font-weight: 700; margin: var(--s3) 0 var(--s1); display: flex; gap: 8px; align-items: center; }
+  .preview pre.snippet { margin-top: var(--s2); max-height: 360px; overflow: auto; }
+
+  /* ---- 画面遷移 ---- */
+  #mapview { flex-direction: column; }
+  #mapview .toolbar input[type=range] { flex: 1; min-width: 160px; }
+  #mappos { min-width: 92px; }
+  .mapbody { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 340px; }
+  .canvas { position: relative; overflow: hidden; background: var(--canvas); }
+  #mapsvg { width: 100%; height: 100%; display: block; cursor: grab; user-select: none; }
+  #mapsvg .node { cursor: pointer; }
+  #mapsvg .ring, #mapsvg .flow { animation: dash 0.9s linear infinite; }
+  @keyframes dash { to { stroke-dashoffset: -20; } }
+  #mapsvg .region rect { fill: rgba(255, 255, 255, .55); stroke: var(--line-strong); }
+  .accrows { display: grid; grid-template-columns: max-content max-content minmax(0, 1fr); gap: 6px var(--s2); align-items: baseline; font-size: var(--fs-sm); }
+  .accrows .why { color: var(--ink-3); }
+  .cv-tools { position: absolute; right: var(--s3); bottom: var(--s3); display: flex; gap: 2px; padding: 2px; }
+  .cv-help { position: absolute; left: var(--s3); bottom: var(--s3); }
+  #legend { left: var(--s3); bottom: 56px; width: 400px; }
+  .lg { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 10px; align-items: center; padding: 4px var(--s2) var(--s2); font-size: var(--fs-sm); color: var(--ink-2); }
+  .lg svg { display: block; }
+  .lg > .badge, .lg > .kbd { justify-self: start; }
+  .lg > .kbd { font-family: var(--font); }
+  .lg hr { grid-column: 1 / -1; border: 0; border-top: 1px solid var(--line); margin: 2px 0; width: 100%; }
+  .side { border-left: 1px solid var(--line); background: var(--surface); display: flex; flex-direction: column; min-height: 0; }
+  .side > .sec { flex: none; }
+  .side .logsec { flex: 1; min-height: 0; display: flex; flex-direction: column; padding-bottom: 0; }
+  .side .actors { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; margin-top: var(--s3); font-size: var(--fs-sm); color: var(--ink-3); }
+  #maplog { flex: 1; min-height: 0; overflow: auto; margin: 0 calc(-1 * var(--s4)); padding: 0 var(--s2) var(--s3); }
+  .mlog { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: var(--s2); padding: 5px var(--s2); border-radius: var(--r-sm); cursor: pointer; font-size: var(--fs-sm); word-break: break-all; }
+  .mlog .ico { margin-top: 3px; color: var(--ink-3); }
+  .mlog .ico.ok { color: var(--ok); } .mlog .ico.warn { color: var(--warn); } .mlog .ico.bad { color: var(--bad); } .mlog .ico.info { color: var(--accent); }
+  .mlog .who { margin-right: 4px; vertical-align: 1px; }
+  .mlog:hover { background: var(--g2); }
+  .mlog.future { opacity: .35; }
+  .mlog.cur { background: var(--accent-soft); }
+  #thumbtip { position: fixed; z-index: 50; pointer-events: none; display: none; width: 320px; background: var(--surface); border-radius: var(--r-md); box-shadow: var(--shadow-2), 0 0 0 1px var(--line); overflow: hidden; }
+  #thumbtip img { display: block; width: 100%; }
+  #thumbtip div { padding: 6px 10px; font-size: var(--fs-sm); color: var(--ink-2); border-top: 1px solid var(--line); }
+
+  #lightbox { position: fixed; inset: 0; background: rgba(15, 15, 20, .8); display: none; align-items: center; justify-content: center; z-index: 60; cursor: zoom-out; }
+  #lightbox img { max-width: 94vw; max-height: 92vh; border-radius: var(--r-md); box-shadow: var(--shadow-2); }
+
+  @media (max-width: 1280px) {
+    #scview.on { grid-template-columns: 240px minmax(0, 1fr) 320px; }
+    .scmain { padding: var(--s4) var(--s4) 48px; }
+    .mapbody { grid-template-columns: minmax(0, 1fr) 300px; }
+  }
+  @media (max-width: 960px) {
+    #scview.on { display: block; overflow: auto; }
+    .sclist, .scmain, .preview { overflow: visible; border: 0; }
+    .preview { border-top: 1px solid var(--line); }
+    .mapbody { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 280px; }
+    .side { border-left: 0; border-top: 1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+<header class="appbar">
+  <div class="brand"><span class="mark"><svg viewBox="0 0 16 16"><path d="M2 12 C5 12 5 4 8 4 S11 12 14 12"/></svg></span>trailcache</div>
+  <nav class="tabs"><button data-view="cards" class="on">テストシナリオ</button><button data-view="map">画面遷移</button></nav>
+  <div class="runinfo"><span id="phase"></span><span class="sep">/</span><span id="elapsed">-</span><span class="sep">/</span><span id="live" class="live">接続待ち</span><select id="runs" class="select mono" title="実行"></select></div>
+</header>
+
+<!-- ===== テストシナリオ ===== -->
+<div class="view on" id="scview">
+  <div class="sclist" id="sclist"></div>
+  <div class="scmain" id="scmain"><div class="empty">実行を選択してください（<code>npm run explore -- specs/sample-spec.md</code> で開始）</div></div>
+  <div class="preview" id="preview"></div>
+</div>
+
+<!-- ===== 画面遷移 ===== -->
+<div class="view" id="mapview">
+  <div class="toolbar">
+    <span id="userctl" style="display:none;align-items:center;gap:var(--s3)"><span class="label">誰として</span><div class="seg" id="userseg"></div><span class="vsep"></span></span>
+    <button class="btn" id="mapplay" title="画面マップができていく様子を最初から再生"></button>
+    <select class="select" id="mapspeed" title="再生の速さ（1件あたり）"><option value="700">ゆっくり</option><option value="300" selected>ふつう</option><option value="80">速く</option></select>
+    <input id="mapcursor" type="range" min="0" max="0" value="0" title="この時点の画面マップを表示" />
+    <span id="mappos" class="label"></span>
+    <button class="btn" id="maplive" title="最新の状態に戻り、新しいイベントに追従する">ライブ</button>
+    <span class="vsep"></span>
+    <label class="switch"><input id="showcrawl" type="checkbox" checked />クローラーの遷移</label>
+    <label class="switch"><input id="mergenav" type="checkbox" checked />共通ナビをまとめる</label>
+    <label class="switch"><input id="showtrails" type="checkbox" checked />通った道筋</label>
+  </div>
+  <div class="mapbody">
+    <div class="canvas">
+      <svg id="mapsvg" xmlns="http://www.w3.org/2000/svg"></svg>
+      <div class="cv-help"><button class="btn icon floating" id="helpbtn" title="凡例と操作"></button></div>
+      <div class="popover" id="legend" hidden></div>
+      <div class="cv-tools floating"><button class="btn icon ghost" id="zout" title="縮小（ホイール）"></button><button class="btn icon ghost" id="zin" title="拡大（ホイール）"></button><button class="btn icon ghost" id="mapfit" title="ズーム・移動を戻して全体を表示"></button></div>
+    </div>
+    <aside class="side">
+      <div class="sec" id="mapsel" hidden></div>
+      <div class="sec" id="mapstats"></div>
+      <div class="sec logsec"><div class="sec-h">画面マップの変化<span class="aside">クリックでその時点へ</span></div><div id="maplog"></div></div>
+    </aside>
+  </div>
+  <div id="thumbtip"><img alt=""><div></div></div>
+</div>
+<div id="lightbox"><img alt="" /></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+// アイコン（線で描く 16px。絵文字は使わない）
+const ICON_PATHS = {
+  check: "M3.5 8.5l3 3 6-7",
+  x: "M4 4l8 8M12 4l-8 8",
+  alert: "M8 2.5l6 11H2z M8 6.5v3.2 M8 11.8v.2",
+  block: "M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2z M3.8 12.2l8.4-8.4",
+  help: "M8 14.5a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13z M6.2 6.2a1.9 1.9 0 1 1 2.6 1.8c-.5.2-.8.6-.8 1.1v.4 M8 11.4v.2",
+  clock: "M8 14.5a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13z M8 4.5V8l2.5 1.5",
+  play: "M5 3.5l8 4.5-8 4.5z",
+  pause: "M5.5 3.5v9 M10.5 3.5v9",
+  plus: "M8 3.5v9M3.5 8h9",
+  minus: "M3.5 8h9",
+  fit: "M2.5 6V2.5H6 M10 2.5h3.5V6 M13.5 10v3.5H10 M6 13.5H2.5V10",
+  seed: "M8 14V8 M8 8C8 5 5.5 3.5 3 3.5 3 6 5 8 8 8z M8 9.5c0-2.4 2-4 4.5-4 0 2.4-2 4-4.5 4z",
+  globe: "M8 14.5a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13z M1.5 8h13 M8 1.5c-2 2-2 11 0 13 M8 1.5c2 2 2 11 0 13",
+  pointer: "M4 2.5l8.5 5-3.8.9 2.2 4-1.6.8-2.2-4L4 12z",
+  file: "M4 1.5h5l3 3v10H4z M9 1.5v3h3",
+  arrowR: "M3 8h10 M9.5 4.5L13 8l-3.5 3.5",
+  camera: "M2 5h3l1.2-1.5h3.6L11 5h3v8H2z M8 11a2 2 0 1 0 0-4 2 2 0 0 0 0 4z",
+  search: "M7 12a5 5 0 1 0 0-10 5 5 0 0 0 0 10z M10.7 10.7l3.3 3.3",
+  tab: "M2 5h12v8.5H2z M2 5V2.5h5.5V5",
+  undo: "M5.5 3.5l-3 3 3 3 M2.5 6.5H10a3.5 3.5 0 0 1 0 7H7",
+  think: "M2.5 3h11v7.5h-6l-3 2.5v-2.5h-2z",
+  save: "M3 2.5h8l2.5 2.5v8.5H3z M5.5 2.5v3h5v-3 M5.5 13.5v-4h5v4",
+  ffwd: "M2.5 4l5 4-5 4z M8.5 4l5 4-5 4z",
+  redo: "M13 8a5 5 0 1 1-1.5-3.6 M13 2.5v3h-3",
+  map: "M1.5 3.5l4-1.5 5 2 4-1.5v10l-4 1.5-5-2-4 1.5z M5.5 2v10 M10.5 4v10",
+  flag: "M3.5 14V2.5 M3.5 3h8l-1.5 3 1.5 3h-8",
+  lock: "M4 7.5h8v6H4z M5.8 7.5V5.5a2.2 2.2 0 0 1 4.4 0v2",
+  link: "M6.5 9.5l3-3 M7 4.5l1-1a2.5 2.5 0 0 1 3.5 3.5l-1 1 M9 11.5l-1 1A2.5 2.5 0 0 1 4.5 9l1-1",
+};
+const icon = (name, cls = "") => `<svg class="ico ${cls}" viewBox="0 0 16 16"><path d="${ICON_PATHS[name] || ICON_PATHS.arrowR}"/></svg>`;
+// SVG の中に置くアイコン（x, y は左上、size は px）
+const svgIcon = (name, x, y, size, color) => `<path transform="translate(${x},${y}) scale(${size / 16})" d="${ICON_PATHS[name]}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`;
+
+// 状態: [文言, 色の種類, アイコン]
+const FEAS = {
+  feasible: ["実現可能", "ok", "check"], feasible_with_assumptions: ["前提付きで可能", "warn", "alert"], blocked: ["実現不可", "bad", "block"],
+  ambiguous: ["判断不能", "warn", "help"], exploring: ["探索中", "info", "play"], pending: ["待機", "", "clock"], error: ["エラー", "bad", "x"],
+};
+const GEN = { generating: ["生成中", "info", "play"], passed: ["テスト成功", "ok", "check"], failed: ["テスト失敗", "bad", "x"], fixme: ["fixme", "warn", "alert"] };
+const DECISION = { approve: ["承認済み", "ok", "check"], reexplore: ["再探索待ち", "warn", "redo"], exclude: ["除外", "", "x"] };
+const STEPST = { ok: ["OK", "ok"], blocked: ["実現不可", "bad"], ambiguous: ["判断不能", "warn"], not_checked: ["未確認", "warn"] };
+const KIND = { goto: "globe", act: "pointer", check: "check", snapshot: "file", probe: "search", tab: "tab", undo: "undo", think: "think", "use-seed": "seed", "save-seed": "save", "resume-replay": "ffwd" };
+const feasLabel = (k) => (FEAS[k] || [k])[0];
+const badge = ([text, cls, ic] = [], title = "") => (text ? `<span class="badge ${cls || ""}"${title ? ` title="${esc(title)}"` : ""}>${ic ? icon(ic, "sm") : ""}${esc(text)}</span>` : "");
+const stateBadge = (map, k) => badge(map[k] || [k, ""]);
+const REVIEW_TOKEN = document.querySelector('meta[name="review-token"]').content;
+const runUrl = (p) => `/runs/${encodeURIComponent(currentRun)}/${p}`;
+
+let state, es, followLatest = true, currentRun = null, renderQueued = false, renderDeferred = false;
+const ui = {}; // scenarioId -> { act（選んだ操作の番号）, draft: { comment, answers[] }, msg }
+const cardsUi = { sel: new URLSearchParams(location.search).get("sc"), pinned: new URLSearchParams(location.search).has("sc") };
+
+function reset() {
+  state = { phase: "", startedAt: null, endedAt: null, model: "", scenarios: new Map(), order: [], mapEvents: [] };
+}
+function sc(id) {
+  if (!state.scenarios.has(id)) {
+    state.scenarios.set(id, { id, title: "", status: "pending", intent: "", thinking: "", timeline: [], lastShot: null, usage: null, report: null, gen: null, review: null, mode: "" });
+    state.order.push(id);
+  }
+  return state.scenarios.get(id);
+}
+
+function apply(ev) {
+  if (MAP_TYPES.has(ev.type)) state.mapEvents.push(ev);
+  if (ev.type === "run_start" && ev.phase === "crawl" && !viewChosen) setView("map", false); // クロールだけの実行は画面遷移を開く
+  if (ev.type === "map_snapshot" || ev.type === "map_update" || ev.type === "position" || ev.type === "crawl_start" || ev.type === "crawl_end") return queueRender();
+  const s = ev.scenarioId ? sc(ev.scenarioId) : null;
+  switch (ev.type) {
+    case "run_start": state.phase = ev.phase; state.startedAt ??= ev.ts; state.endedAt = null; if (ev.model) state.model = ev.model; break;
+    case "run_end": state.endedAt = ev.ts; state.phase = ev.phase + " 完了"; break;
+    case "scenarios": for (const x of ev.scenarios) sc(x.id).title = x.title; break;
+    case "scenario_start": if (ui[ev.scenarioId]) delete ui[ev.scenarioId].draft; s.status = "exploring"; s.title ||= ev.title; s.startedAt = ev.ts; s.mode = ev.mode || ""; s.review = null; s.replayFailed = null; s.handoff = null; break;
+    case "replay_failed": s.status = "pending"; s.replayFailed = ev.reason; s.intent = ""; break;
+    case "replay_handoff": s.mode = "handoff"; s.handoff = { reason: ev.reason, replayed: ev.replayed }; break;
+    case "replay_resume": if (s.handoff) s.handoff.replayed += ev.replayed; break;
+    case "review": s.review = { decision: ev.decision, answers: ev.answers || [], comment: ev.comment || "", by: ev.by }; break;
+    case "thinking": case "agent_text": s.thinking = ev.text; s.timeline.push({ kind: "think", text: ev.text }); break;
+    case "tool_call": s.intent = ev.intent || ev.name; s.timeline.push({ kind: ev.name, intent: ev.intent, step: ev.step, input: ev.input }); break;
+    case "tool_result": {
+      const last = [...s.timeline].reverse().find((t) => t.kind === ev.name && t.ok === undefined);
+      if (last) Object.assign(last, { ok: ev.ok, code: ev.code, summary: ev.summary });
+      break;
+    }
+    case "screenshot": {
+      s.lastShot = { path: ev.path, label: ev.label };
+      const last = [...s.timeline].reverse().find((t) => t.kind !== "think");
+      if (last) (last.shots ??= []).push(ev.path);
+      break;
+    }
+    case "usage": s.usage = ev; break;
+    case "scenario_end": s.status = ev.feasibility; s.report = ev.report; s.intent = ""; break;
+    case "scenario_error": s.status = "error"; s.error = ev.error; break;
+    case "gen_start": s.gen = { status: "generating", file: ev.file, attempts: [] }; break;
+    // gen_start の無い gen_*（CLI の auto-gen など）もある
+    case "gen_code": Object.assign((s.gen ??= { status: "generating", file: ev.file, attempts: [] }), { notes: ev.notes, code: ev.code }); break;
+    case "gen_attempt": (s.gen ??= { status: "generating", file: ev.file, attempts: [] }).attempts.push(ev); break;
+    case "gen_end": s.gen = { attempts: [], ...(s.gen || {}), status: ev.status, file: ev.file }; break;
+    case "gen_error": s.gen = { ...(s.gen || {}), status: "failed", error: ev.error, attempts: s.gen?.attempts || [] }; break;
+  }
+  queueRender();
+}
+
+function queueRender() {
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => { renderQueued = false; render(); });
+}
+
+function renderRunInfo() {
+  $("#phase").innerHTML = state.phase ? `<b>${esc(state.phase)}</b>` : "-";
+  const sec = state.startedAt ? Math.round(((state.endedAt || Date.now()) - state.startedAt) / 1000) : null;
+  $("#elapsed").textContent = sec === null ? "-" : sec >= 60 ? `${Math.floor(sec / 60)}分${sec % 60}秒` : `${sec}秒`;
+}
+
+function render() {
+  renderRunInfo();
+  if (view === "map") return renderMap();
+  // レビュー入力中は再描画しない（入力内容・カーソルを失わないため）。フォーカスが外れたら描画する
+  if (document.activeElement?.closest?.(".review")) { renderDeferred = true; return; }
+  const all = state.order.map((id) => state.scenarios.get(id));
+  const opened = new Set([...document.querySelectorAll("details[open][data-k]")].map((d) => d.dataset.k));
+  const s = state.scenarios.get((cardsUi.sel = pickScenario(all)));
+  $("#sclist").innerHTML = listHtml(all, s?.id);
+  const main = $("#scmain");
+  const atBottom = main.scrollTop + main.clientHeight >= main.scrollHeight - 4;
+  const switched = main.dataset.id !== (s?.id ?? "");
+  main.innerHTML = s ? mainHtml(s) : `<div class="empty">${currentRun ? "イベント待ち…" : `実行を選択してください（<code>npm run explore -- specs/sample-spec.md</code> で開始）`}</div>`;
+  main.dataset.id = s?.id ?? "";
+  // 探索中は最新の操作に追従する（読み返している間は動かさない）
+  if (s?.status === "exploring" && (switched || atBottom)) main.scrollTop = main.scrollHeight;
+  else if (switched) main.scrollTop = 0;
+  $("#preview").innerHTML = s ? previewHtml(s) : "";
+  document.querySelectorAll("details[data-k]").forEach((d) => opened.has(d.dataset.k) && (d.open = true));
+}
+
+/** 表示するシナリオ: 選んだもの。選んでいなければ、いま探索中のもの（最後に始まったもの） */
+function pickScenario(all) {
+  const has = (id) => id && state.scenarios.has(id);
+  if (cardsUi.pinned && has(cardsUi.sel)) return cardsUi.sel;
+  const running = all.filter((s) => s.status === "exploring").sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))[0];
+  if (running) return running.id;
+  return has(cardsUi.sel) ? cardsUi.sel : all[0]?.id;
+}
+
+function listHtml(all, selId) {
+  const count = (f) => all.filter(f).length;
+  const tok = all.reduce((a, s) => ({ i: a.i + (s.usage?.inputTokens || 0), o: a.o + (s.usage?.outputTokens || 0), c: a.c + (s.usage?.cacheReadTokens || 0) }), { i: 0, o: 0, c: 0 });
+  const bad = count((s) => ["blocked", "ambiguous", "error"].includes(s.status));
+  const waiting = count((s) => s.report && s.status !== "exploring" && !s.review);
+  const stats = `<div class="runstats"><div class="stats">
+      <div class="stat"><b>${count((s) => s.status === "feasible" || s.status === "feasible_with_assumptions")}<small> / ${all.length}</small></b><span>実現可能</span></div>
+      <div class="stat ${bad ? "bad" : ""}"><b>${bad}</b><span>実現不可・不明</span></div>
+      <div class="stat ${waiting ? "warn" : ""}"><b>${waiting}</b><span>レビュー待ち</span></div>
+      <div class="stat"><b>${count((s) => s.gen?.status === "passed")}</b><span>テスト成功</span></div>
+    </div>
+    <div class="note">${count((s) => s.status === "exploring") ? `探索中 ${count((s) => s.status === "exploring")} 件 · ` : ""}入力 ${tok.i.toLocaleString()}（キャッシュ ${tok.i ? Math.round((tok.c / tok.i) * 100) : 0}%）· 出力 ${tok.o.toLocaleString()} トークン${state.model ? ` · ${esc(state.model)}` : ""}</div></div>`;
+  const items = all.map((s) => {
+    const [, cls, ic] = FEAS[s.status] || ["", "", "clock"];
+    return `<div class="scitem ${s.id === selId ? "on" : ""}" data-sc="${esc(s.id)}">
+      <span style="color:var(--${cls === "info" ? "accent" : cls || "ink-3"})">${icon(ic)}</span>
+      <div class="t"><b>${esc(s.id)}</b>${esc(s.title)}</div>
+      <div class="m">${stateBadge(FEAS, s.status)}${modeBadge(s)}${s.review ? stateBadge(DECISION, s.review.decision) : ""}${s.gen ? stateBadge(GEN, s.gen.status) : ""}</div>
+      ${s.status === "exploring" && s.intent ? `<div class="now" title="${esc(s.intent)}">いま: ${esc(s.intent)}</div>` : ""}
+    </div>`;
+  }).join("");
+  return `<div class="head">テストシナリオ<span>${all.length} 件</span></div>${all.length ? stats + items : ""}`;
+}
+
+function modeBadge(s) {
+  if (s.handoff) return badge([`リプレイ ${s.handoff.replayed} 件 + 修復`, "line", "ffwd"], "リプレイが途中で失敗したため、失敗した操作を探索担当が直し、残りは再びリプレイ");
+  if (s.mode === "replay") return badge(["リプレイ", "line", "ffwd"], "過去の検証済み操作を LLM なしで再生");
+  return "";
+}
+
+function mainHtml(s) {
+  const r = s.report, u = s.usage;
+  const meta = [
+    u && `ターン ${u.turn}`,
+    u && `入力 ${u.inputTokens.toLocaleString()}（キャッシュ ${u.inputTokens ? Math.round((u.cacheReadTokens / u.inputTokens) * 100) : 0}%）· 出力 ${u.outputTokens.toLocaleString()}`,
+    r && `失敗試行 ${r.stats.failedAttempts}`,
+    r && `${Math.round(r.stats.durationMs / 1000)}秒`,
+  ].filter(Boolean).join(" · ");
+  return `<div class="schead">
+      <h1><span class="sid">${esc(s.id)}</span>${esc(s.title)}</h1>
+      <div class="badges">${stateBadge(FEAS, s.status)}${modeBadge(s)}${s.review ? stateBadge(DECISION, s.review.decision) : ""}${s.gen ? stateBadge(GEN, s.gen.status) : ""}<span class="meta">${meta}</span></div>
+    </div>
+    ${s.status === "exploring" && (s.intent || s.thinking) ? `<div class="callout info"><h4>${icon("play", "sm")}いま: ${esc(s.intent || "考え中")}</h4>${s.thinking ? `<div class="think">${esc(s.thinking)}</div>` : ""}</div>` : ""}
+    ${r ? `<div class="summary ${s.status === "blocked" ? "bad" : ""}">${esc(r.summary)}</div>` : ""}
+    ${s.replayFailed ? `<div class="callout warn"><h4>${icon("alert", "sm")}リプレイ失敗（探索が必要）</h4>${esc(s.replayFailed)}</div>` : ""}
+    ${s.handoff ? `<div class="callout"><h4>${icon("ffwd", "sm")}リプレイの失敗箇所から引き継ぎ</h4>${esc(s.handoff.reason)}</div>` : ""}
+    ${s.error ? `<div class="callout bad"><h4>${icon("x", "sm")}エラー</h4><pre class="snippet">${esc(s.error)}</pre></div>` : ""}
+    ${r ? resultSection(s, r) : ""}
+    ${r && s.status !== "exploring" ? reviewSection(s, r) : ""}
+    ${s.gen ? genSection(s.gen) : ""}
+    ${timelineSection(s)}`;
+}
+
+function resultSection(s, r) {
+  const row = (no, x) => `<span class="no">${no}</span>${badge(STEPST[x.status] || [x.status, ""])}<span>${esc(x.note)}</span>`;
+  return `<div class="card-box"><div class="sec-h">探索結果<span class="aside">手順 ${r.stepResults.length} · 期待結果 ${r.expectedResults.length}</span></div><div class="body">
+    <div class="res">${r.stepResults.map((x) => row(`手順 ${x.specStep}`, x)).join("")}${r.expectedResults.map((x) => row(`期待結果 ${x.index}`, x)).join("")}</div>
+    ${r.assumptions.length ? `<div class="callout warn" style="margin-top:var(--s3)"><h4>${icon("alert", "sm")}置いた前提</h4><ul>${r.assumptions.map((a) => `<li>${esc(a)}</li>`).join("")}</ul></div>` : ""}
+  </div></div>`;
+}
+
+function reviewSection(s, r) {
+  const d = (ui[s.id] ??= {}).draft ??= { comment: s.review?.comment || "", answers: [...(s.review?.answers || [])] };
+  const msg = ui[s.id].msg;
+  return `<div class="card-box review" data-sid="${esc(s.id)}"><div class="sec-h">レビュー<span class="aside">${s.review ? `${DECISION[s.review.decision][0]}（${s.review.by === "cli" ? "CLI" : "ダッシュボード"}）` : "未レビュー"}</span></div><div class="body">
+    ${r.openQuestions.map((q, i) => `<div class="q">${icon("help")}<span>${esc(q)}</span></div><textarea class="input" data-answer="${i}" rows="1" placeholder="回答（生成・再探索に渡されます）">${esc(d.answers[i] || "")}</textarea>`).join("")}
+    <label>コメント（再探索・生成への指示）</label><textarea class="input" data-comment rows="1">${esc(d.comment)}</textarea>
+    <div class="btns">
+      <button class="btn primary" data-decision="approve">${icon("check")}承認して生成へ</button>
+      <button class="btn" data-decision="reexplore">${icon("redo")}再探索</button>
+      <button class="btn ghost" data-decision="exclude">${icon("x")}除外</button>
+      ${msg ? `<span class="msg ${msg.err ? "err" : ""}">${esc(msg.text)}</span>` : ""}
+    </div></div></div>`;
+}
+
+async function submitReview(sid, decision) {
+  const d = ui[sid].draft;
+  ui[sid].msg = { text: "送信中…" };
+  try {
+    const res = await fetch("/api/review", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-trailcache-review-token": REVIEW_TOKEN },
+      body: JSON.stringify({ run_id: currentRun, scenario_id: sid, decision, notes: d.comment, answers: d.answers.map((a) => a || "") }),
+    });
+    const body = await res.json();
+    ui[sid].msg = res.ok ? { text: "記録しました（親エージェントは trailcache review で確認します）" } : { text: body.text || res.statusText, err: true };
+  } catch (e) {
+    ui[sid].msg = { text: String(e), err: true };
+  }
+  document.activeElement?.blur?.();
+  queueRender();
+}
+
+document.addEventListener("input", (e) => {
+  const box = e.target.closest(".review");
+  if (!box) return;
+  const d = ui[box.dataset.sid].draft;
+  if (e.target.dataset.answer !== undefined) d.answers[Number(e.target.dataset.answer)] = e.target.value;
+  if (e.target.hasAttribute("data-comment")) d.comment = e.target.value;
+});
+document.addEventListener("focusout", () => setTimeout(() => {
+  if (renderDeferred && !document.activeElement?.closest?.(".review")) { renderDeferred = false; queueRender(); }
+}, 0));
+
+function genSection(g) {
+  return `<div class="card-box"><div class="sec-h">テスト生成<span class="aside">試行 ${g.attempts.length} 回</span></div><div class="body">
+    <div style="display:flex;gap:var(--s2);align-items:center;flex-wrap:wrap">${stateBadge(GEN, g.status)}<span class="path">${esc(g.file || "")}</span></div>
+    ${g.notes ? `<div class="note" style="margin-top:var(--s2)">${esc(g.notes)}</div>` : ""}
+    ${g.attempts.map((a) => `<details data-k="${esc(g.file)}-a${a.attempt}"><summary>試行 ${a.attempt}（${esc(a.source)}）${badge(a.passed ? ["成功", "ok", "check"] : ["失敗", "bad", "x"])}</summary><pre class="code">${esc(a.output)}</pre></details>`).join("")}
+    ${g.code ? `<details data-k="${esc(g.file)}-code"><summary>生成コード</summary><pre class="code">${esc(g.code)}</pre></details>` : ""}
+    ${g.error ? `<pre class="snippet" style="margin-top:var(--s2)">${esc(g.error)}</pre>` : ""}
+  </div></div>`;
+}
+
+/** 操作の記録。仕様の手順が替わる所で区切る */
+function timelineSection(s) {
+  if (!s.timeline.length) return "";
+  const sel = ui[s.id]?.act;
+  const steps = new Map((s.report?.stepResults || []).map((x) => [x.specStep, x]));
+  let cur, open = false;
+  const out = [];
+  const head = (label, x) => {
+    if (open) out.push(`</div>`);
+    out.push(`<div class="grp-h">${label}${x ? badge(STEPST[x.status] || [x.status, ""]) : ""}</div><div class="acts">`);
+    open = true;
+  };
+  s.timeline.forEach((t, i) => {
+    if (t.kind !== "think" && t.step !== undefined && t.step !== cur) { cur = t.step; head(`手順 ${t.step}`, steps.get(t.step)); }
+    else if (!open) head("準備");
+    if (t.kind === "think") {
+      out.push(`<div class="act think"><span class="ai">${icon("think")}</span><div class="at">${esc(t.text.slice(0, 200))}${t.text.length > 200 ? "…" : ""}</div><span></span></div>`);
+      return;
+    }
+    const cls = t.ok === false ? "fail" : t.ok === undefined ? "run" : t.kind === "check" ? "chk" : "";
+    out.push(`<div class="act ${cls} ${sel === i ? "sel" : ""}" data-sid="${esc(s.id)}" data-i="${i}">
+      <span class="ai">${icon(t.ok === false ? "x" : KIND[t.kind] || "arrowR")}</span>
+      <div class="at">${esc(t.intent || t.kind)}${t.ok === undefined ? " …" : ""}${t.code ? `<code>${esc(t.code)}</code>` : ""}</div>
+      <span class="scr">${t.shots ? icon("camera", "sm") : ""}</span></div>`);
+  });
+  if (open) out.push(`</div>`);
+  const n = s.timeline.filter((t) => t.kind !== "think").length;
+  return `<div class="card-box"><div class="sec-h">操作の記録<span class="aside">${n} 件 · クリックで画面と結果</span></div>${out.join("")}</div>`;
+}
+
+function previewHtml(s) {
+  const i = ui[s.id]?.act;
+  const t = i !== undefined && i !== null ? s.timeline[i] : null;
+  let shot = null, label = "";
+  if (t) {
+    for (let k = i; k >= 0 && !shot; k--) shot = s.timeline[k].shots?.at(-1);
+    label = t.shots ? "この操作の後" : shot ? "この操作の前（直前の画面）" : "";
+  } else if (s.lastShot) [shot, label] = [s.lastShot.path, s.lastShot.label || "最新"];
+  const r = s.report;
+  return `<div class="sec"><div class="sec-h">画面<span class="aside">${esc(label)}</span></div>
+      ${shot ? `<img class="shot" src="${runUrl(shot)}" data-zoom alt="">` : `<div class="noshot">スクリーンショットなし</div>`}
+      ${t ? `<div class="pv-t">${icon(t.ok === false ? "x" : KIND[t.kind] || "arrowR")}${esc(t.intent || t.kind)}</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">${badge([t.kind, "line"])}${t.step !== undefined ? badge([`手順 ${t.step}`, ""]) : ""}${t.ok === false ? badge(["失敗", "bad", "x"]) : t.ok ? badge(["成功", "ok", "check"]) : badge(["実行中", "info"])}</div>
+        ${t.code ? `<pre class="snippet">${esc(t.code)}</pre>` : ""}` : `<div class="note" style="margin-top:var(--s2)">左の「操作の記録」をクリックすると、その時点の画面と結果を出します</div>`}
+    </div>
+    ${t?.summary ? `<div class="sec"><div class="sec-h">${t.ok === false ? "失敗内容" : "ツール結果"}<span class="aside">LLM が見た内容</span></div><pre class="snippet">${esc(t.summary)}</pre></div>` : ""}
+    ${r ? `<div class="sec"><div class="sec-h">記録</div>
+      <div class="links"><a href="${runUrl(`exploration/${encodeURIComponent(s.id)}.json`)}" target="_blank">${icon("file", "sm")} 中間表現（JSON）</a><a href="${runUrl("report.md")}" target="_blank">${icon("file", "sm")} report.md</a></div>
+      <pre class="snippet">npx playwright show-trace .trailcache/runs/${esc(currentRun)}/${esc(r.evidence.trace)}</pre></div>` : ""}`;
+}
+
+document.addEventListener("click", (e) => {
+  const z = e.target.closest("[data-zoom]");
+  if (z) { $("#lightbox img").src = z.src; $("#lightbox").style.display = "flex"; return; }
+  if (e.target.closest("#lightbox")) { $("#lightbox").style.display = "none"; return; }
+  const btn = e.target.closest(".review button[data-decision]");
+  if (btn) { submitReview(btn.closest(".review").dataset.sid, btn.dataset.decision); return; }
+  if (e.target.closest("details, a, .review")) return;
+  const item = e.target.closest(".scitem[data-sc]");
+  if (item) {
+    Object.assign(cardsUi, { sel: item.dataset.sc, pinned: true });
+    const qs = new URLSearchParams(location.search);
+    qs.set("sc", item.dataset.sc);
+    history.replaceState(null, "", "?" + qs.toString());
+    return queueRender();
+  }
+  const row = e.target.closest(".act[data-i]");
+  if (row) {
+    const id = row.dataset.sid, i = Number(row.dataset.i);
+    (ui[id] ??= {}).act = ui[id].act === i ? null : i; // 再クリックで最新に戻る
+    queueRender();
+  }
+});
+
+// ---- 画面遷移（クローラー・探索担当が画面マップを作っていく様子） ----
+// map_snapshot（run 開始時点の画面マップ）に map_update（増えた・検証された分）を順に足し、position（今いる画面）で現在地と道筋を描く。
+// 配置は最後の時点の全体で決めて固定し、スライダーで時点を戻しても画面の位置は動かさない
+const MAP_TYPES = new Set(["map_snapshot", "map_update", "position", "crawl_start", "crawl_end", "scenario_start", "scenario_end"]);
+// 担当の色（style.css の --u1..u6）。クローラーは灰色
+const ACTOR_COLORS = ["#2f6ee0", "#0b8a9a", "#7351d6", "#b3369a", "#d2456b", "#13866f"];
+const CRAWL_COLORS = ["#62626e", "#8b8b98", "#3d3d46"];
+const C = { ink: "#17171c", ink2: "#62626e", ink3: "#8b8b98", line: "#dcdce2", g5: "#b9b9c3", accent: "#3a55d6", ok: "#1d7a3a", warn: "#9a5b06", bad: "#c22e2e" };
+const NAV = "__nav__";
+/** 直近この件数のイベントで変わった画面・遷移を強調する */
+const RECENT = 4;
+/** 読めなかったサムネイル（別の環境で撮ったものは trailcache/knowledge/screens/ に無い） */
+const missingThumbs = new Set();
+/** 利用者ごとに開けるか: [文言, 色の種類, アイコン] */
+const ACCESS = { ok: ["開ける", "ok", "check"], limited: ["制限あり", "warn", "alert"], denied: ["開けない", "off", "lock"], notfound: ["存在しない", "bad", "x"], redirect: ["別の画面へ", "off", "arrowR"], error: ["エラー", "bad", "alert"] };
+const userName = (u) => (u === "-" ? "ログインなし" : u);
+const mapUi = { user: "all", cursor: null, playing: null, speed: 300, showCrawl: true, mergeNav: true, showTrails: true, pos: new Map(), layoutSig: "", settled: false, userBox: null, sel: null, ver: 0, drawn: "", logLen: -1 };
+let view = new URLSearchParams(location.search).get("view") === "map" ? "map" : "cards";
+let viewChosen = new URLSearchParams(location.search).has("view");
+
+const normLabel = (s) => String(s ?? "").replace(/\s*\d+(?:[.,]\d+)*\s*/g, " ").replace(/\s+/g, " ").trim() || "（番号）";
+const isCrawler = (a) => String(a).startsWith("crawl");
+const actorName = (a) => (isCrawler(a) ? (a.includes(":") ? `クロール:${a.split(":")[1]}` : "クロール") : a);
+const textW = (s, px) => [...String(s ?? "")].reduce((w, c) => w + (c.charCodeAt(0) > 0x2e80 ? px : px * 0.6), 0);
+const f1 = (n) => Math.round(n * 10) / 10;
+/** 幅 maxPx に収まるように切る（収まらなければ末尾を …） */
+function fitText(s, px, maxPx) {
+  s = String(s ?? "");
+  if (textW(s, px) <= maxPx) return s;
+  let out = "";
+  for (const ch of s) {
+    if (textW(out + ch, px) > maxPx - px) return out + "…";
+    out += ch;
+  }
+  return out;
+}
+function hashRand(s) {
+  let h = 2166136261;
+  for (const c of s) h = Math.imul(h ^ c.charCodeAt(0), 16777619);
+  return () => ((h = Math.imul(h ^ (h >>> 15), 2246822507) >>> 0) % 10000) / 10000;
+}
+
+function resetMap() {
+  Object.assign(mapUi, { cursor: null, pos: new Map(), layoutSig: "", settled: false, userBox: null, sel: null, drawn: "", logLen: -1 });
+  stopPlay();
+}
+
+function actorColors() {
+  const out = new Map();
+  let n = 0, c = 0;
+  for (const ev of state.mapEvents) {
+    const a = ev.actor ?? ev.scenarioId;
+    if (!a || out.has(a)) continue;
+    out.set(a, isCrawler(a) ? CRAWL_COLORS[c++ % CRAWL_COLORS.length] : ACTOR_COLORS[n++ % ACTOR_COLORS.length]);
+  }
+  return out;
+}
+
+/** upto 件目までのイベントを足した画面マップ・担当の現在地 */
+function buildMap(upto) {
+  const m = { screens: new Map(), trans: new Map(), actors: new Map() };
+  // x: 画面マップの画面（title・heading・thumb）
+  const screen = (p, i, origin, x) => {
+    let s = m.screens.get(p);
+    if (!s) m.screens.set(p, (s = { pattern: p, title: "", origin, born: i, confirmed: origin !== "seen" }));
+    else if (!s.confirmed && origin !== "seen") Object.assign(s, { confirmed: true, origin, born: i });
+    if (x?.title) s.title = x.title;
+    if (x?.heading) s.heading = x.heading;
+    if (x?.thumb) s.thumb = x.thumb;
+    if (x?.area) s.area = x.area;
+    if (x?.access) s.access = x.access;
+    if (x?.login) s.login = true;
+    return s;
+  };
+  const actor = (a) => {
+    if (!m.actors.has(a)) m.actors.set(a, { id: a, at: null, active: false, moves: [], last: -1 });
+    return m.actors.get(a);
+  };
+  const addTrans = (t, i, origin) => {
+    const k = `${t.from}\t${t.to}\t${normLabel(t.label)}`;
+    let tr = m.trans.get(k);
+    if (!tr) m.trans.set(k, (tr = { from: t.from, to: t.to, label: t.label, nav: !!t.nav, source: t.source, newTab: !!t.newTab, origin, born: i, changed: origin === "base" ? -1 : i, kind: origin, inRun: false }));
+    if (t.source === "explore") tr.source = "explore";
+    return tr;
+  };
+  const evs = state.mapEvents;
+  for (let i = 0; i < upto && i < evs.length; i++) {
+    const ev = evs[i];
+    switch (ev.type) {
+      case "map_snapshot":
+        for (const x of ev.screens) screen(x.pattern, i, "base", x);
+        for (const t of ev.transitions) {
+          screen(t.from, i, "base");
+          screen(t.to, i, "base");
+          addTrans(t, i, "base");
+        }
+        break;
+      case "map_update": {
+        const origin = ev.by === "crawl" ? "crawl" : "explore";
+        for (const x of ev.screens) screen(x.pattern, i, origin, x);
+        for (const t of ev.transitions) {
+          screen(t.from, i, origin);
+          screen(t.to, i, origin);
+          const tr = addTrans(t, i, origin);
+          if (origin === "explore") Object.assign(tr, { source: "explore", inRun: true, changed: i, kind: t.change === "new" ? "explore" : "verified" });
+        }
+        break;
+      }
+      case "position": {
+        const a = actor(ev.actor ?? ev.scenarioId);
+        if (ev.from) screen(ev.from, i, "seen");
+        screen(ev.to, i, "seen");
+        a.moves.push({ from: ev.from, to: ev.to, ok: ev.ok, i });
+        Object.assign(a, { at: ev.to, active: true, last: i });
+        break;
+      }
+      case "crawl_start": Object.assign(actor(ev.actor), { active: true, at: null, last: i }); break;
+      case "crawl_end": Object.assign(actor(ev.actor), { active: false, last: i }); break;
+      case "scenario_start": Object.assign(actor(ev.scenarioId), { active: true, at: null, last: i }); break;
+      case "scenario_end": Object.assign(actor(ev.scenarioId), { active: false, last: i }); break;
+    }
+  }
+  return m;
+}
+
+// 画面のカードの大きさ
+const THUMB = { w: 216, h: 64, iw: 84, ih: 52 };
+/** 画面の出どころの印（開始前から既知の画面には付けない） */
+const originBadge = (n) => (!n.confirmed ? ["探索中に開いた", "off"] : { crawl: ["クロールで発見", "off"], explore: ["探索で発見", "info"] }[n.origin]);
+
+/** 描く形にする: 同じ画面の組み合わせの遷移は 1 本に、共通ナビは「共通ナビ」ノードからの線に（flow-map.ts と同じ判定） */
+function graphOf(m, upto) {
+  const all = [...m.trans.values()];
+  const groups = new Map();
+  for (const t of all) {
+    const k = `${t.to}\t${normLabel(t.label)}`;
+    const g = groups.get(k) ?? { nav: false, froms: new Set() };
+    g.nav ||= t.nav;
+    g.froms.add(t.from);
+    groups.set(k, g);
+  }
+  const minFroms = Math.max(3, Math.ceil(m.screens.size * 0.5));
+  const isNav = (t) => {
+    const g = groups.get(`${t.to}\t${normLabel(t.label)}`);
+    return g.nav || g.froms.size >= minFroms;
+  };
+  const edges = new Map();
+  for (const t of all) {
+    if (!mapUi.showCrawl && t.source !== "explore") continue;
+    const nav = mapUi.mergeNav && isNav(t);
+    const from = nav ? NAV : t.from;
+    const k = `${from}\t${t.to}`;
+    const e = edges.get(k) ?? { from, to: t.to, labels: [], explored: false, inRun: false, changed: -1, kind: "", newTab: false, nav };
+    const l = normLabel(t.label);
+    if (!e.labels.includes(l)) e.labels.push(l);
+    e.explored ||= t.source === "explore";
+    e.inRun ||= t.inRun;
+    e.newTab ||= t.newTab;
+    if (t.changed > e.changed) Object.assign(e, { changed: t.changed, kind: t.kind });
+    edges.set(k, e);
+  }
+  const trails = [];
+  for (const a of m.actors.values()) {
+    const seen = new Map();
+    for (const mv of a.moves) if (mv.from) seen.set(`${mv.from}\t${mv.to}`, mv);
+    for (const mv of seen.values()) trails.push({ actor: a.id, ...mv, latest: a.active && mv === a.moves.at(-1) });
+  }
+  // 描く画面: クローラーの遷移を隠すときは、線の端・探索で見つけた画面・担当が通った画面だけ
+  const want = new Set();
+  for (const s of m.screens.values()) if (mapUi.showCrawl || s.origin === "explore" || s.origin === "seen") want.add(s.pattern);
+  for (const e of edges.values()) want.add(e.from).add(e.to);
+  for (const a of m.actors.values()) for (const mv of a.moves) { if (mv.from) want.add(mv.from); want.add(mv.to); }
+  const titled = [...m.screens.values()].map((s) => s.title).filter(Boolean);
+  const prefix = titlePrefix(titled);
+  const nodes = [...want].map((id) => {
+    if (id === NAV) return { id, label: "共通ナビ", head: "どの画面からも", origin: "nav", confirmed: true, changed: -1 };
+    const s = m.screens.get(id) ?? { pattern: id, title: "", origin: "base", confirmed: true, born: -1 };
+    // 見出し（クローラーが取った）を優先。無ければタイトル（共通の接頭辞を除く。:id の画面はデータ次第なので出さない）
+    const head = s.heading || (s.title && !id.includes(":") ? s.title.slice(prefix.length).trim() : "");
+    const fullTitle = [s.heading, s.title].filter(Boolean).join("\n");
+    return { id, label: id, head, fullTitle, thumb: s.thumb, heading: s.heading, area: s.area, access: s.access, origin: s.origin, confirmed: s.confirmed, changed: s.origin === "base" ? -1 : s.born };
+  });
+  const users = mapUsers(m.screens);
+  for (const n of nodes) {
+    n.acc = accessOf(n, users);
+    if (n.origin === "nav") { n.w = 132; n.h = 40; continue; }
+    if (n.thumb) { n.w = THUMB.w; n.h = THUMB.h; continue; }
+    // 大きさは選んだ利用者で変えない（変えると配置がやり直しになる）。開けるかの印は、いちばん長い文言の幅を取っておく
+    const b = users.length >= 2 && n.access ? ["別の画面へ"] : (n.acc ?? originBadge(n));
+    n.w = Math.round(Math.min(240, Math.max(120, textW(n.head || n.label, 13) + 26, textW(n.head ? n.label : "", 10.5) + 26, b ? textW(b[0], 10.5) + 52 : 0)));
+    n.h = (n.head ? 44 : 30) + (b ? 20 : 0);
+  }
+  return { nodes, edges: [...edges.values()], trails, actors: m.actors, screens: m.screens, trans: all, upto, users };
+}
+
+/** 開けるかを確かめた利用者（クロールした順。ログインなしは最後） */
+function mapUsers(screens) {
+  const order = [];
+  for (const ev of state.mapEvents) if (ev.type === "crawl_start" && ev.seed && !order.includes(ev.seed)) order.push(ev.seed);
+  const all = new Set();
+  for (const s of screens.values()) for (const u of Object.keys(s.access ?? {})) all.add(u);
+  return [...order.filter((u) => all.has(u)), ...[...all].filter((u) => !order.includes(u) && u !== "-").sort(), ...(all.has("-") ? ["-"] : [])];
+}
+
+/** 画面の「開けるか」の印: [文言, 色の種類, アイコン, 説明]。全員なら開ける人数、利用者を選んでいればその人の結果 */
+function accessOf(n, users) {
+  const a = n.access;
+  if (!a || !users.length) return null;
+  const line = (u) => `${userName(u)}: ${a[u] ? ACCESS[a[u].state][0] + (a[u].reason ? `（${a[u].reason}）` : "") : "まだ確かめていない"}`;
+  if (mapUi.user !== "all") {
+    const x = a[mapUi.user];
+    if (!x) return ["未確認", "off", "help", line(mapUi.user)];
+    const [t, c, i] = ACCESS[x.state] ?? [x.state, "off", "help"];
+    return [t, c, i, line(mapUi.user)];
+  }
+  const known = users.filter((u) => a[u]);
+  if (!known.length) return null;
+  const st = known.map((u) => a[u].state);
+  const tip = users.map(line).join("\n");
+  if (st.every((x) => x === "notfound")) return ["存在しない", "bad", "x", tip];
+  if (st.every((x) => x === "redirect")) return ["別の画面へ", "off", "arrowR", tip];
+  // 1 人だけ・全員が開けるなら、人数は出さない（印が多すぎると読めない）
+  const open = st.filter((x) => x === "ok" || x === "limited").length;
+  if (users.length < 2 && open === known.length && !st.includes("limited")) return null;
+  const label = `${open}/${known.length}`;
+  if (st.includes("limited")) return [label, "warn", "alert", tip];
+  if (open === known.length) return [label, "ok", "check", tip];
+  return [label, "off", "lock", tip];
+}
+const shutFor = (n) => mapUi.user !== "all" && ["denied", "notfound", "redirect", "error"].includes(n.access?.[mapUi.user]?.state);
+
+function titlePrefix(titles) {
+  if (titles.length < 2) return "";
+  if (titles.every((t) => t === titles[0])) return titles[0]; // どの画面も同じタイトル: 区別に使えない
+  let c = titles[0];
+  for (const t of titles) while (!t.startsWith(c)) c = c.slice(0, -1);
+  const cut = Math.max(...[" - ", " | ", "｜", " — ", " – ", ": ", "："].map((sep) => (c.lastIndexOf(sep) >= 0 ? c.lastIndexOf(sep) + sep.length : -1)));
+  return cut > 0 ? c.slice(0, cut) : "";
+}
+
+/** 力学モデルの配置。新しい画面は隣の画面の近くに置き、既にある画面はあまり動かさない */
+function layout(g) {
+  const sig = g.nodes.map((n) => `${n.id}:${n.w}x${n.h}:${n.area?.key ?? ""}`).join("|") + "#" + g.edges.map((e) => `${e.from}>${e.to}`).join("|") + "#" + g.trails.map((t) => `${t.from}>${t.to}`).join("|");
+  if (sig === mapUi.layoutSig) return;
+  mapUi.layoutSig = sig;
+  // 業務の分類があれば、業務ごとの区画に並べる（力学モデルでは区画どうしが重なる）
+  if (new Set(g.nodes.map((n) => n.area?.key).filter(Boolean)).size >= 2) {
+    tileLayout(g);
+    mapUi.settled = true;
+    mapUi.ver++;
+    return;
+  }
+  mapUi.tiles = null;
+  const P = mapUi.pos;
+  const links = [...g.edges.map((e) => [e.from, e.to]), ...g.trails.map((t) => [t.from, t.to])];
+  const fresh = new Set();
+  for (const n of g.nodes) {
+    if (P.has(n.id)) continue;
+    const r = hashRand(n.id);
+    const nb = links.flatMap(([a, b]) => (a === n.id ? [b] : b === n.id ? [a] : [])).map((id) => P.get(id)).filter(Boolean);
+    if (nb.length) {
+      const cx = nb.reduce((s, p) => s + p.x, 0) / nb.length, cy = nb.reduce((s, p) => s + p.y, 0) / nb.length;
+      P.set(n.id, { x: cx + 160 + r() * 80, y: cy + (r() - 0.5) * 220 });
+    } else {
+      const ang = r() * Math.PI * 2, rad = P.size ? 200 + r() * 200 : 0;
+      P.set(n.id, { x: Math.cos(ang) * rad, y: Math.sin(ang) * rad });
+    }
+    fresh.add(n.id);
+  }
+  const ns = g.nodes.map((n) => ({ ...n, p: P.get(n.id), mob: !mapUi.settled || fresh.has(n.id) ? 1 : 0.15 }));
+  const idx = new Map(ns.map((n, i) => [n.id, i]));
+  const E = links.map(([a, b]) => [idx.get(a), idx.get(b)]).filter(([a, b]) => a !== undefined && b !== undefined && a !== b);
+  const N = ns.length, iters = 320;
+  for (let it = 0; it < iters; it++) {
+    const alpha = 1 - it / iters;
+    const fx = new Float64Array(N), fy = new Float64Array(N);
+    for (let i = 0; i < N; i++)
+      for (let j = i + 1; j < N; j++) {
+        const a = ns[i].p, b = ns[j].p;
+        let dx = b.x - a.x, dy = b.y - a.y;
+        if (!dx && !dy) dx = 1;
+        const d2 = dx * dx + dy * dy, d = Math.sqrt(d2);
+        let f = 60000 / d2;
+        // 箱どうしが重なっていれば押し離す（線の説明を置く隙間も空ける）
+        const ox = (ns[i].w + ns[j].w) / 2 + 40 - Math.abs(dx), oy = (ns[i].h + ns[j].h) / 2 + 40 - Math.abs(dy);
+        if (ox > 0 && oy > 0) f += Math.min(ox, oy) * 0.8;
+        fx[i] -= (dx / d) * f; fy[i] -= (dy / d) * f;
+        fx[j] += (dx / d) * f; fy[j] += (dy / d) * f;
+      }
+    for (const [i, j] of E) {
+      const a = ns[i].p, b = ns[j].p;
+      const dx = b.x - a.x, dy = b.y - a.y, d = Math.sqrt(dx * dx + dy * dy) || 1;
+      const L = 170 + (ns[i].w + ns[j].w) / 4;
+      const f = (d - L) * 0.05;
+      fx[i] += (dx / d) * f; fy[i] += (dy / d) * f;
+      fx[j] -= (dx / d) * f; fy[j] -= (dy / d) * f;
+    }
+    for (let i = 0; i < N; i++) {
+      const n = ns[i];
+      if (n.p.pinned) continue;
+      fx[i] -= n.p.x * 0.012; fy[i] -= n.p.y * 0.02;
+      const k = n.mob * alpha;
+      n.p.x += Math.max(-40, Math.min(40, fx[i] * k));
+      n.p.y += Math.max(-40, Math.min(40, fy[i] * k));
+    }
+  }
+  mapUi.settled = true;
+  mapUi.ver++;
+}
+
+/**
+ * 業務ごとの区画に並べる。区画の中は上の階層の画面から順に格子に置き、区画は入口から、つながりの多い順に左上から詰める。
+ * ドラッグで固定した画面は動かさない
+ */
+function tileLayout(g) {
+  const P = mapUi.pos;
+  const keyOf = (n) => n.area?.key ?? (n.id === NAV ? "__nav" : "__none");
+  const groups = new Map();
+  for (const n of g.nodes) groups.set(keyOf(n), [...(groups.get(keyOf(n)) ?? []), n]);
+  const depth = (id) => id.split("/").filter(Boolean).length + (id.includes(":") ? 0.5 : 0);
+  const PAD = 16, HEAD = 36, GX = 26, GY = 22, GAP = 44;
+  const tiles = [...groups].map(([key, list]) => {
+    list.sort((a, b) => depth(a.id) - depth(b.id) || a.id.localeCompare(b.id));
+    const cols = list.length <= 2 ? list.length : list.length <= 6 ? 2 : 3;
+    const rows = Math.ceil(list.length / cols);
+    const cw = Math.max(...list.map((n) => n.w)), ch = Math.max(...list.map((n) => n.h));
+    const label = key === "__nav" ? "" : key === "__none" ? "未分類" : list[0].area.label;
+    return { key, label, list, cols, cw, ch, w: cols * cw + (cols - 1) * GX + PAD * 2, h: HEAD + rows * ch + (rows - 1) * GY + PAD };
+  });
+  // 区画どうしのつながり（遷移と道筋の数）
+  const tileOf = new Map(tiles.flatMap((t) => t.list.map((n) => [n.id, t])));
+  const links = new Map();
+  for (const [a, b] of [...g.edges.map((e) => [e.from, e.to]), ...g.trails.map((t) => [t.from, t.to])]) {
+    const ta = tileOf.get(a), tb = tileOf.get(b);
+    if (!ta || !tb || ta === tb) continue;
+    for (const [x, y] of [[ta, tb], [tb, ta]]) links.set(x, new Map(links.get(x) ?? []).set(y, (links.get(x)?.get(y) ?? 0) + 1));
+  }
+  const order = [];
+  const rest = new Set(tiles);
+  const first = tiles.find((t) => t.key === "entry") ?? tiles.find((t) => t.list.some((n) => n.id === "/")) ?? tiles[0];
+  for (let t = first; t; ) {
+    order.push(t);
+    rest.delete(t);
+    if (t === first) { const nav = tiles.find((x) => x.key === "__nav"); if (nav && rest.has(nav)) { order.push(nav); rest.delete(nav); } }
+    const score = (x) => order.reduce((s, o) => s + (links.get(o)?.get(x) ?? 0), 0);
+    t = [...rest].sort((a, b) => score(b) - score(a) || b.list.length - a.list.length || a.label.localeCompare(b.label))[0];
+  }
+  // 横に詰めて、はみ出たら次の段へ
+  const total = tiles.reduce((s, t) => s + (t.w + GAP) * (t.h + GAP), 0);
+  const maxW = Math.max(...tiles.map((t) => t.w), Math.sqrt(total * 1.9));
+  let x = 0, y = 0, rowH = 0;
+  for (const t of order) {
+    if (x > 0 && x + t.w > maxW) { x = 0; y += rowH + GAP; rowH = 0; }
+    Object.assign(t, { x, y });
+    x += t.w + GAP;
+    rowH = Math.max(rowH, t.h);
+  }
+  const W = Math.max(...order.map((t) => t.x + t.w)), H = Math.max(...order.map((t) => t.y + t.h));
+  for (const t of order) {
+    t.x -= W / 2; t.y -= H / 2;
+    t.list.forEach((n, i) => {
+      const col = i % t.cols, row = Math.floor(i / t.cols);
+      const at = { x: t.x + PAD + col * (t.cw + GX) + t.cw / 2, y: t.y + HEAD + row * (t.ch + GY) + t.ch / 2 };
+      if (!P.get(n.id)?.pinned) P.set(n.id, at);
+    });
+  }
+  mapUi.tiles = order.map(({ key, label, x, y, w, h }) => ({ key, label, x, y, w, h }));
+}
+
+function fitBox(nodes) {
+  if (!nodes.length) return { x: -400, y: -300, w: 800, h: 600 };
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const n of nodes) {
+    const p = mapUi.pos.get(n.id);
+    if (!p) continue;
+    x0 = Math.min(x0, p.x - n.w / 2); x1 = Math.max(x1, p.x + n.w / 2);
+    y0 = Math.min(y0, p.y - n.h / 2 - 40); y1 = Math.max(y1, p.y + n.h / 2 + 14);
+  }
+  const pad = 50;
+  return { x: x0 - pad, y: y0 - pad, w: Math.max(400, x1 - x0 + pad * 2), h: Math.max(300, y1 - y0 + pad * 2) };
+}
+
+/** p（中心）・w×h の箱の縁で、toward に向かう線を切る */
+function clip(p, w, h, toward, gap = 0) {
+  const dx = toward.x - p.x, dy = toward.y - p.y;
+  if (!dx && !dy) return { ...p };
+  const t = Math.min((w / 2 + gap) / Math.abs(dx || 1e-9), (h / 2 + gap) / Math.abs(dy || 1e-9), 1);
+  return { x: p.x + dx * t, y: p.y + dy * t };
+}
+function curve(a, b, A, B, bend) {
+  const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1;
+  const c = { x: mx - (dy / d) * bend, y: my + (dx / d) * bend };
+  const s = clip(a, A.w, A.h, c, 1), e = clip(b, B.w, B.h, c, 4);
+  const at = (t) => ({ x: (1 - t) ** 2 * s.x + 2 * (1 - t) * t * c.x + t * t * e.x, y: (1 - t) ** 2 * s.y + 2 * (1 - t) * t * c.y + t * t * e.y });
+  return { d: `M${s.x.toFixed(1)},${s.y.toFixed(1)} Q${c.x.toFixed(1)},${c.y.toFixed(1)} ${e.x.toFixed(1)},${e.y.toFixed(1)}`, at };
+}
+
+function renderMap() {
+  const evs = state.mapEvents;
+  const upto = Math.min(mapUi.cursor ?? evs.length, evs.length);
+  const full = graphOf(buildMap(evs.length), evs.length);
+  layout(full);
+  const g = upto === evs.length ? full : graphOf(buildMap(upto), upto);
+  mapUi.graph = g;
+  renderMapSummary(g);
+  renderMapBar(upto);
+  renderMapLog(upto);
+  const key = `${upto}|${evs.length}|${mapUi.user}|${mapUi.showCrawl}|${mapUi.mergeNav}|${mapUi.showTrails}|${mapUi.ver}|${mapUi.sel}|${JSON.stringify(mapUi.userBox)}`;
+  if (key === mapUi.drawn) return;
+  mapUi.drawn = key;
+  drawMap(g, full);
+}
+
+/** 画面のカード（中心 p）。サムネイルがあれば左に置く */
+function nodeSvg(n, p, o) {
+  const x = f1(p.x - n.w / 2), y = f1(p.y - n.h / 2);
+  const cls = ["card", "node", o.sel ? "sel" : "", o.hot ? "hot" : "", o.dim ? "dim" : !o.sel && shutFor(n) ? "denied" : "", n.confirmed ? "" : "unconfirmed"].join(" ");
+  if (n.origin === "nav") {
+    return `<g class="navnode node" data-id="${esc(n.id)}" opacity="${o.dim ? 0.25 : 1}"><title>${esc(o.tip)}</title><rect x="${x}" y="${y}" width="${n.w}" height="${n.h}" rx="${n.h / 2}"/>
+      <text class="nn-h" x="${p.x}" y="${y + 17}" style="font-size:12.5px">${esc(n.label)}</text><text class="nn-s" x="${p.x}" y="${y + 31}" style="font-size:10.5px">${esc(n.head)}</text></g>`;
+  }
+  const parts = [`<rect class="box" x="${x}" y="${y}" width="${n.w}" height="${n.h}" rx="8"/>`];
+  const ob = originBadge(n);
+  // 開けるかの印があれば、出どころは右上の点にする
+  const b = n.acc ?? ob;
+  if (n.acc && ob) parts.push(`<circle cx="${x + n.w - 9}" cy="${y + 9}" r="3.5" fill="${ob[1] === "info" ? C.accent : C.g5}"><title>${esc(ob[0])}</title></circle>`);
+  let tx = x + 12, textMax = n.w - 24, by = y + n.h - 24;
+  if (n.thumb) {
+    // サムネイルは knowledge/screens/（git に入れない）にあるので、無いときは枠とカメラの印だけにする（カードの大きさは変えない）
+    parts.push(missingThumbs.has(n.thumb)
+      ? `<rect class="thumbbox" x="${x + 6}" y="${y + 6}" width="${THUMB.iw}" height="${THUMB.ih}" rx="5"><title>サムネイルがこの環境にありません（crawl で撮り直せます）</title></rect>${svgIcon("camera", x + 6 + THUMB.iw / 2 - 8, y + 6 + THUMB.ih / 2 - 8, 16, C.g5)}`
+      : `<rect class="thumbbox" x="${x + 6}" y="${y + 6}" width="${THUMB.iw}" height="${THUMB.ih}" rx="5"/><image href="/${esc(n.thumb)}" data-thumb="${esc(n.thumb)}" x="${x + 6}" y="${y + 6}" width="${THUMB.iw}" height="${THUMB.ih}" preserveAspectRatio="xMidYMin slice" clip-path="inset(0 round 5px)"/><rect class="thumbline" x="${x + 6}" y="${y + 6}" width="${THUMB.iw}" height="${THUMB.ih}" rx="5"/>`);
+    tx = x + THUMB.iw + 14;
+    textMax = n.w - THUMB.iw - 22;
+    by = y + 40;
+  }
+  if (n.head) {
+    parts.push(`<text class="h" x="${tx}" y="${y + 21}" style="font-size:13px">${esc(fitText(n.head, 13, textMax))}</text>`);
+    parts.push(`<text class="p" x="${tx}" y="${y + 36}" style="font-size:10.5px">${esc(fitText(n.label, 10.5, textMax))}</text>`);
+  } else {
+    parts.push(`<text class="h" x="${tx}" y="${y + 20}" style="font-size:12px;font-family:var(--mono)">${esc(fitText(n.label, 12, textMax))}</text>`);
+    if (n.thumb) by = y + 30;
+  }
+  if (b) {
+    const ic = b[2] ? 13 : 0;
+    const bw = textW(b[0], 10.5) + 14 + ic;
+    const color = { ok: C.ok, warn: C.warn, bad: C.bad, info: C.accent }[b[1]] ?? C.ink2;
+    parts.push(`<g>${b[3] ? `<title>${esc(b[3])}</title>` : ""}<rect class="acc-bg ${b[1]}" x="${tx}" y="${by}" width="${f1(bw)}" height="17" rx="8.5"/>${ic ? svgIcon(b[2], tx + 6, by + 3, 11, color) : ""}<text class="acc ${b[1]}" x="${tx + 7 + ic}" y="${by + 12}" style="font-size:10.5px">${esc(b[0])}</text></g>`);
+  }
+  if (o.pinned) parts.push(`<circle cx="${x + n.w - 7}" cy="${y + 7}" r="2.5" fill="${C.g5}"><title>固定（ダブルクリックで解除）</title></circle>`);
+  return `<g class="${cls}" data-id="${esc(n.id)}"><title>${esc(o.tip)}</title>${parts.join("")}</g>`;
+}
+
+function drawMap(g, full) {
+  const svg = $("#mapsvg");
+  const P = mapUi.pos;
+  const box = mapUi.userBox ?? fitBox(full.nodes);
+  svg.setAttribute("viewBox", `${box.x} ${box.y} ${box.w} ${box.h}`);
+  mapUi.box = box;
+  const dots = `<defs><pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#d9d9e0"/></pattern></defs><rect x="${box.x}" y="${box.y}" width="${box.w}" height="${box.h}" fill="url(#dots)"/>`;
+  if (!g.nodes.length) {
+    svg.innerHTML = `${dots}<text x="${box.x + box.w / 2}" y="${box.y + box.h / 2}" text-anchor="middle" fill="${C.ink3}" style="font-size:14px">画面マップのイベント待ち（trailcache crawl --run ${esc(currentRun || "<RUN>")} か探索で増えます）</text>`;
+    return;
+  }
+  const byId = new Map(g.nodes.map((n) => [n.id, n]));
+  const colors = actorColors();
+  const recent = (i) => i >= 0 && i >= g.upto - RECENT;
+  const sel = mapUi.sel;
+  const touches = (a, b) => !sel || a === sel || b === sel;
+  const pairs = new Set(g.edges.map((e) => `${e.from}\t${e.to}`));
+  const markers = new Map();
+  const mk = (c) => (markers.has(c) || markers.set(c, `ar${markers.size}`), markers.get(c));
+  const lines = [], labels = [], out = [];
+  // 線の説明の置き場所: 画面のカードと、先に置いた説明に重ならない所を線の上から探す
+  const taken = g.nodes.map((n) => P.get(n.id) && { x: P.get(n.id).x - n.w / 2 - 2, y: P.get(n.id).y - n.h / 2 - 2, w: n.w + 4, h: n.h + 4 }).filter(Boolean);
+  // 業務の区画の名前の行にも置かない
+  for (const t of mapUi.tiles ?? []) if (t.key !== "__nav") taken.push({ x: t.x, y: t.y, w: Math.min(t.w, 220), h: 30 });
+  const hits = (r) => taken.some((q) => r.x < q.x + q.w && q.x < r.x + r.w && r.y < q.y + q.h && q.y < r.y + r.h);
+  // 遷移（説明は、選んだ画面・最近の変化・この実行で通ったものから先に場所を取る）
+  const prio = (e) => (sel && touches(e.from, e.to) ? 0 : recent(e.changed) ? 1 : e.inRun ? 2 : e.explored ? 3 : 4);
+  for (const e of [...g.edges].sort((a, b) => prio(a) - prio(b))) {
+    const A = byId.get(e.from), B = byId.get(e.to), a = P.get(e.from), b = P.get(e.to);
+    if (!A || !B || !a || !b) continue;
+    const { d, at } = curve(a, b, A, B, pairs.has(`${e.to}\t${e.from}`) ? 24 : 0);
+    const hot = recent(e.changed);
+    const color = hot ? (e.kind === "crawl" ? C.ink : C.accent) : e.nav ? C.g5 : e.inRun ? C.accent : e.explored ? C.ink2 : C.g5;
+    const width = hot ? 2.6 : e.inRun ? 1.8 : e.explored ? 1.5 : 1.1;
+    const dash = !e.explored && !e.nav ? `stroke-dasharray="5 4"` : "";
+    const label = e.labels.slice(0, 2).join(" / ") + (e.labels.length > 2 ? ` 他${e.labels.length - 2}` : "") + (e.newTab ? "（新しいタブ）" : "");
+    const dim = !touches(e.from, e.to);
+    const tip = `${e.from === NAV ? "共通ナビ" : e.from} → ${e.to}\n${e.labels.join(" / ")}\n${e.explored ? (e.inRun ? "この実行の探索で通った" : "探索で通った（以前の実行）") : "クローラーが見つけただけ"}`;
+    lines.push(`<g class="edge ${dim ? "dim" : ""}"><title>${esc(tip)}</title><path d="${d}" stroke="${color}" stroke-width="${width}" ${dash} marker-end="url(#${mk(color)})"/></g>`);
+    if (!(e.explored || e.nav || hot || (sel && !dim))) continue;
+    const text = fitText(label, 10.5, 150), w = textW(text, 10.5) + 12, h = 17;
+    let spot = null;
+    for (const t of [0.5, 0.38, 0.62, 0.28, 0.72]) {
+      const q = at(t), r = { x: q.x - w / 2, y: q.y - h / 2, w, h };
+      if (!hits(r)) { spot = r; break; }
+    }
+    if (!spot) continue; // 画面や他の説明に重なる所しか無ければ出さない（線にカーソルを置くと出る）
+    taken.push(spot);
+    labels.push(`<g class="elbl ${dim ? "dim" : ""}"><title>${esc(tip)}</title><rect x="${f1(spot.x)}" y="${f1(spot.y)}" width="${f1(w)}" height="${h}" rx="4" ${hot || e.inRun ? `style="stroke:${color}"` : ""}/><text x="${f1(spot.x + w / 2)}" y="${f1(spot.y + 12)}" style="font-size:10.5px${hot || e.inRun ? `;fill:${color}` : ""}">${esc(text)}</text></g>`);
+  }
+  // 探索担当・クローラーが通った道筋
+  const trails = [];
+  if (mapUi.showTrails) {
+    const order = [...colors.keys()];
+    for (const t of g.trails) {
+      const A = byId.get(t.from), B = byId.get(t.to), a = P.get(t.from), b = P.get(t.to);
+      if (!A || !B || !a || !b) continue;
+      const { d } = curve(a, b, A, B, -(12 + 6 * (order.indexOf(t.actor) % 5)));
+      const c = colors.get(t.actor) || C.ink3;
+      const fade = touches(t.from, t.to) ? 1 : 0.12;
+      trails.push(`<path d="${d}" fill="none" stroke="${c}" stroke-width="${t.latest ? 3.5 : 2.5}" stroke-opacity="${(t.latest ? 0.9 : 0.4) * fade}" stroke-linecap="round" ${t.latest ? `class="flow" stroke-dasharray="8 6"` : ""}><title>${esc(`${actorName(t.actor)}: ${t.from} → ${t.to}`)}</title></path>`);
+    }
+  }
+  // 画面
+  const cards = [];
+  for (const n of g.nodes) {
+    const p = P.get(n.id);
+    if (!p) continue;
+    const near = !sel || sel === n.id || g.edges.some((e) => (e.from === sel && e.to === n.id) || (e.to === sel && e.from === n.id));
+    const tip = `${n.id}${n.fullTitle ? `\n${n.fullTitle}` : ""}${n.area ? `\n業務: ${n.area.label}` : ""}\n${{ base: "実行の開始前から画面マップにある", crawl: "この実行でクローラーが見つけた", explore: "この実行の探索で見つけた", seen: "探索担当が開いた（画面マップへの反映は探索の終了時）", nav: "共通ナビ（多くの画面にある同じリンク）" }[n.origin]}`;
+    cards.push(nodeSvg(n, p, { sel: sel === n.id, hot: recent(n.changed), dim: !near, pinned: p.pinned, tip }));
+  }
+  // 現在地（動いている担当は枠を回す。終わった担当は表示しない）
+  const here = [];
+  const at = new Map();
+  for (const a of g.actors.values()) if (a.active && a.at && byId.has(a.at)) (at.get(a.at) ?? at.set(a.at, []).get(a.at)).push(a);
+  for (const [id, list] of at) {
+    const n = byId.get(id), p = P.get(id);
+    let x = p.x - n.w / 2;
+    list.forEach((a, k) => {
+      const c = colors.get(a.id) || C.ink3;
+      const name = actorName(a.id), w = textW(name, 11) + 12;
+      here.push(`<rect x="${f1(p.x - n.w / 2 - 4 - k * 3)}" y="${f1(p.y - n.h / 2 - 4 - k * 3)}" width="${n.w + 8 + k * 6}" height="${n.h + 8 + k * 6}" rx="11" fill="none" stroke="${c}" stroke-width="2" class="ring" stroke-dasharray="6 4"/>`);
+      here.push(`<g transform="translate(${f1(x)},${f1(p.y - n.h / 2 - 25 - k * 3)})"><title>${esc(`${actorName(a.id)} の現在地`)}</title><rect width="${f1(w)}" height="18" rx="4" fill="${c}"/><text x="${f1(w / 2)}" y="13" text-anchor="middle" fill="#fff" style="font-size:11px;font-weight:700">${esc(name)}</text></g>`);
+      x += w + 4;
+    });
+  }
+  const defs = `<defs>${[...markers].map(([c, id]) => `<marker id="${id}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="${c}"/></marker>`).join("")}</defs>`;
+  svg.innerHTML = dots + defs + regionsSvg(g) + lines.join("") + trails.join("") + cards.join("") + labels.join("") + here.join("");
+}
+
+/** 業務ごとの区画（枠と名前）。区画は最後の時点の全体で決めたもの。画面を区画の外へドラッグしたら枠を広げる */
+function regionsSvg(g) {
+  if (!mapUi.tiles) return "";
+  const P = mapUi.pos;
+  const keyOf = (n) => n.area?.key ?? (n.id === NAV ? "__nav" : "__none");
+  return mapUi.tiles.filter((t) => t.key !== "__nav").map((t) => {
+    const list = g.nodes.filter((n) => keyOf(n) === t.key && P.get(n.id));
+    if (!list.length) return "";
+    let x0 = t.x, y0 = t.y, x1 = t.x + t.w, y1 = t.y + t.h;
+    for (const n of list) {
+      const p = P.get(n.id);
+      x0 = Math.min(x0, p.x - n.w / 2 - 16); y0 = Math.min(y0, p.y - n.h / 2 - 36); x1 = Math.max(x1, p.x + n.w / 2 + 16); y1 = Math.max(y1, p.y + n.h / 2 + 16);
+    }
+    return `<g class="region"><rect x="${f1(x0)}" y="${f1(y0)}" width="${f1(x1 - x0)}" height="${f1(y1 - y0)}" rx="12"/><text x="${f1(x0 + 14)}" y="${f1(y0 + 22)}" style="font-size:12.5px"><tspan class="rname">${esc(t.label)}</tspan><tspan class="rcount" dx="6">${list.length} 画面</tspan></text></g>`;
+  }).join("");
+}
+
+/** 選んだ画面: 業務・利用者ごとに開けるか */
+function renderMapSel(g) {
+  const el = $("#mapsel");
+  const n = mapUi.sel && mapUi.sel !== NAV ? g.nodes.find((x) => x.id === mapUi.sel) : null;
+  el.hidden = !n;
+  if (!n) return void (el.innerHTML = "");
+  const a = n.access ?? {};
+  const rows = g.users.map((u) => {
+    const x = a[u];
+    const [t, c, i] = x ? ACCESS[x.state] ?? [x.state, "", "help"] : ["未確認", "", "help"];
+    return `<span>${esc(userName(u))}</span>${badge([t, c, i])}<span class="why">${esc(x?.reason ?? "")}</span>`;
+  }).join("");
+  el.innerHTML = `<div class="sec-h">選んだ画面<span class="aside"><a data-unsel>選択を解除</a></span></div>
+    <div class="title">${esc(n.heading || n.head || n.id)}</div>
+    <div class="path">${esc(n.id)}</div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin:var(--s2) 0 var(--s3)">${n.area ? badge([n.area.label, "line"]) : ""}${originBadge(n) ? badge(originBadge(n)) : ""}</div>
+    ${g.users.length ? `<div class="sec-h" style="margin-bottom:var(--s2)">利用者ごとに開けるか</div><div class="accrows">${rows}</div>` : `<div class="note">利用者ごとに開けるかは、seed を 2 つ以上指定した crawl で確かめます</div>`}`;
+}
+
+function renderMapSummary(g) {
+  renderMapSel(g);
+  const sc = [...g.screens.values()];
+  const trs = g.trans;
+  const found = sc.filter((s) => s.confirmed && s.origin !== "base").length;
+  const colors = actorColors();
+  const active = [...g.actors.values()].filter((a) => a.active);
+  $("#mapstats").innerHTML = `<div class="sec-h">${mapUi.cursor === null ? "いまの画面マップ" : "この時点の画面マップ"}</div><div class="stats">
+      <div class="stat"><b>${sc.filter((s) => s.confirmed).length}</b><span>画面${found ? `（この実行で +${found}）` : ""}</span></div>
+      <div class="stat"><b>${trs.filter((t) => t.inRun).length}</b><span>この実行で通った遷移</span></div>
+      <div class="stat"><b>${trs.filter((t) => t.source === "explore").length}</b><span>探索済みの遷移</span></div>
+      <div class="stat"><b>${trs.filter((t) => t.source !== "explore").length}</b><span>クローラーのみの遷移</span></div>
+    </div>
+    <div class="actors">動いている担当: ${active.length ? active.map((a) => `<span class="who" style="background:${colors.get(a.id) || C.ink3}">${esc(actorName(a.id))}</span>`).join("") : "なし"}</div>`;
+}
+
+function renderMapBar(upto) {
+  const users = mapUi.graph?.users ?? [];
+  $("#userctl").style.display = users.length >= 2 ? "inline-flex" : "none";
+  if (mapUi.user !== "all" && !users.includes(mapUi.user)) mapUi.user = "all";
+  const seg = ["all", ...users].map((u) => `<button data-user="${esc(u)}" class="${mapUi.user === u ? "on" : ""}">${u === "all" ? "全員" : esc(userName(u))}</button>`).join("");
+  if ($("#userseg").innerHTML !== seg) $("#userseg").innerHTML = seg;
+  const n = state.mapEvents.length;
+  const r = $("#mapcursor");
+  r.max = n;
+  if (document.activeElement !== r) r.value = upto;
+  $("#mappos").textContent = mapUi.cursor === null ? `ライブ（${n} 件）` : `${upto} / ${n} 件目`;
+  const play = mapUi.playing ? `${icon("pause")}停止` : `${icon("play")}再生`;
+  if ($("#mapplay").innerHTML !== play) $("#mapplay").innerHTML = play;
+  $("#maplive").disabled = mapUi.cursor === null;
+}
+
+/** 変化の記録の [アイコン, 色, 文] */
+function logText(ev) {
+  const c = (k) => ev.transitions.filter((t) => t.change === k).length;
+  switch (ev.type) {
+    case "map_snapshot": return ["map", "", `開始時点の画面マップ: 画面 ${ev.screens.length}・遷移 ${ev.transitions.length}`];
+    case "crawl_start": return ["play", "info", `クロール開始（${ev.start} から最大 ${ev.max} 画面）`];
+    case "crawl_end": return [ev.error ? "alert" : "flag", ev.error ? "warn" : "", `クロール完了（${ev.pages} 画面${ev.error ? "・エラーで中断" : ""}）`];
+    case "scenario_start": return [ev.mode === "replay" ? "ffwd" : "play", "info", `探索開始${ev.mode === "replay" ? "（リプレイ）" : ""}: ${ev.title || ""}`];
+    case "scenario_end": { const [label, cls, ic] = FEAS[ev.feasibility] || [ev.feasibility, "", "flag"]; return [ic, cls, `探索終了: ${label}`]; }
+    case "position": return ev.ok === false ? ["alert", "warn", `${ev.from ?? "（開始）"} → ${ev.to}${ev.intent ? `　${ev.intent}` : ""}`] : ["arrowR", "", `${ev.from ?? "（開始）"} → ${ev.to}${ev.intent ? `　${ev.intent}` : ""}`];
+    case "map_update":
+      if (ev.note) return [/開けない|存在しない|エラー/.test(ev.note) ? "lock" : /制限/.test(ev.note) ? "alert" : "check", /存在しない|エラー/.test(ev.note) ? "bad" : /制限/.test(ev.note) ? "warn" : "", ev.note];
+      return [ev.by === "crawl" ? "plus" : "check", ev.by === "crawl" ? "" : "ok", ["画面マップ", ev.screens.length && `画面 +${ev.screens.length}`, c("new") && `遷移 +${c("new")}`, c("verified") && `検証 ${c("verified")}`, c("walked") && `通過 ${c("walked")}`].filter(Boolean).join(" ")];
+  }
+  return ["arrowR", "", ev.type];
+}
+
+function renderMapLog(upto) {
+  const evs = state.mapEvents;
+  const el = $("#maplog");
+  const key = `${evs.length}|${upto}`;
+  if (mapUi.logLen === key) return;
+  mapUi.logLen = key;
+  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 4;
+  const wasFilled = el.childElementCount > 0;
+  const colors = actorColors();
+  el.innerHTML = evs.length ? evs.map((ev, i) => {
+    const [ic, cls, text] = logText(ev);
+    const a = ev.actor ?? ev.scenarioId;
+    return `<div class="mlog ${i >= upto ? "future" : ""} ${i === upto - 1 ? "cur" : ""}" data-i="${i}">${icon(ic, cls)}<span>${a ? `<span class="who" style="background:${colors.get(a) || C.ink3}">${esc(actorName(a))}</span>` : ""}${esc(text)}</span></div>`;
+  }).join("") : `<div class="note">まだ変化はありません</div>`;
+  if (mapUi.cursor !== null) el.querySelector(".mlog.cur")?.scrollIntoView({ block: "nearest" });
+  else if (atBottom || !wasFilled) el.scrollTop = el.scrollHeight;
+}
+
+function stopPlay() {
+  if (mapUi.playing) clearInterval(mapUi.playing);
+  mapUi.playing = null;
+}
+function togglePlay() {
+  if (mapUi.playing) { stopPlay(); queueRender(); return; }
+  if (mapUi.cursor === null || mapUi.cursor >= state.mapEvents.length) mapUi.cursor = 0;
+  mapUi.playing = setInterval(() => {
+    mapUi.cursor++;
+    if (mapUi.cursor >= state.mapEvents.length) { stopPlay(); mapUi.cursor = null; }
+    queueRender();
+  }, mapUi.speed);
+  queueRender();
+}
+
+function setView(v, chosen = true) {
+  view = v;
+  viewChosen ||= chosen;
+  $("#scview").classList.toggle("on", v !== "map");
+  $("#mapview").classList.toggle("on", v === "map");
+  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.view === v));
+  const qs = new URLSearchParams(location.search);
+  if (v === "map") qs.set("view", "map"); else qs.delete("view");
+  history.replaceState(null, "", "?" + qs.toString());
+  mapUi.drawn = "";
+  mapUi.logLen = -1;
+  queueRender();
+}
+
+function svgPoint(e, matrix) {
+  const svg = $("#mapsvg");
+  const pt = svg.createSVGPoint();
+  pt.x = e.clientX; pt.y = e.clientY;
+  return pt.matrixTransform(matrix ?? svg.getScreenCTM().inverse());
+}
+
+function legendHtml() {
+  const line = (color, dash, w = 1.6) => `<svg width="44" height="10"><line x1="2" y1="5" x2="36" y2="5" stroke="${color}" stroke-width="${w}" ${dash ? `stroke-dasharray="${dash}"` : ""}/><path d="M36 1.5l6 3.5-6 3.5z" fill="${color}"/></svg>`;
+  const lb = (t, cls) => `<span class="badge ${cls}">${t}</span>`;
+  return `<div class="pop-h">凡例と操作</div><div class="lg">
+    ${line(C.g5, "5 4", 1.2)}<span>クローラーが見つけただけ（まだ探索で通っていない）</span>
+    ${line(C.ink2, "")}<span>探索で通った（以前の実行）</span>
+    ${line(C.accent, "", 1.8)}<span>この実行の探索で通った</span>
+    ${line(C.g5, "", 1.1)}<span>共通ナビ（多くの画面にある同じリンク）から</span>
+    <hr>
+    ${lb("探索で発見", "info")}<span>この実行の探索で見つけた画面</span>
+    ${lb("クロールで発見", "")}<span>この実行でクローラーが見つけた画面（開けるかの印がある画面では、右上の点）</span>
+    <hr>
+    ${lb(`${icon("check", "sm")}6/6`, "ok")}<span>開ける利用者の数（crawl で seed ごとに確かめた結果）</span>
+    ${lb(`${icon("alert", "sm")}4/6`, "warn")}<span>開けるが、制限の表示がある利用者がいる</span>
+    ${lb(`${icon("lock", "sm")}1/6`, "off")}<span>開けない利用者がいる（「誰として」で利用者を選ぶと、開けない画面は薄くなる）</span>
+    ${lb(`${icon("x", "sm")}存在しない`, "bad")}<span>どの利用者でも「ページが見つかりません」</span>
+    <svg width="44" height="20"><rect x="2" y="2" width="40" height="16" rx="5" fill="rgba(255,255,255,.55)" stroke="${C.line}"/></svg><span>業務のまとまり（URL の区切りごと。trailcache/knowledge/areas.json で決められる）</span>
+    <svg width="44" height="20"><rect x="2" y="2" width="40" height="16" rx="5" fill="#fff" stroke="${C.accent}" stroke-width="2"/></svg><span>直近 ${RECENT} 件のイベントで増えた・変わった</span>
+    <svg width="44" height="20"><rect x="2" y="2" width="40" height="16" rx="5" fill="#fff" stroke="${C.line}" stroke-dasharray="4 3"/></svg><span>探索中に開いた（画面マップへの反映は探索の終了時）</span>
+    <svg width="44" height="20"><rect x="2" y="2" width="40" height="16" rx="5" fill="none" stroke="${ACTOR_COLORS[0]}" stroke-width="2" stroke-dasharray="6 4"/></svg><span>担当（S1・クロール）の現在地。色付きの太線はその担当が通った道筋</span>
+    <hr>
+    <span class="kbd">ドラッグ</span><span>背景: 移動 / 画面: 位置を固定（ダブルクリックで解除）</span>
+    <span class="kbd">ホイール</span><span>拡大・縮小</span>
+    <span class="kbd">クリック</span><span>その画面の遷移だけを強調（もう一度で解除）</span>
+  </div>`;
+}
+
+function initMapView() {
+  const svg = $("#mapsvg");
+  let drag = null;
+  $("#helpbtn").innerHTML = icon("help");
+  $("#zin").innerHTML = icon("plus");
+  $("#zout").innerHTML = icon("minus");
+  $("#mapfit").innerHTML = icon("fit");
+  $("#legend").innerHTML = legendHtml();
+  $("#helpbtn").addEventListener("click", (e) => { e.stopPropagation(); $("#legend").hidden = !$("#legend").hidden; });
+  document.addEventListener("click", (e) => { if (!e.target.closest("#legend, #helpbtn")) $("#legend").hidden = true; });
+  svg.addEventListener("mousedown", (e) => {
+    const node = e.target.closest(".node");
+    const inv = svg.getScreenCTM().inverse();
+    const p0 = svgPoint(e, inv);
+    drag = node ? { id: node.dataset.id, inv, p0, moved: false } : { pan: { ...mapUi.box }, inv, p0, moved: false };
+    e.preventDefault();
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!drag) return;
+    const p = svgPoint(e, drag.inv);
+    if (Math.hypot(p.x - drag.p0.x, p.y - drag.p0.y) > 3) drag.moved = true;
+    if (!drag.moved) return;
+    if (drag.id) {
+      const pos = mapUi.pos.get(drag.id);
+      Object.assign(pos, { x: p.x, y: p.y, pinned: true });
+    } else {
+      mapUi.userBox = { ...drag.pan, x: drag.pan.x - (p.x - drag.p0.x), y: drag.pan.y - (p.y - drag.p0.y) };
+    }
+    mapUi.ver++;
+    queueRender();
+  });
+  window.addEventListener("mouseup", () => {
+    if (drag && !drag.moved) mapUi.sel = drag.id && mapUi.sel !== drag.id ? drag.id : null; // 画面をクリック: その画面の遷移だけ強調
+    drag = null;
+    queueRender();
+  });
+  // 画面にカーソルを置くと、クローラーが撮ったサムネイルを大きく出す
+  const tip = $("#thumbtip");
+  // サムネイルは knowledge/screens/（git に入れない）にあるので、別の環境で撮ったものは無いことがある
+  tip.querySelector("img").addEventListener("error", () => (tip.style.display = "none"));
+  svg.addEventListener("mousemove", (e) => {
+    const el = !drag && e.target.closest(".node");
+    const n = el && mapUi.graph?.nodes.find((x) => x.id === el.dataset.id);
+    if (!n?.thumb) return void (tip.style.display = "none");
+    const img = tip.querySelector("img");
+    if (img.getAttribute("src") !== "/" + n.thumb) img.src = "/" + n.thumb;
+    else if (img.complete && !img.naturalWidth) return void (tip.style.display = "none");
+    tip.querySelector("div").textContent = `${n.id}${n.heading ? ` — ${n.heading}` : ""}`;
+    tip.style.display = "block";
+    const w = 320, h = tip.offsetHeight || 230;
+    tip.style.left = `${Math.min(e.clientX + 16, innerWidth - w - 8)}px`;
+    tip.style.top = `${e.clientY + 16 + h > innerHeight ? Math.max(8, e.clientY - h - 12) : e.clientY + 16}px`;
+  });
+  svg.addEventListener("mouseleave", () => (tip.style.display = "none"));
+  svg.addEventListener("error", (e) => {
+    const t = e.target.dataset?.thumb;
+    if (t && !missingThumbs.has(t)) { missingThumbs.add(t); mapUi.drawn = ""; queueRender(); }
+  }, true);
+  svg.addEventListener("dblclick", (e) => {
+    const node = e.target.closest(".node");
+    if (node) { delete mapUi.pos.get(node.dataset.id).pinned; mapUi.ver++; queueRender(); }
+  });
+  const zoom = (k, p) => {
+    const b = mapUi.box;
+    p ??= { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+    mapUi.userBox = { x: p.x - (p.x - b.x) * k, y: p.y - (p.y - b.y) * k, w: b.w * k, h: b.h * k };
+    queueRender();
+  };
+  svg.addEventListener("wheel", (e) => { e.preventDefault(); zoom(e.deltaY > 0 ? 1.15 : 1 / 1.15, svgPoint(e)); }, { passive: false });
+  $("#zin").addEventListener("click", () => zoom(1 / 1.25));
+  $("#zout").addEventListener("click", () => zoom(1.25));
+  $("#mapcursor").addEventListener("input", (e) => {
+    stopPlay();
+    const v = Number(e.target.value);
+    mapUi.cursor = v >= state.mapEvents.length ? null : v;
+    queueRender();
+  });
+  $("#mapplay").addEventListener("click", togglePlay);
+  $("#userseg").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-user]");
+    if (b) { mapUi.user = b.dataset.user; queueRender(); }
+  });
+  $("#mapsel").addEventListener("click", (e) => { if (e.target.closest("[data-unsel]")) { mapUi.sel = null; queueRender(); } });
+  $("#maplive").addEventListener("click", () => { stopPlay(); mapUi.cursor = null; queueRender(); });
+  $("#mapfit").addEventListener("click", () => { mapUi.userBox = null; queueRender(); });
+  $("#mapspeed").addEventListener("change", (e) => { mapUi.speed = Number(e.target.value); if (mapUi.playing) { stopPlay(); togglePlay(); } });
+  for (const [id, k] of [["#showcrawl", "showCrawl"], ["#mergenav", "mergeNav"], ["#showtrails", "showTrails"]])
+    $(id).addEventListener("change", (e) => { mapUi[k] = e.target.checked; queueRender(); });
+  $("#maplog").addEventListener("click", (e) => {
+    const row = e.target.closest(".mlog[data-i]");
+    if (!row) return;
+    stopPlay();
+    const v = Number(row.dataset.i) + 1;
+    mapUi.cursor = v >= state.mapEvents.length ? null : v;
+    queueRender();
+  });
+  document.querySelectorAll(".tabs button").forEach((b) => b.addEventListener("click", () => setView(b.dataset.view)));
+  setView(view, viewChosen);
+}
+
+function setLive(text, on) {
+  $("#live").textContent = text;
+  $("#live").classList.toggle("on", on);
+}
+
+function open(runId) {
+  if (currentRun && runId !== currentRun) Object.assign(cardsUi, { sel: null, pinned: false });
+  currentRun = runId;
+  const qs = new URLSearchParams(location.search);
+  qs.set("run", runId);
+  if (!cardsUi.pinned) qs.delete("sc");
+  history.replaceState(null, "", "?" + qs.toString());
+  es?.close();
+  reset();
+  resetMap();
+  for (const k in ui) delete ui[k];
+  render();
+  es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/stream`);
+  es.onopen = () => setLive("ライブ", true);
+  es.onerror = () => setLive("再接続中", false);
+  es.onmessage = (m) => apply(JSON.parse(m.data));
+}
+
+async function refreshRuns() {
+  const runs = await fetch("/api/runs").then((r) => r.json());
+  const sel = $("#runs");
+  const prev = sel.value;
+  sel.innerHTML = runs.map((r) => `<option value="${esc(r.id)}">${esc(r.id)}</option>`).join("");
+  const want = new URLSearchParams(location.search).get("run");
+  if (!currentRun) {
+    const first = want && runs.some((r) => r.id === want) ? want : runs[0]?.id;
+    if (first) { followLatest = !want; open(first); }
+  } else if (followLatest && runs[0] && runs[0].id !== currentRun) {
+    open(runs[0].id); // 新しい実行が始まったら自動で追従
+  }
+  sel.value = currentRun || prev;
+}
+$("#runs").addEventListener("change", (e) => { followLatest = false; open(e.target.value); });
+setInterval(refreshRuns, 3000);
+setInterval(() => state && state.startedAt && !state.endedAt && renderRunInfo(), 1000);
+reset();
+initMapView();
+refreshRuns();
+</script>
+</body>
+</html>

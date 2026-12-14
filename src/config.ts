@@ -1,0 +1,95 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+
+/**
+ * 利用者のプロジェクトの中の置き場所（作業ディレクトリ＝プロジェクト直下からの相対）。
+ * - コミットするもの（生成テスト・Page Object・seed の関数・専用の Playwright 設定・知識）は trailcache/（TRAILCACHE_OUT_DIR）
+ * - 捨ててよいもの（実行結果・サーバーの状態）は .trailcache/
+ * smoke テストは TRAILCACHE_OUT_DIR=.trailcache/smoke-out で本物の置き場所を汚さない
+ * authDir は以前の形式（storageState を保存して使い回す）の置き場所。今は書き込まない（smoke-cli で書かれないことを確かめる）
+ */
+export const DEFAULT_OUT_DIR = "trailcache";
+const outRoot = () => process.env.TRAILCACHE_OUT_DIR ?? DEFAULT_OUT_DIR;
+const outPaths = (root = outRoot()) => ({
+  outDir: path.resolve(root),
+  testsDir: path.resolve(root, "tests/generated"),
+  seedTestsDir: path.resolve(root, "tests/seeds"),
+  pagesDir: path.resolve(root, "tests/pages"),
+  /** CLI が必ず --config で使う、trailcache 専用の Playwright 設定（無ければ templates/ から作る） */
+  playwrightConfig: path.resolve(root, "playwright.config.ts"),
+  authDir: path.resolve(root, ".auth"),
+});
+
+/** 知識の置き場所。既定は生成物の置き場所の下（trailcache/knowledge） */
+const knowledgeRoot = () => process.env.TRAILCACHE_KNOWLEDGE_DIR ?? path.join(outRoot(), "knowledge");
+
+/** このパッケージの場所（src/ から tsx で動かしても、ビルドした dist/ から動かしても同じ） */
+export const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+/** 案内文に出す CLI の呼び出し方。bin/trailcache.mjs が決めて環境変数で渡す（利用者のプロジェクトでは node node_modules/trailcache/bin/trailcache.mjs） */
+export const CLI = process.env.TRAILCACHE_CMD ?? "node bin/trailcache.mjs";
+
+export const config = {
+  /** 対象アプリの URL（trailcache.config.json の baseURL。CLI が環境変数に写す。未設定なら CLI が止める） */
+  baseURL: process.env.BASE_URL ?? "",
+  /**
+   * 探索中に通信を許可する、対象アプリ以外のオリジン（カンマ区切り。例: 別オリジンの iframe・OAuth のポップアップ）。
+   * それ以外の外部オリジンへの通信はブロックする
+   */
+  allowedOrigins: allowedOrigins(),
+  model: process.env.TRAILCACHE_MODEL ?? "claude-opus-5-5",
+  explorerEffort: (process.env.TRAILCACHE_EXPLORER_EFFORT ?? "medium") as Effort,
+  generatorEffort: (process.env.TRAILCACHE_GENERATOR_EFFORT ?? "high") as Effort,
+  /** 1シナリオあたりのLLMターン上限（超えたら ambiguous として打ち切る） */
+  maxTurns: Number(process.env.TRAILCACHE_MAX_TURNS ?? 40),
+  /** シナリオ探索の並列数（シナリオごとに独立したブラウザコンテキスト） */
+  concurrency: Number(process.env.TRAILCACHE_CONCURRENCY ?? 2),
+  /** 時間のかかるコマンド（prepare・auto-gen・triage・replay・crawl・test-all）の応答を区切る秒数。0 で最後まで待つ */
+  cmdWaitSec: Number(process.env.TRAILCACHE_CMD_WAIT_SEC ?? 90),
+  /** crawl で同時にたどる利用者（seed）の数 */
+  crawlConcurrency: Math.max(1, Number(process.env.TRAILCACHE_CRAWL_CONCURRENCY ?? 3)),
+  /** 仕分け（triage）で既存のテストを実行するときの、操作 1 つの待ち時間（ミリ秒）。0 で制限なし */
+  triageActionTimeoutMs: Number(process.env.TRAILCACHE_TRIAGE_ACTION_TIMEOUT ?? 5000),
+  /** 生成テストが失敗したときにLLMで修正する回数 */
+  maxFixAttempts: Number(process.env.TRAILCACHE_MAX_FIX ?? 2),
+  headed: process.env.HEADED === "1",
+  /** 実行結果（run ごとのフォルダー）。捨ててよい */
+  runsDir: path.resolve(".trailcache", "runs"),
+  ...outPaths(),
+  /** run をまたいで蓄積する知識（seed 定義・画面マップ・リプレイ用キャッシュ）。リポジトリにコミットする */
+  knowledgeDir: path.resolve(knowledgeRoot()),
+  /** 探索担当にヒントとして渡す対象アプリのソース（カンマ区切り） */
+  sourceDirs: (process.env.TRAILCACHE_SOURCE ?? "").split(",").map((s) => s.trim()).filter(Boolean),
+  /** 生成テストで Page Object（tests/pages）を使う。TRAILCACHE_POM=0 で無効 */
+  pom: process.env.TRAILCACHE_POM !== "0",
+  /** リプレイの自己修復で、置き換え表に無い対象を推定で置き換える（src/heal.ts。誤った要素を選ぶことがあるので既定は無効） */
+  healGuess: process.env.TRAILCACHE_HEAL_GUESS === "1",
+  dashboardPort: Number(process.env.DASHBOARD_PORT ?? 4300),
+};
+
+/** 生成物の置き場所を切り替える（smoke テスト用。子プロセスの Playwright にも伝わるよう環境変数も設定する） */
+export function setOutDir(root: string): void {
+  process.env.TRAILCACHE_OUT_DIR = root;
+  Object.assign(config, outPaths(root));
+  if (!process.env.TRAILCACHE_KNOWLEDGE_DIR) config.knowledgeDir = path.resolve(knowledgeRoot());
+}
+
+function allowedOrigins(): string[] {
+  const raw = process.env.TRAILCACHE_ALLOWED_ORIGINS ?? "";
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => new URL(s).origin);
+}
+
+/**
+ * サーバーと CLI で知識・生成物の置き場所・許可オリジンが一致しているかの判定に使う（食い違えばサーバーを再起動する）。
+ * bin/trailcache.mjs の envKey() と同じ計算
+ */
+export const envKey = () => JSON.stringify([path.resolve(knowledgeRoot()), path.resolve(outRoot()), process.env.TRAILCACHE_ALLOWED_ORIGINS ?? ""]);
+
+/** 拒否時にサーバ側で既定のフォールバックモデルに切り替える（Claude API のベータ機能） */
+export const FALLBACK_BETA = "server-side-fallback-2026-07-01";

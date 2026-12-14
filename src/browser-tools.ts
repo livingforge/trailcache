@@ -1,0 +1,1562 @@
+import type { Healed } from "./heal.ts";
+import fs from "node:fs";
+import path from "node:path";
+import { expect, type Browser, type BrowserContext, type Dialog, type Download, type Frame, type Locator, type Page } from "@playwright/test";
+import type Anthropic from "@anthropic-ai/sdk";
+import { z } from "zod";
+import { config } from "./config.ts";
+import { LocatorZ, q, toCli, toCode, toLocator, type LocatorSpec } from "./locator.ts";
+import type { EventLog } from "./events.ts";
+import type { DialogRecord, RecordedStep, ToolCall } from "./schema.ts";
+import { isScreenUrl, recordSteps, urlPattern, type MapDiff } from "./screen-map.ts";
+import { getSeed, listSeeds, saveSeed, SEED_NAME, type Seed } from "./seeds.ts";
+
+/**
+ * 探索用のブラウザツール群。公式 MCP との違い（トークン節約・精度のための工夫）:
+ * - act/check の結果は「画面全体」ではなく「操作前後のアクセシビリティツリー差分」だけを返す
+ * - snapshot は scope で範囲を絞れる。全文はファイルに保存し、LLM には上限付きで返す
+ * - act は一致が1件のときだけ実行し、複数一致なら候補を返して絞り込ませる（誤操作を防ぐ）
+ * - 成功した操作・検証は Playwright コードとしてハーネス側で記録する（LLM に書き直させない）
+ * - スクリーンショットは人間向け（ダッシュボード）にだけ保存し、LLM には送らない
+ *
+ * 新しいタブ・ウィンドウ・ダイアログ・iframe:
+ * - 操作で開いたページは開いた順に page1, page2 … と名付け、自動でそちらに切り替える（tab で切り替え・クローズ）。
+ *   閉じたら開いた元のページに戻る。記録するコードは waitForEvent('popup') / waitForEvent('close') を含む
+ * - ダイアログ（alert / confirm / prompt / beforeunload）には、それを出す操作の dialog 指定で応答する（未指定は dismiss。
+ *   Playwright の既定と同じ）。記録するコードは操作の前に page.once('dialog', …) を置く。文言は check dialog_message で検証
+ * - iframe の中の要素はロケーターの frame で指定する（コードは contentFrame()）。snapshot には iframe の中も載せる
+ *
+ * ファイル（アップロード・ダウンロード）とドラッグ＆ドロップ:
+ * - upload: ファイル入力（input[type=file]）なら setInputFiles、ボタンなどならファイル選択ダイアログ（filechooser）を待って渡す。
+ *   ファイルのパスはプロジェクト直下からの相対パス（生成テストもプロジェクト直下で実行するので同じパスで動く）
+ * - drag: 要素を to の要素へドラッグ＆ドロップする（dragTo）
+ * - ダウンロード: 操作中に始まったダウンロードを自動で捕まえ、開いた順に download1, download2 … と名付けて保存する。
+ *   記録するコードは操作の前に waitForEvent('download') を置く。ファイル名・中身は check download_name / download_contains で検証
+ */
+
+const Intent = z
+  .string()
+  .default("")
+  .describe("今なにをしようとしているか（人間が読む。日本語で1文）。省略すると操作の内容から作る。操作から意図が読み取れないときだけ書く");
+const Step = z.number().int().describe("仕様の手順番号（1始まり）。前提条件を満たすための操作は 0");
+const DialogResponse = z
+  .enum(["accept", "dismiss"])
+  .optional()
+  .describe("この操作でダイアログ（confirm / prompt / alert）が出たときの応答。省略時は dismiss（キャンセル）");
+const PromptText = z.string().optional().describe("prompt ダイアログに入力する文字列（指定すると dialog=accept）");
+const PAGE_NAME = /^page\d*$/;
+
+export const GotoInput = z.object({
+  path: z.string().describe("baseURL からの相対パス（例: /login）"),
+  dialog: DialogResponse,
+  prompt_text: PromptText,
+  step: Step,
+  intent: Intent,
+});
+export const SnapshotInput = z.object({
+  scope: LocatorZ.optional().describe("範囲を絞る要素（例: main, form, 特定の article）。省略時は body（iframe の中も含む）"),
+  intent: Intent,
+});
+export const ProbeInput = z.object({ target: LocatorZ, intent: Intent });
+export const ActInput = z.object({
+  target: LocatorZ,
+  action: z.enum(["click", "fill", "type", "press", "select", "check", "uncheck", "hover", "upload", "drag"]),
+  value: z
+    .string()
+    .optional()
+    .describe(
+      "fill の入力値 / type の文字列（1 文字ずつキーを打つ。入力欄でない要素への数字の打鍵や、先頭文字の連続入力で選ぶ一覧に）/ press のキー / select の選択肢（value または表示ラベル）/ upload のファイル（プロジェクト直下からの相対パス。複数はカンマ区切り）",
+    ),
+  to: LocatorZ.optional().describe("drag のドロップ先の要素"),
+  dialog: DialogResponse,
+  prompt_text: PromptText,
+  step: Step,
+  intent: Intent,
+});
+export const CheckInput = z.object({
+  kind: z.enum([
+    "visible", "hidden", "contains_text", "has_text", "has_value", "count", "url_contains", "title_contains", "dialog_message", "page_closed",
+    "download_name", "download_contains",
+  ]),
+  target: LocatorZ.optional().describe("url_contains / title_contains / dialog_message / page_closed / download_* 以外では必須"),
+  value: z
+    .string()
+    .optional()
+    .describe(
+      "期待値（count は数値文字列、dialog_message は直前のダイアログの文言に含まれる文字列、page_closed は閉じたはずのページ名 page1 など、" +
+        "download_name / download_contains は直前のダウンロードのファイル名 / 中身（テキスト）に含まれる文字列）",
+    ),
+  not: z
+    .boolean()
+    .optional()
+    .describe(
+      "否定の検証（含まれない・一致しない）。contains_text / has_text / has_value / url_contains / title_contains / download_name / download_contains で使える（visible の否定は hidden）",
+    ),
+  step: Step,
+  expected: z.number().int().optional().describe("この検証が対応する期待結果の番号（1始まり）"),
+  intent: Intent,
+});
+export const TabInput = z.object({
+  name: z.string().regex(PAGE_NAME).optional().describe("切り替える（close なら閉じる）ページ。page = 最初のページ、page1, page2 … = 開いた順。省略すると一覧"),
+  close: z.boolean().optional().describe("そのページを閉じる"),
+  intent: Intent,
+});
+export const UseSeedInput = z.object({
+  name: z.string().regex(SEED_NAME).describe("seed 名（begin に一覧が出る）"),
+  fresh: z.boolean().optional().describe("（互換のため残している。seed は毎回操作を再生して適用する）"),
+  step: Step.optional().describe(
+    "手順の途中で seed を再生するとき（「鈴木でログインし、…」のような利用者の切り替え）の手順番号。省略時は前提として最初に1回だけ使える",
+  ),
+  intent: Intent,
+});
+export const SaveSeedInput = z.object({
+  name: z.string().regex(SEED_NAME).describe("seed 名（英数字。例: login, cart）"),
+  covers: z.array(z.string()).min(1).describe("この状態が満たす前提条件（仕様の文言。例: ログイン済み）"),
+  intent: Intent,
+});
+export const ResumeReplayInput = z.object({
+  skip: z.number().int().min(0).default(0).describe("代わりの操作で「前回の残り」の先頭も済ませた場合に飛ばす件数（失敗した操作の代わりは数えない）"),
+  intent: Intent,
+});
+export const UndoInput = z.object({
+  count: z.number().int().min(1).default(1).describe("記録から外す件数（直近から）"),
+  intent: Intent,
+});
+
+function toInputSchema(schema: z.ZodType): Anthropic.Beta.Messages.BetaTool.InputSchema {
+  const json = z.toJSONSchema(schema) as Record<string, unknown>;
+  delete json.$schema;
+  return json as Anthropic.Beta.Messages.BetaTool.InputSchema;
+}
+
+/** ツール仕様（API モードの tools 定義と CLI（常駐サーバー）の両方で使う） */
+export const browserToolSpecs = [
+  { name: "goto", schema: GotoInput, description: "ページを開く。結果としてページ概要（アクセシビリティツリー、上限あり）を返す。" },
+  {
+    name: "snapshot",
+    schema: SnapshotInput,
+    description: "現在のページ（または scope 内）のアクセシビリティツリーを取得する。iframe の中も含む。必要なときだけ、範囲を絞って使う。",
+  },
+  { name: "probe", schema: ProbeInput, description: "ロケーターが何件一致するか、各候補の中身を確認する（操作はしない）。" },
+  {
+    name: "act",
+    schema: ActInput,
+    description:
+      "要素を操作する。一致が1件のときだけ実行される。結果は URL の変化と画面差分（+追加/-削除された行）。成功した操作はテストコードとして記録される。" +
+      "新しいタブ・ウィンドウが開いたら自動でそちらに切り替わる。ダイアログが出る操作には dialog（と prompt_text）を指定する。" +
+      "upload はファイルを添付（value にパス）、drag は to の要素へドラッグ＆ドロップ。操作でダウンロードが始まったら自動で保存される（check download_name / download_contains で検証）。",
+  },
+  {
+    name: "check",
+    schema: CheckInput,
+    description: "期待結果を実際に検証する（Playwright の expect）。成功した検証だけがテストのアサーションとして記録される。",
+  },
+  {
+    name: "tab",
+    schema: TabInput,
+    description: "開いているページ（タブ・ウィンドウ）の一覧を見る / 操作するページを切り替える / ページを閉じる。切り替えとクローズは記録される。",
+  },
+  {
+    name: "use-seed",
+    schema: UseSeedInput,
+    description:
+      "前提条件を満たす検証済みの操作（seed）を再生してから始める（LLM なし。ログインし直すので、ほかの探索・テストとログイン状態を共有しない）。操作を記録する前に1回だけ使える。生成テストも同じ seed を使う。" +
+      "step を付けると手順の途中でも再生できる（手順の中で別の利用者としてログインするとき。テストには seeds['<name>'](page) の呼び出しとして記録される）。",
+  },
+  {
+    name: "save-seed",
+    schema: SaveSeedInput,
+    description:
+      "前提条件を満たした今の状態を seed として保存し、後続のシナリオで再利用できるようにする。それまでに記録した操作がすべて前提（step: 0）のときだけ使える。",
+  },
+  {
+    name: "resume-replay",
+    schema: ResumeReplayInput,
+    description:
+      "リプレイからの引き継ぎ中だけ使える。失敗した操作の代わりが成功した後に呼ぶと、前回の残りの操作を LLM なしで再生する（成功したものは記録される）。" +
+      "途中で失敗したらそこで止まり、失敗した操作と今の画面を返す（その代わりを済ませたら、もう一度呼ぶ）。",
+  },
+  {
+    name: "undo",
+    schema: UndoInput,
+    description:
+      "直近に記録された操作・検証を記録から外す（試行錯誤で行った誤った操作をテストに残さないため）。ブラウザの状態は戻らない。",
+  },
+] as const;
+
+export const browserToolDefs: Anthropic.Beta.Messages.BetaTool[] = browserToolSpecs.map((t) => ({
+  name: t.name,
+  description: t.description,
+  input_schema: toInputSchema(t.schema),
+}));
+
+export interface ToolOutcome {
+  text: string;
+  ok: boolean;
+}
+
+/** 1回の操作（goto / act / tab close）で起きたこと */
+interface OpEffects {
+  /** 開いたページ（event: popup = 開いた元のページの popup イベント、page = コンテキストの page イベント） */
+  opened: { name: string; opener: string; event: "popup" | "page" }[];
+  /** 閉じたページ */
+  closed: string[];
+  dialogs: DialogRecord[];
+  /** 始まったダウンロード（変数名・保存先） */
+  downloads: { name: string; page: string; filename: string; file: string }[];
+}
+
+/** 記録したコードの組み立て材料（check dialog_message で、操作のコードを文言を取っておく形に書き換えるため） */
+interface CodeParts {
+  /** 操作したページの変数名 */
+  pv: string;
+  /** 操作そのもののコード（1行） */
+  action: string;
+  fx: OpEffects;
+  /** ダイアログの文言を取っておく変数名（check dialog_message が使う） */
+  capture?: string;
+}
+
+export class BrowserSession {
+  /** 操作対象のページ（新しいタブ・ウィンドウが開くとそちらに切り替わる） */
+  page!: Page;
+  private context!: BrowserContext;
+  readonly steps: RecordedStep[] = [];
+  /** use-seed で適用した seed 名 */
+  seed?: string;
+  /** 訪れた URL → ページタイトル（画面マップに使う） */
+  readonly titles = new Map<string, string>();
+  failedAttempts = 0;
+  /** リプレイが途中で失敗し、LLM / エージェントに引き継いだか */
+  handedOff = false;
+  /** リプレイで記録したステップの seq（引き継ぎ前の再生と resume-replay の再生。それ以外は LLM / エージェントの操作） */
+  readonly replayedSeqs = new Set<number>();
+  /** リプレイ中に LLM なしで対象を置き換えて成功した操作（src/heal.ts） */
+  readonly healed: Healed[] = [];
+  /** 引き継ぎ中の残りの操作の再生（src/replay.ts が設定する）。残りが無くなったら undefined */
+  resume?: { remaining(): number; run(skip: number): Promise<ToolOutcome> };
+  private currentCall?: ToolCall;
+  private seq = 0;
+  private shotSeq = 0;
+  readonly tracePath: string;
+  readonly shotsDir: string;
+
+  // ---- ページ（タブ・ウィンドウ）とダイアログ ----
+  /** ページ → 変数名（page, page1, page2 …）。閉じたページも残す */
+  private readonly names = new Map<Page, string>();
+  private readonly openers = new Map<Page, Page>();
+  /** 開いた元のページの popup イベントで捕まえたページ（記録するコードを waitForEvent('popup') にする） */
+  private readonly popups = new WeakSet<Page>();
+  private pageSeq = 0;
+  /** 今の操作中に開いたページ */
+  private openedDuringOp: Page[] = [];
+  /** 直前の act を始めた時刻（一時的なお知らせの履歴をそこから見る） */
+  private lastActAt = 0;
+  /** 今の操作中に表示されたダイアログ */
+  private dialogLog: DialogRecord[] = [];
+  /** 今の操作でのダイアログへの応答（act / goto の dialog 指定） */
+  private dialogPolicy?: { response: "accept" | "dismiss"; text?: string };
+  private dialogVarSeq = 0;
+  /** 今の操作中に始まったダウンロード */
+  private downloadsDuringOp: { page: Page; download: Download }[] = [];
+  private downloadSeq = 0;
+  /** ダウンロードの変数名 → 保存先（check download_* が使う） */
+  private readonly downloadFiles = new Map<string, { filename: string; file: string }>();
+  /** upload でファイル選択ダイアログを使ったときの変数名の連番 */
+  private chooserSeq = 0;
+  private readonly codeParts = new Map<number, CodeParts>();
+  /** ページごとの直近のアクセシビリティツリー（ウィンドウが閉じて元のページに戻ったときの差分に使う） */
+  private readonly lastAria = new WeakMap<Page, string>();
+  /** 画面全体のスナップショットが打ち切られた画面（URL のパターン）。次からは main だけを取る */
+  private readonly heavyPages = new Set<string>();
+  /** main だけでも打ち切られた画面。次からは画面全体の取得をせず、ダイアログだけを知らせる */
+  private readonly veryHeavyPages = new Set<string>();
+
+  constructor(
+    private readonly browser: Browser,
+    private readonly opts: { runDir: string; scenarioId: string; events: EventLog; baseURL: string },
+  ) {
+    this.tracePath = path.join(opts.runDir, "traces", `${opts.scenarioId}.zip`);
+    this.shotsDir = path.join(opts.runDir, "shots", opts.scenarioId);
+    fs.mkdirSync(this.shotsDir, { recursive: true });
+    fs.mkdirSync(path.dirname(this.tracePath), { recursive: true });
+  }
+
+  async start(): Promise<void> {
+    const origin = new URL(this.opts.baseURL).origin;
+    const allowed = new Set([origin, ...config.allowedOrigins]);
+    this.context = await this.browser.newContext({ baseURL: this.opts.baseURL, viewport: { width: 1280, height: 800 } });
+    // 探索範囲を対象アプリ（と許可したオリジン）に限定する（外部決済などへは出ない）
+    await this.context.route((url) => !allowed.has(url.origin), (route) => route.abort("blockedbyclient"));
+    await this.context.tracing.start({ screenshots: true, snapshots: true, sources: false });
+    // 数秒で消えるお知らせ（トースト）の文言を、ページの中で覚えておく（LLM が次の操作を考える間に消えるので）
+    await this.context.addInitScript({ content: WATCH_LIVE_REGIONS });
+    this.names.clear();
+    this.pageSeq = 0;
+    this.page = await this.context.newPage();
+    this.adopt(this.page, "page");
+    // ダイアログはコンテキストで受ける（開いた直後のページが出すダイアログも取りこぼさない）
+    this.context.on("dialog", (d) => void this.onDialog(d.page() ?? this.page, d));
+    this.context.on("page", (p) => {
+      if (this.names.has(p)) return;
+      this.adopt(p, `page${++this.pageSeq}`);
+      this.openedDuringOp.push(p);
+    });
+  }
+
+  async stop(): Promise<void> {
+    await this.context.tracing.stop({ path: this.tracePath }).catch(() => {});
+    await this.context.close().catch(() => {});
+  }
+
+  /** 実行イベントの記録先（画面マップの更新を map_update として記録する） */
+  get events(): EventLog {
+    return this.opts.events;
+  }
+
+  /** 操作対象のページの、対象アプリ内のパス（対象アプリの外なら undefined） */
+  get appPath(): string | undefined {
+    if (!this.page) return undefined;
+    const p = this.urlOf(this.page);
+    return p.startsWith("/") ? p : undefined;
+  }
+
+  /** 操作対象のページの画面（アプリ内のパス、または別オリジンの URL。about:blank などは undefined）。ダッシュボードの現在地に使う */
+  get screenUrl(): string | undefined {
+    if (!this.page) return undefined;
+    const p = this.urlOf(this.page);
+    return isScreenUrl(p) ? p : undefined;
+  }
+
+  /** 操作対象のページの変数名 */
+  get pageVar(): string {
+    return this.names.get(this.page) ?? "page";
+  }
+
+  private adopt(p: Page, name: string): void {
+    this.names.set(p, name);
+    p.setDefaultTimeout(5_000);
+    p.on("popup", (child) => this.popups.add(child));
+    p.on("download", (download) => this.downloadsDuringOp.push({ page: p, download }));
+    void p.opener().then((o) => o && this.openers.set(p, o), () => {});
+  }
+
+  private async onDialog(p: Page, d: Dialog): Promise<void> {
+    const type = d.type();
+    const policy = this.dialogPolicy;
+    // alert は閉じるだけ。それ以外は指定どおり（未指定なら dismiss = Playwright の既定と同じ）
+    const response = type === "alert" ? "accept" : (policy?.response ?? "dismiss");
+    const text = type === "prompt" && response === "accept" ? policy?.text : undefined;
+    this.dialogLog.push({ page: this.names.get(p) ?? "page", type, message: d.message(), response, ...(text !== undefined ? { text } : {}) });
+    await (response === "accept" ? d.accept(text) : d.dismiss()).catch(() => {});
+  }
+
+  private openPages(): Page[] {
+    return [...this.names.keys()].filter((p) => !p.isClosed());
+  }
+
+  private pageByName(name: string): Page | undefined {
+    return [...this.names].find(([, n]) => n === name)?.[0];
+  }
+
+  private async switchTo(p: Page): Promise<void> {
+    this.page = p;
+    await p.bringToFront().catch(() => {});
+  }
+
+  /** 操作の前に呼ぶ。開いたページ・閉じたページ・ダイアログを記録し始める */
+  private beginOp(dialog?: "accept" | "dismiss", promptText?: string): Page[] {
+    this.openedDuringOp = [];
+    this.dialogLog = [];
+    this.downloadsDuringOp = [];
+    this.dialogPolicy = dialog || promptText !== undefined ? { response: promptText !== undefined ? "accept" : dialog!, text: promptText } : undefined;
+    return this.openPages();
+  }
+
+  /** 操作の後に呼ぶ。画面が落ち着くのを待ち、開いたページに切り替える（操作したページが閉じたら元のページに戻る） */
+  private async endOp(openBefore: Page[]): Promise<OpEffects & { switched?: "opened" | "closed" }> {
+    await this.settle();
+    const opened = this.openedDuringOp.splice(0);
+    for (const p of opened) await p.waitForLoadState("domcontentloaded").catch(() => {});
+    const closed = openBefore.filter((p) => p.isClosed());
+    const dialogs = this.dialogLog.splice(0);
+    this.dialogPolicy = undefined;
+    const downloads: OpEffects["downloads"] = [];
+    for (const { page: p, download } of this.downloadsDuringOp.splice(0)) {
+      const name = `download${++this.downloadSeq}`;
+      const filename = download.suggestedFilename();
+      const file = path.join(this.opts.runDir, "downloads", this.opts.scenarioId, `${name}-${filename.replace(/[\\/:*?"<>|]/g, "_")}`);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      await download.saveAs(file);
+      this.downloadFiles.set(name, { filename, file });
+      downloads.push({ name, page: this.names.get(p) ?? "page", filename, file });
+    }
+    const fx: OpEffects = {
+      opened: opened.map((p) => ({ name: this.names.get(p)!, opener: this.names.get(this.openers.get(p) ?? this.page) ?? "page", event: this.popups.has(p) ? "popup" : "page" })),
+      closed: closed.map((p) => this.names.get(p)!),
+      dialogs,
+      downloads,
+    };
+    const live = opened.filter((p) => !p.isClosed());
+    if (live.length) {
+      await this.switchTo(live.at(-1)!);
+      await this.settle();
+      return { ...fx, switched: "opened" };
+    }
+    if (this.page.isClosed()) {
+      const back = this.fallbackPage(this.page);
+      if (!back) throw new Error("開いているページがありません（最後のページが閉じました）");
+      await this.switchTo(back);
+      await this.settle();
+      return { ...fx, switched: "closed" };
+    }
+    return fx;
+  }
+
+  /** 閉じたページの代わりに操作するページ（開いた元 → 最初のページ → 最後に開いたページ） */
+  private fallbackPage(closed: Page): Page | undefined {
+    const opener = this.openers.get(closed);
+    if (opener && !opener.isClosed()) return opener;
+    const open = this.openPages();
+    return open.find((p) => this.names.get(p) === "page") ?? open.at(-1);
+  }
+
+  async execute(name: string, rawInput: unknown): Promise<ToolOutcome> {
+    const out = await this.dispatch(name, rawInput);
+    // 引き継ぎ中は、失敗した操作の代わりが成功したら残りを再生できることを思い出させる
+    if (out.ok && (name === "act" || name === "check") && this.resume && this.resume.remaining() > 0)
+      out.text += `\n（引き継ぎ中: 失敗した操作の代わりが済んだら resume-replay で前回の残り ${this.resume.remaining()} 件を LLM なしで再生できる）`;
+    return out;
+  }
+
+  private async dispatch(name: string, rawInput: unknown): Promise<ToolOutcome> {
+    const prevCall = this.currentCall;
+    rawInput = withIntent(name, rawInput as Record<string, unknown>);
+    this.currentCall = { name, input: { ...(rawInput as Record<string, unknown>) } };
+    try {
+      switch (name) {
+        case "goto":
+          return await this.goto(GotoInput.parse(rawInput));
+        case "snapshot":
+          return await this.snapshot(SnapshotInput.parse(rawInput));
+        case "probe":
+          return await this.probe(ProbeInput.parse(rawInput));
+        case "act":
+          return await this.act(ActInput.parse(rawInput));
+        case "check":
+          return await this.check(CheckInput.parse(rawInput));
+        case "tab":
+          return await this.tab(TabInput.parse(rawInput));
+        case "undo":
+          return this.undo(UndoInput.parse(rawInput));
+        case "use-seed":
+          return await this.useSeed(UseSeedInput.parse(rawInput));
+        case "save-seed":
+          return await this.saveSeed(SaveSeedInput.parse(rawInput));
+        case "resume-replay": {
+          const input = ResumeReplayInput.parse(rawInput);
+          if (!this.resume) return { ok: false, text: "リプレイからの引き継ぎ中ではないか、再生する残りの操作がありません" };
+          return await this.resume.run(input.skip);
+        }
+        default:
+          return { ok: false, text: `unknown tool: ${name}` };
+      }
+    } catch (err) {
+      this.failedAttempts++;
+      this.dialogPolicy = undefined;
+      const raw = String((err as Error)?.message ?? err);
+      // check の失敗は「actual: …」（実際の値）を後ろに付けているので切らない
+      const msg =
+        err instanceof z.ZodError
+          ? `入力が不正: ${err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`
+          : raw.startsWith("check failed") ? truncate(raw, 1500) : pwErrorText(raw);
+      // 操作がタイムアウトしたら、画面を覆っているダイアログ（お知らせ・自動ログアウトの警告など）が無いかを添える
+      const blockers = /Timeout \d+ms exceeded/.test(raw) && !this.page.isClosed() ? await this.dialogNote(this.page) : "";
+      return { ok: false, text: `error: ${msg}${blockers ? `\n${blockers}` : ""}` };
+    } finally {
+      this.currentCall = prevCall;
+    }
+  }
+
+  // ---- tools ---------------------------------------------------------------
+
+  private async goto(input: z.infer<typeof GotoInput>): Promise<ToolOutcome> {
+    const from = this.urlPath();
+    const pv = this.pageVar;
+    const before = this.beginOp(input.dialog, input.prompt_text);
+    await this.page.goto(input.path);
+    const fx = await this.endOp(before);
+    const parts = this.codeFor(pv, `await ${pv}.goto(${q(input.path)});`, fx);
+    const shot = await this.shot("goto");
+    this.record({ specStep: input.step, intent: input.intent, kind: "goto", code: composeCode(parts), screenshot: shot, from, ...stepMeta(pv, fx) }, undefined, parts);
+    const snap = await this.ariaPage();
+    return { ok: true, text: `url: ${this.urlPath()}\ntitle: ${await this.page.title()}${effectsText(fx, this)}\npage:\n${truncate(forBudget(snap), 2500)}${await scrollNote(this.page)}` };
+  }
+
+  /** 今の画面（within があればその中）にある、指定したロールの要素の名前。リプレイの自己修復が代わりの要素を探すのに使う */
+  async roleNames(role: string, within?: LocatorSpec): Promise<string[]> {
+    const snap = await this.aria(within ? toLocator(this.page, within).first() : this.page.locator("body"));
+    const names: string[] = [];
+    for (const line of snap.split("\n")) {
+      const m = line.match(/^\s*- ([\w-]+) "((?:[^"\\]|\\.)*)"/);
+      if (m && m[1] === role) names.push(m[2].replace(/\\(.)/g, "$1"));
+    }
+    return names;
+  }
+
+  private async snapshot(input: z.infer<typeof SnapshotInput>): Promise<ToolOutcome> {
+    const scoped = input.scope ? await toLocator(this.page, input.scope as LocatorSpec).first().ariaSnapshot({ timeout: 3_000 }).catch(() => null) : undefined;
+    if (scoped === null) await drainPage(this.page);
+    let snap = scoped === undefined ? await this.ariaPage() : (scoped ?? SNAP_FAILED_SCOPE);
+    // 範囲を絞ると、範囲の外にあるダイアログ（画面を覆うお知らせなど）が見えないので添える
+    if (input.scope && !/dialog/.test(JSON.stringify(input.scope))) {
+      const dialogs = await this.dialogNote(this.page);
+      if (dialogs) snap = `${dialogs}\n${snap}`;
+    }
+    const file = path.join(this.opts.runDir, "snapshots", this.opts.scenarioId, `${String(++this.shotSeq).padStart(3, "0")}.yml`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, snap);
+    return { ok: true, text: `${this.pageHeader()}url: ${this.urlPath()}\n${truncate(input.scope ? snap : forBudget(snap), 5000)}${await scrollNote(this.page)}` };
+  }
+
+  private async probe(input: z.infer<typeof ProbeInput>): Promise<ToolOutcome> {
+    const spec = input.target as LocatorSpec;
+    const loc = toLocator(this.page, spec);
+    const count = await loc.count();
+    return { ok: count > 0, text: `${this.pageHeader()}locator: ${toCode(spec, this.pageVar)}\ncount: ${count}\n${await this.candidates(loc, count)}${count === 0 ? await scrollNote(this.page) : ""}` };
+  }
+
+  private async act(input: z.infer<typeof ActInput>): Promise<ToolOutcome> {
+    let spec = input.target as LocatorSpec;
+    const pv = this.pageVar;
+    let loc = toLocator(this.page, spec);
+    let count = await loc.count();
+    // 一覧などのデータが遅れて届く画面では、goto 直後はまだ 0 件のことがある。
+    // 生成するテストは Playwright の自動待機で待つので、ここでも少し待ってから数え直す
+    if (count === 0) {
+      await loc.first().waitFor({ state: "attached", timeout: ACT_APPEAR_TIMEOUT }).catch(() => {});
+      count = await loc.count();
+    }
+    // 部分一致で複数（例: 「ログイン」が「社内SSOでログイン」にも当たる）でも、完全一致なら1件のときはそれを使う
+    let narrowedNote = "";
+    const exactSpec = count > 1 ? await this.exactIfUnique(spec) : undefined;
+    if (exactSpec) {
+      narrowedNote = `（部分一致では ${count} 件だったので、完全一致 exact で絞り込みました）`;
+      spec = exactSpec;
+      loc = toLocator(this.page, spec);
+      count = 1;
+      // 記録する呼び出し（リプレイで再生する）も完全一致にする
+      if (this.currentCall) this.currentCall = { ...this.currentCall, input: { ...this.currentCall.input, target: spec } };
+    }
+    const locCode = toCode(spec, pv);
+    if (count !== 1) {
+      this.failedAttempts++;
+      const hint = count === 0 ? "一致する要素がありません。snapshot で確認してください（iframe の中なら frame を指定）。" : "複数一致。within / exact / name で一意に絞り込んでください。";
+      return { ok: false, text: `not executed: ${locCode} は ${count} 件一致。${hint}\n${await this.candidates(loc, count)}${count === 0 ? await scrollNote(this.page) : ""}` };
+    }
+    const actedOn = this.page;
+    this.lastActAt = Date.now();
+    const before = await this.ariaPage();
+    const urlBefore = this.urlPath();
+    await this.shot(`before-${input.action}`, loc); // 人間向け: 何を操作しようとしているかを赤枠で示す
+
+    let call: string;
+    let actionCode: string | undefined; // 1 行で書けない操作（ファイル選択ダイアログ）のコード
+    const v = input.value ?? "";
+    // drag のドロップ先・upload のファイルは操作の前に確かめる（記録に残る失敗を作らない）
+    let dropLoc: Locator | undefined;
+    let dropCode = "";
+    if (input.action === "drag") {
+      if (!input.to) return { ok: false, text: "error: drag にはドロップ先（to / --to）が必要です" };
+      const toSpec = input.to as LocatorSpec;
+      dropLoc = toLocator(this.page, toSpec);
+      dropCode = toCode(toSpec, pv);
+      const n = await dropLoc.count();
+      if (n !== 1) {
+        this.failedAttempts++;
+        return { ok: false, text: `not executed: ドロップ先 ${dropCode} は ${n} 件一致。一意に絞り込んでください。\n${await this.candidates(dropLoc, n)}` };
+      }
+    }
+    const files = input.action === "upload" ? v.split(/[,、]/).map((f) => f.trim()).filter(Boolean) : [];
+    if (input.action === "upload") {
+      const missing = files.filter((f) => !fs.existsSync(path.resolve(f)));
+      if (!files.length || missing.length)
+        return { ok: false, text: `error: upload するファイルが見つかりません: ${missing.join(", ") || "(value が空)"}（プロジェクト直下からの相対パスで指定。今のフォルダ: ${process.cwd()}）` };
+    }
+    const filesCode = files.length === 1 ? q(files[0]) : `[${files.map(q).join(", ")}]`;
+    const openBefore = this.beginOp(input.dialog, input.prompt_text);
+    try {
+      switch (input.action) {
+        case "upload": {
+          const isInput = await loc.evaluate((el) => el instanceof HTMLInputElement && el.type === "file");
+          if (isInput) {
+            call = `setInputFiles(${filesCode})`;
+            await loc.setInputFiles(files.length === 1 ? files[0] : files);
+          } else {
+            // ボタンなどからファイル選択ダイアログを開く形
+            const fc = `fileChooser${++this.chooserSeq}`;
+            const [chooser] = await Promise.all([this.page.waitForEvent("filechooser"), loc.click()]);
+            await chooser.setFiles(files.length === 1 ? files[0] : files);
+            call = "click()";
+            actionCode = [`const ${fc}Promise = ${pv}.waitForEvent('filechooser');`, `await ${locCode}.click();`, `await (await ${fc}Promise).setFiles(${filesCode});`].join("\n");
+          }
+          break;
+        }
+        case "drag":
+          // 途中の pointermove を挟む。1 回の移動では、動き始めてから置き先を判定する部品（dnd-kit など）に置けない
+          call = `dragTo(${dropCode}, { steps: 10 })`;
+          await loc.dragTo(dropLoc!, { steps: 10 });
+          break;
+        case "click":
+          call = "click()";
+          await loc.click();
+          break;
+        case "fill":
+          call = `fill(${q(v)})`;
+          await loc.fill(v);
+          break;
+        case "type":
+          call = `pressSequentially(${q(v)})`;
+          await loc.pressSequentially(v);
+          break;
+        case "press":
+          call = `press(${q(v)})`;
+          await loc.press(v);
+          break;
+        case "select":
+          call = `selectOption(${q(v)})`;
+          await loc.selectOption(v);
+          break;
+        case "check":
+          call = "check()";
+          await loc.check();
+          break;
+        case "uncheck":
+          call = "uncheck()";
+          await loc.uncheck();
+          break;
+        case "hover":
+          call = "hover()";
+          await loc.hover();
+          break;
+      }
+    } catch (err) {
+      // 操作でウィンドウが閉じた（window.close）場合は、操作自体は済んでいる
+      if (!actedOn.isClosed()) throw err;
+    }
+    const fx = await this.endOp(openBefore);
+    const shot = await this.shot(`after-${input.action}`);
+    const parts = this.codeFor(pv, actionCode ?? `await ${locCode}.${call!};`, fx);
+    const code = composeCode(parts);
+    this.record({ specStep: input.step, intent: input.intent, kind: "action", code, screenshot: shot, from: urlBefore, ...stepMeta(pv, fx) }, undefined, parts);
+
+    const lines = [`ok: ${code}${narrowedNote}`];
+    if (fx.switched === "opened") {
+      const snap = await this.ariaPage();
+      lines.push(`${effectsText(fx, this).trim()}`, `url: ${this.urlPath()}`, `title: ${await this.page.title()}`, `page:`, truncate(snap, 2500));
+      return { ok: true, text: lines.join("\n") };
+    }
+    if (fx.switched === "closed") {
+      const prev = this.lastAria.get(this.page) ?? "";
+      const now = await this.ariaPage();
+      lines.push(`${effectsText(fx, this).trim()}`, `url: ${this.urlPath()}`, `changes（${this.pageVar} を前回見たときから）:`, lineDiff(prev, now));
+      return { ok: true, text: lines.join("\n") };
+    }
+    const after = await this.ariaPage();
+    const urlAfter = this.urlPath();
+    lines.push(urlAfter !== urlBefore ? `url: ${urlBefore} → ${urlAfter}` : `url: ${urlAfter} (変化なし)`);
+    const eff = effectsText(fx, this).trim();
+    if (eff) lines.push(eff);
+    if (before.startsWith(SNAP_FAILED) || after.startsWith(SNAP_FAILED))
+      lines.push(`changes: （画面の取得が終わらなかったため、変化は分からない。範囲を絞った snapshot / probe で確かめる）`, ...after.split("\n").slice(1, 2));
+    else lines.push(`changes:`, lineDiff(before, after));
+    const live = await liveSince(this.page, this.lastActAt);
+    if (live.length)
+      lines.push(`表示されたお知らせ（数秒で消えることがある。期待結果ならすぐ check する）: ${live.map((m) => `「${truncate(m, 80)}」`).join(" ")}`);
+    return { ok: true, text: lines.join("\n") };
+  }
+
+  private async check(input: z.infer<typeof CheckInput>): Promise<ToolOutcome> {
+    const opts = { timeout: CHECK_TIMEOUT };
+    const v = input.value ?? "";
+    const pv = this.pageVar;
+    const NEGATABLE = ["contains_text", "has_text", "has_value", "url_contains", "title_contains", "download_name", "download_contains"];
+    if (input.not && !NEGATABLE.includes(input.kind))
+      return { ok: false, text: `error: --not は ${NEGATABLE.join(" / ")} で使えます（visible の否定は hidden）` };
+    const neg = !!input.not;
+    /** 生成するコードの expect(...)（否定なら .not を付ける） */
+    const ex = (subject: string) => `expect(${subject})${neg ? ".not" : ""}`;
+    /** 実行時の expect（否定なら .not） */
+    const exr = <T>(subject: T) => (neg ? expect(subject).not : expect(subject));
+    const noun = neg ? "含まれています（含まれないはず）" : "含まれません";
+    let code: string;
+    let emptyNote = "";
+    let transientNote = "";
+    if (input.kind === "url_contains" || input.kind === "title_contains") {
+      const re = new RegExp(escapeRe(v));
+      const reCode = `/${escapeRe(v).replace(/\//g, "\\/")}/`;
+      if (input.kind === "url_contains") {
+        code = `await ${ex(pv)}.toHaveURL(${reCode});`;
+        await exr(this.page).toHaveURL(re, opts).catch(async (e) => fail(e, `actual url: ${this.urlPath()}`));
+      } else {
+        code = `await ${ex(pv)}.toHaveTitle(${reCode});`;
+        await exr(this.page).toHaveTitle(re, opts).catch(async (e) => fail(e, `actual title: ${await this.page.title()}`));
+      }
+    } else if (input.kind === "dialog_message") {
+      code = this.checkDialog(v);
+    } else if (input.kind === "download_name" || input.kind === "download_contains") {
+      const last = [...this.downloadFiles].at(-1);
+      if (!last) throw new Error("check failed: ダウンロードされたファイルがありません（ダウンロードを始める操作の後に使う）");
+      const [dv, d] = last;
+      if (input.kind === "download_name") {
+        if (d.filename.includes(v) === neg) throw new Error(`check failed: ファイル名に ${JSON.stringify(v)} が${noun}\nactual: ${JSON.stringify(d.filename)}`);
+        code = `${ex(`${dv}.suggestedFilename()`)}.toContain(${q(v)});`;
+      } else {
+        const text = fs.readFileSync(d.file, "utf8");
+        if (text.includes(v) === neg) {
+          const at = text.indexOf(v);
+          const shown = neg ? `該当箇所: ${JSON.stringify(text.slice(Math.max(0, at - 80), at + v.length + 80))}` : `actual（先頭）: ${JSON.stringify(truncate(text, 300))}`;
+          throw new Error(`check failed: ${dv}（${d.filename}）の中身に ${JSON.stringify(v)} が${noun}\n${shown}`);
+        }
+        code = `${ex(`(await import('node:fs')).readFileSync(await ${dv}.path(), 'utf8')`)}.toContain(${q(v)});`;
+      }
+    } else if (input.kind === "page_closed") {
+      const p = this.pageByName(v);
+      if (!p) return { ok: false, text: `error: ページ ${v || "(未指定)"} はありません（value にページ名 page1 などを指定）。${this.pageList()}` };
+      if (!p.isClosed()) throw new Error(`check failed: ${v} は閉じていません\n${this.pageList()}`);
+      code = `expect(${v}.isClosed()).toBe(true);`;
+    } else {
+      if (!input.target) return { ok: false, text: "error: target が必要です" };
+      const spec = input.target as LocatorSpec;
+      const loc = toLocator(this.page, spec);
+      const L = toCode(spec, pv);
+      const actual = async () => {
+        const n = await loc.count();
+        if (n === 0) return "actual: 一致なし";
+        if (n > 1) {
+          const texts = await Promise.all(
+            Array.from({ length: Math.min(n, 3) }, (_, i) => loc.nth(i).textContent({ timeout: 1000 }).catch(() => "")),
+          );
+          return (
+            `actual: ${n} 件に一致（1 件に絞らないと検証できない。within・name・exact で絞る）\n` +
+            texts.map((t, i) => `  [${i}] ${JSON.stringify(truncate((t ?? "").replace(/\s+/g, " ").trim(), 120))}`).join("\n")
+          );
+        }
+        // Playwright の toContainText / toHaveText は textContent（空白は1つにまとめる）で比べる。画面の見た目（innerText）と違うことがある
+        const norm = (s: string) => s.replace(/\s+/g, " ").trim();
+        const tc = norm(await loc.first().textContent({ timeout: 1000 }).catch(() => "") ?? "");
+        const it = await loc.first().innerText({ timeout: 1000 }).catch(() => "");
+        const differs = norm(it) !== tc;
+        return (
+          `actual: count=${n}, text(first)=${JSON.stringify(truncate(tc, 200))}` +
+          (differs
+            ? `\n（↑ 比較に使われる textContent。画面の表示は ${JSON.stringify(truncate(it, 200))}。表のセルなど要素の間には空白が入らないので、セル・要素ごとに検証するか、空白をはさまない値で確かめる）`
+            : "")
+        );
+      };
+      // 「この文言が出ている」つもりで value を省くと toContainText('') になり、何も確かめないテストになる。
+      // 表示されていることの確認に置き換える（否定はどちらの意味か分からないので断る）
+      let kind = input.kind;
+      if (kind === "contains_text" && v === "") {
+        if (neg) return { ok: false, text: "error: contains_text の value が空です。含まれないはずの文字列を value に指定してください（要素が無いことなら hidden）" };
+        kind = "visible";
+        emptyNote = "\n（value が空だったので、要素が表示されていることの確認（visible）にしました）";
+      }
+      // 直前の操作の後に一時的なお知らせとして出て、もう消えた文言: 操作の直後に検証するテストでは通るので、通ったことにする。
+      // ただしロケーターが 2 件以上に当たるならテストでも失敗するので通さない
+      const want = kind === "visible" ? (spec.by === "text" ? spec.value : spec.name) : v;
+      const failOrSeen = async (e: unknown) => {
+        const seen = !neg && want && ["visible", "contains_text", "has_text"].includes(kind) ? (await liveSince(this.page, this.lastActAt)).find((m) => (kind === "has_text" ? m === want : m.includes(want))) : undefined;
+        if (seen && (await loc.count()) <= 1) {
+          transientNote = `\n（今は表示されていないが、直前の操作の後に「${truncate(seen, 80)}」が一時的に表示されていた。生成するテストは操作の直後に検証する）`;
+          return;
+        }
+        fail(e, (await actual()) + (seen ? `\n（「${truncate(seen, 80)}」は直前の操作の後に一時的に表示されていた。1 件に当たるロケーター（getByText など）で check し直せば通る）` : ""));
+      };
+      switch (kind) {
+        case "visible":
+          code = `await expect(${L}).toBeVisible();`;
+          await expect(loc).toBeVisible(opts).catch(failOrSeen);
+          break;
+        case "hidden":
+          code = `await expect(${L}).toBeHidden();`;
+          await expect(loc).toBeHidden(opts).catch(async (e) => fail(e, await actual()));
+          break;
+        case "contains_text":
+          code = `await ${ex(L)}.toContainText(${q(v)});`;
+          await exr(loc).toContainText(v, opts).catch(failOrSeen);
+          break;
+        case "has_text":
+          code = `await ${ex(L)}.toHaveText(${q(v)});`;
+          await exr(loc).toHaveText(v, opts).catch(failOrSeen);
+          break;
+        case "has_value":
+          code = `await ${ex(L)}.toHaveValue(${q(v)});`;
+          await exr(loc).toHaveValue(v, opts).catch(async (e) => fail(e, await actual()));
+          break;
+        case "count":
+          code = `await expect(${L}).toHaveCount(${Number(v)});`;
+          await expect(loc).toHaveCount(Number(v), opts).catch(async (e) => fail(e, await actual()));
+          break;
+      }
+    }
+    this.record({ specStep: input.step, expectedIndex: input.expected, intent: input.intent, kind: "assert", code: code!, from: this.urlPath(), ...(pv !== "page" ? { page: pv } : {}) });
+    return { ok: true, text: `passed: ${code!}${emptyNote}${transientNote}` };
+  }
+
+  /**
+   * 直前にダイアログが出た記録済みの操作を探して文言を確かめ、その操作のコードを「文言を変数に取っておく」形に書き換える。
+   * 返すのは検証のコード（例: expect(dialog1).toContain('削除しますか')）
+   */
+  private checkDialog(v: string): string {
+    const st = [...this.steps].reverse().find((s) => s.dialogs?.length);
+    const parts = st && this.codeParts.get(st.seq);
+    if (!st || !parts) throw new Error("check failed: 記録済みの操作でダイアログは表示されていません（ダイアログを出す操作の後に使う）");
+    const messages = st.dialogs!.map((d) => d.message);
+    if (!messages.some((m) => m.includes(v)))
+      throw new Error(`check failed: ダイアログの文言に ${JSON.stringify(v)} が含まれません\nactual: ${messages.map((m) => JSON.stringify(m)).join(", ")}`);
+    parts.capture ??= parts.fx.dialogs.length > 1 ? `dialogs${++this.dialogVarSeq}` : `dialog${++this.dialogVarSeq}`;
+    st.code = composeCode(parts);
+    return parts.fx.dialogs.length > 1 ? `expect(${parts.capture}.join('\\n')).toContain(${q(v)});` : `expect(${parts.capture}).toContain(${q(v)});`;
+  }
+
+  private async tab(input: z.infer<typeof TabInput>): Promise<ToolOutcome> {
+    if (!input.name) return { ok: true, text: this.pageList() };
+    const p = this.pageByName(input.name);
+    if (!p || p.isClosed()) return { ok: false, text: `ページ ${input.name} は${p ? "閉じています" : "ありません"}。\n${this.pageList()}` };
+    if (input.close) {
+      const from = this.urlPath();
+      const openBefore = this.beginOp();
+      const wasCurrent = p === this.page;
+      await p.close({ runBeforeUnload: false });
+      const fx = await this.endOp(openBefore);
+      const parts: CodeParts = { pv: input.name, action: `await ${input.name}.close();`, fx: { ...fx, closed: [], downloads: [] } };
+      this.record({ specStep: this.currentStep(), intent: input.intent, kind: "page", code: composeCode(parts), from, page: input.name }, undefined, parts);
+      return { ok: true, text: `${input.name} を閉じました。${wasCurrent ? `操作するページ: ${this.pageVar}（${this.urlPath()}）\n` : ""}${this.pageList()}` };
+    }
+    if (p === this.page) return { ok: true, text: `すでに ${input.name} を操作しています。\n${this.pageList()}` };
+    const from = this.urlPath();
+    await this.switchTo(p);
+    await this.settle();
+    this.record({ specStep: this.currentStep(), intent: input.intent, kind: "page", code: `await ${input.name}.bringToFront();`, from, page: input.name });
+    const snap = await this.ariaPage();
+    return { ok: true, text: `${input.name} に切り替えました（以降の操作は ${input.name} に対して行う）\nurl: ${this.urlPath()}\ntitle: ${await this.page.title()}\npage:\n${truncate(snap, 2500)}` };
+  }
+
+  private undo(input: z.infer<typeof UndoInput>): ToolOutcome {
+    if (this.steps.length === 0) return { ok: false, text: "記録された操作がありません" };
+    const removed = this.steps.splice(-input.count);
+    for (const s of removed) this.codeParts.delete(s.seq);
+    const lostPages = removed.flatMap((s) => s.opens ?? []);
+    return {
+      ok: true,
+      text:
+        `記録から外した ${removed.length} 件（ブラウザの状態は戻っていません）:\n${removed.map((s) => `- ${s.code.replace(/\n/g, " ")}`).join("\n")}\n残り ${this.steps.length} 件` +
+        (lostPages.length ? `\n注意: 外した操作で開いた ${lostPages.join(", ")} はテストでは開きません（このあと ${lostPages.join(", ")} を操作する記録は使えません）` : ""),
+    };
+  }
+
+  private async useSeed(input: z.infer<typeof UseSeedInput>): Promise<ToolOutcome> {
+    const mid = input.step !== undefined && (this.steps.length > 0 || !!this.seed || input.step > 0);
+    if (!mid && (this.steps.length > 0 || this.seed))
+      return {
+        ok: false,
+        text:
+          "use-seed は操作を記録する前に1回だけ使えます（記録済みの操作があります。undo で外すか begin からやり直してください）。" +
+          "手順の途中で別の利用者としてログインするなら --step <手順番号> を付けてください",
+      };
+    const seed = getSeed(input.name);
+    if (!seed) {
+      const names = listSeeds().map((s) => s.name);
+      return { ok: false, text: `seed が見つかりません: ${input.name}（利用可能: ${names.join(", ") || "なし"}）` };
+    }
+    if (mid) return this.useSeedMidway(seed, input.step!, input.intent);
+    // seed の検証済み操作を LLM なしで再生する。保存したログイン状態（storageState）は使い回さない:
+    // 使い回すとサーバー側のセッションを共有し、ほかの探索・テストのログアウトで巻き添えになる
+    const replayed = await this.replaySeedSteps(seed);
+    if (!replayed.ok) return replayed;
+    this.seed = seed.name;
+    return {
+      ok: true,
+      text: `seed '${seed.name}' の操作 ${seed.steps.length} 件を再生して適用しました（現在 ${this.urlPath()}）: ${seed.covers.join("、")}\n開始画面が違えば goto で開いてください。`,
+    };
+  }
+
+  /**
+   * seed の操作を再生し、生成テストの seed 関数と同じく waitAfter・endPath の画面になるまで待つ。
+   * 待たないと、ログインの通信が終わる前に次の goto でログインが打ち切られ、未ログインのまま進んでしまう
+   * （ボタンを押した直後は画面遷移がまだ始まっておらず、settle の domcontentloaded はすぐ満たされる）
+   */
+  private async replaySeedSteps(seed: Seed): Promise<ToolOutcome> {
+    // seed の操作はシナリオの記録に含めない（テストでは seeds['<name>'](page) を呼ぶ）。再生の前からあった記録は残す
+    const base = this.steps.length;
+    const drop = () => {
+      for (const s of this.steps.splice(base)) this.codeParts.delete(s.seq);
+    };
+    const fail = (why: string) => {
+      drop();
+      return { ok: false, text: `seed '${seed.name}' の再生に失敗しました: ${why}` };
+    };
+    const notReached = async (after: string, p: string) =>
+      fail(`${after}の後、15 秒待っても ${p} になりません${await this.whereNow()}（ログインに失敗した・アプリの応答が遅い・アプリが変わった可能性）`);
+    for (const st of seed.steps) {
+      const out = await this.execute(st.call.name, st.call.input);
+      if (!out.ok) return fail(`${st.code}（アプリが変わった可能性）\n${out.text}`);
+      if (st.waitAfter && !(await this.reachPath(st.waitAfter))) return notReached(st.code, st.waitAfter);
+    }
+    if (seed.endPath) {
+      if (!(await this.reachPath(seed.endPath))) return notReached("最後の操作", seed.endPath);
+      // 最後の操作の通信（カートに追加など）が終わるのを待つ。ポーリングするアプリでは静かにならないので上限付き
+      await this.page.waitForLoadState("networkidle", { timeout: 3_000 }).catch(() => {});
+    }
+    drop();
+    return { ok: true, text: "" };
+  }
+
+  /**
+   * 手順の途中で seed を再生する（手順の中で別の利用者としてログインする、など）。
+   * シナリオの記録には seed の関数の呼び出し 1 行として残す。ログインの画面が変わっても、直すのは seed の 1 か所で済む。
+   */
+  private async useSeedMidway(seed: Seed, step: number, intent: string): Promise<ToolOutcome> {
+    if (this.pageVar !== "page")
+      return { ok: false, text: `手順の途中の use-seed は最初のページ（page）で使ってください（tab page で戻る）。\n${this.pageList()}` };
+    const from = this.urlPath();
+    const replayed = await this.replaySeedSteps(seed);
+    if (!replayed.ok)
+      return {
+        ok: false,
+        text: `${replayed.text}\n（別の利用者でログイン中なら、先に画面のログアウトを act で操作してから use-seed してください）`,
+      };
+    this.record({ specStep: step, intent, kind: "goto", code: `await seeds[${q(seed.name)}](page);`, from });
+    return {
+      ok: true,
+      text:
+        `seed '${seed.name}' の操作 ${seed.steps.length} 件を再生しました（現在 ${this.urlPath()}）: ${seed.covers.join("、")}\n` +
+        `recorded: await seeds[${q(seed.name)}](page);`,
+    };
+  }
+
+  /** 今の画面が path（URL パターンで比べる）になるまで待つ */
+  private async reachPath(p: string, timeout = 15_000): Promise<boolean> {
+    return this.page.waitForURL((u) => urlPattern(u.pathname) === urlPattern(p), { timeout }).then(
+      () => true,
+      () => false,
+    );
+  }
+
+  /** 失敗の説明に添える、今の画面とエラー表示 */
+  private async whereNow(): Promise<string> {
+    const alert = await this.page.getByRole("alert").first().textContent({ timeout: 500 }).catch(() => null);
+    return `（現在 ${this.urlPath()}${alert?.trim() ? `、画面の表示: ${alert.trim()}` : ""}）`;
+  }
+
+  private async saveSeed(input: z.infer<typeof SaveSeedInput>): Promise<ToolOutcome> {
+    const nonPre = this.steps.filter((s) => s.specStep !== 0);
+    if (nonPre.length)
+      return { ok: false, text: `save-seed は前提の操作（step: 0）だけを記録した時点で使ってください（手順の操作が ${nonPre.length} 件記録済み）` };
+    // テストは seed の状態から最初のページ（page）で始まるので、ほかのタブ・ウィンドウが開いていると状態を再現できない
+    if (this.pageVar !== "page" || this.openPages().length > 1)
+      return { ok: false, text: `save-seed は最初のページ（page）だけが開いている状態で使ってください（tab で page に戻り、ほかのページを閉じる）。\n${this.pageList()}` };
+    const base = this.seed ? getSeed(this.seed) : undefined;
+    const own = this.steps.filter((s) => s.call);
+    if (!base && own.length === 0) return { ok: false, text: "前提を満たす操作が記録されていません" };
+    const seed: Seed = {
+      name: input.name,
+      covers: [...new Set([...(base?.covers ?? []), ...input.covers])],
+      base: base?.name,
+      // base の操作も展開して持つ（seed の関数を単独で実行できるように）
+      steps: [
+        ...(base?.steps ?? []).map((s, i, arr) => (i === arr.length - 1 && base?.endPath ? { ...s, waitAfter: base.endPath } : s)),
+        ...own.map((s) => ({ intent: s.intent, kind: s.kind, code: s.code, call: s.call! })),
+      ],
+      endPath: new URL(this.page.url()).pathname,
+      createdAt: new Date().toISOString(),
+      createdBy: `${path.basename(this.opts.runDir)}/${this.opts.scenarioId}`,
+    };
+    saveSeed(seed);
+    // 前提の操作は seed に移し、このシナリオも seed から始める扱いにする（生成テストは seeds['<name>'](page) + 開始画面への goto）
+    const diff = recordSteps(own, this.titles, `${this.opts.scenarioId}@${path.basename(this.opts.runDir)}`);
+    emitMapUpdate(this.opts.events, diff, { actor: this.opts.scenarioId, scenarioId: this.opts.scenarioId, by: "explore" });
+    this.steps.length = 0;
+    this.codeParts.clear();
+    this.seed = seed.name;
+    const start = this.urlPath();
+    this.record(
+      { specStep: 0, intent: `seed '${seed.name}' の状態で開始画面を開く`, kind: "goto", code: `await page.goto(${q(start)});` },
+      { name: "goto", input: { path: start, step: 0, intent: `seed '${seed.name}' の状態で開始画面を開く` } },
+    );
+    return {
+      ok: true,
+      text:
+        `seed '${seed.name}' を保存しました（${seed.steps.length} 操作。満たす前提: ${seed.covers.join("、")}）。後続のシナリオは use-seed ${seed.name} で始められます。\n` +
+        `このシナリオの前提の操作も seed に移しました（テストは seed の状態から ${start} を開いて始まります）。このまま手順を続けてください。`,
+    };
+  }
+
+  // ---- helpers ---------------------------------------------------------------
+
+  private record(s: Omit<RecordedStep, "seq" | "url" | "call">, call: ToolCall | undefined = this.currentCall, parts?: CodeParts): void {
+    const seq = ++this.seq;
+    this.steps.push({ seq, url: this.urlPath(), ...s, ...(call ? { call } : {}) });
+    if (parts) this.codeParts.set(seq, parts);
+  }
+
+  /** コードの組み立て材料。1 回の操作で複数のダイアログが出たら、文言を入れる配列にテスト内で重ならない名前を付ける */
+  private codeFor(pv: string, action: string, fx: OpEffects): CodeParts {
+    return { pv, action, fx, ...(fx.dialogs.length > 1 ? { capture: `dialogs${++this.dialogVarSeq}` } : {}) };
+  }
+
+  /** タブの切り替え・クローズは仕様の手順番号を持たないので、直前の記録と同じ手順に入れる */
+  private currentStep(): number {
+    return this.steps.at(-1)?.specStep ?? 0;
+  }
+
+  private async settle(): Promise<void> {
+    if (this.page.isClosed()) return;
+    await this.page.waitForLoadState("domcontentloaded").catch(() => {});
+    // 探索時のみ。生成コードでは使わない。待つ間にページが自分で閉じることがある（SSO のポップアップが
+    // postMessage の後に window.close() するなど）。閉じたら元のページへの切り替えは endOp が行う
+    await this.page.waitForTimeout(250).catch(() => {});
+    if (this.page.isClosed()) return;
+    this.titles.set(this.urlPath(), await this.page.title().catch(() => ""));
+  }
+
+  private async aria(loc: Locator): Promise<string> {
+    return loc.ariaSnapshot({ timeout: 3_000 }).catch(() => "");
+  }
+
+  /** 開いているダイアログ（role=dialog / alertdialog / <dialog open>）の名前。無ければ空文字 */
+  async dialogNote(page: Page): Promise<string> {
+    const names = await page
+      .evaluate(() => {
+        const out: string[] = [];
+        for (const el of Array.from(document.querySelectorAll("[role=dialog],[role=alertdialog],dialog[open]"))) {
+          const r = el.getBoundingClientRect();
+          if (!r.width || !r.height || getComputedStyle(el).visibility === "hidden") continue;
+          const by = el.getAttribute("aria-labelledby");
+          const name =
+            el.getAttribute("aria-label") ??
+            (by ? by.split(/\s+/).map((id) => document.getElementById(id)?.textContent ?? "").join(" ") : "") ??
+            "";
+          const heading = el.querySelector("h1,h2,h3,[role=heading]")?.textContent ?? "";
+          out.push(`${el.getAttribute("role") ?? "dialog"}「${(name || heading).trim() || "（名前なし）"}」`);
+        }
+        return out;
+      })
+      .catch(() => [] as string[]);
+    return names.length ? `開いているダイアログ: ${names.join("、")}（画面の操作を遮っていることがある。閉じるか、ダイアログの中を操作する）` : "";
+  }
+
+  /** ページ全体のアクセシビリティツリー。ariaSnapshot は iframe の中を含まないので、iframe ごとの中身と指定方法を後ろに付ける。
+   * 要素が多すぎて打ち切られたら、空にせず main だけで取り直し、それも無理ならそう書く（「変化なし」と取り違えない） */
+  private async ariaPage(page = this.page): Promise<string> {
+    const key = urlPattern(page.url());
+    let snap = this.heavyPages.has(key) ? null : await page.locator("body").ariaSnapshot({ timeout: 3_000 }).catch(() => null);
+    if (snap === null) {
+      if (!this.heavyPages.has(key)) await drainPage(page);
+      this.heavyPages.add(key);
+      const dialogs = await this.dialogNote(page);
+      // main も打ち切られた画面では取り直さない。打ち切られた取得はページの中で動き続け、
+      // 直後の操作（要素を探す処理）が待たされて、操作そのものがタイムアウトする
+      let main: string | null = null;
+      if (!this.veryHeavyPages.has(key) && (await page.locator("main").count().catch(() => 0))) {
+        main = await page.locator("main").first().ariaSnapshot({ timeout: 3_000 }).catch(() => null);
+        if (main === null) {
+          this.veryHeavyPages.add(key);
+          await drainPage(page);
+        }
+      }
+      snap = [
+        main === null ? SNAP_FAILED : SNAP_MAIN_ONLY,
+        ...(dialogs ? [dialogs] : []),
+        ...(main === null ? [] : [`- main:`, ...main.split("\n").map((l) => `  ${l}`)]),
+      ].join("\n");
+    }
+    const frames = await this.frameSections(page.mainFrame(), undefined, 0);
+    if (frames.length) snap += `\n${frames.join("\n")}`;
+    this.lastAria.set(page, snap);
+    return snap;
+  }
+
+  private async frameSections(parent: Frame, parentSpec: LocatorSpec | undefined, depth: number): Promise<string[]> {
+    if (depth >= 3) return [];
+    const out: string[] = [];
+    const siblings = parent.childFrames();
+    for (const [i, child] of siblings.entries()) {
+      const attrs = await child
+        .frameElement()
+        .then((el) =>
+          el.evaluate((node) => {
+            const e = node as Element;
+            return { title: e.getAttribute("title"), testid: e.getAttribute("data-testid"), name: e.getAttribute("name"), id: e.id, src: (e as HTMLIFrameElement).src };
+          }),
+        )
+        .catch(() => undefined);
+      if (!attrs) continue;
+      const base: LocatorSpec = attrs.title
+        ? { by: "title", value: attrs.title, exact: true }
+        : attrs.testid
+          ? { by: "testid", value: attrs.testid }
+          : attrs.name
+            ? { by: "css", value: /^[A-Za-z_][\w-]*$/.test(attrs.name) ? `iframe[name=${attrs.name}]` : `iframe[name="${attrs.name}"]` }
+            : attrs.id
+              ? { by: "css", value: `#${attrs.id}` }
+              : { by: "css", value: "iframe", nth: i };
+      const spec: LocatorSpec = parentSpec ? { ...base, frame: parentSpec } : base;
+      // 通信をブロックした iframe はブラウザのエラーページになり URL が変わるので、iframe 要素の src で判断する
+      const url = /^https?:/.test(attrs.src) ? attrs.src : child.url();
+      let origin = "";
+      try {
+        origin = new URL(url).origin;
+      } catch {}
+      const blocked = /^https?:/.test(origin) && origin !== new URL(this.opts.baseURL).origin && !config.allowedOrigins.includes(origin);
+      const body = blocked ? "" : await child.locator("body").ariaSnapshot({ timeout: 3_000 }).catch(() => "");
+      // 入れ子は外側から " >> " でつなぐ（CLI の --frame がそのまま受け付ける形）
+      const how = parentSpec?.frame
+        ? "3 段目の入れ子の iframe（--frame では指定できません）"
+        : parentSpec
+          ? `入れ子の iframe。--frame "${toCli(parentSpec)} >> ${toCli(base)}"`
+          : `--frame "${toCli(base)}"`;
+      out.push(`- iframe の中 [${how}] (${url}):`);
+      if (blocked) out.push(`  （通信をブロックしたオリジン ${origin} のため中身なし。TRAILCACHE_ALLOWED_ORIGINS で許可できる）`);
+      else out.push(...(body ? body.split("\n").map((l) => `  ${l}`) : ["  （空）"]));
+      out.push(...(await this.frameSections(child, spec, depth + 1)));
+    }
+    return out;
+  }
+
+  /** 部分一致で複数一致した指定を完全一致にしたとき、1件に絞れればその指定を返す */
+  private async exactIfUnique(spec: LocatorSpec): Promise<LocatorSpec | undefined> {
+    if (spec.exact || spec.nth !== undefined) return undefined;
+    const hasText = spec.by === "role" ? !!spec.name : ["label", "text", "placeholder"].includes(spec.by);
+    if (!hasText) return undefined;
+    const exact = { ...spec, exact: true };
+    return (await toLocator(this.page, exact).count()) === 1 ? exact : undefined;
+  }
+
+  private async candidates(loc: Locator, count: number): Promise<string> {
+    const out: string[] = [];
+    for (let i = 0; i < Math.min(count, 4); i++) {
+      const snap = await this.aria(loc.nth(i));
+      out.push(`候補[${i}]: ${truncate(snap.replace(/\n\s*/g, " | "), 200)}`);
+    }
+    if (count > 4) out.push(`...ほか ${count - 4} 件`);
+    return out.join("\n");
+  }
+
+  /** 複数のページが開いているときだけ、どのページの結果かを先頭に付ける */
+  private pageHeader(): string {
+    return this.openPages().length > 1 ? `page: ${this.pageVar}\n` : "";
+  }
+
+  /** 開いているページの一覧（* = 操作中） */
+  pageList(): string {
+    const rows = [...this.names].map(([p, n]) => {
+      if (p.isClosed()) return `  ${n}  （閉じた）`;
+      return `${p === this.page ? "*" : " "} ${n}  ${this.urlOf(p)}${this.titles.get(this.urlOf(p)) ? ` — ${this.titles.get(this.urlOf(p))}` : ""}`;
+    });
+    return `pages（* = 操作中。tab <name> で切り替え）:\n${rows.join("\n")}`;
+  }
+
+  private urlOf(p: Page): string {
+    try {
+      const u = new URL(p.url());
+      return u.origin === new URL(this.opts.baseURL).origin ? u.pathname + u.search : u.href;
+    } catch {
+      return p.url();
+    }
+  }
+
+  private urlPath(): string {
+    return this.urlOf(this.page);
+  }
+
+  /** 人間向けスクリーンショット（LLMには送らない）。highlight 指定時は対象要素を赤枠で囲む */
+  private async shot(label: string, highlight?: Locator): Promise<string | undefined> {
+    const name = `${String(++this.shotSeq).padStart(3, "0")}-${label}.jpg`;
+    const file = path.join(this.shotsDir, name);
+    try {
+      if (highlight) {
+        await highlight.evaluate((el) => {
+          const s = (el as HTMLElement).style;
+          s.setProperty("outline", "3px solid #ef4444");
+          s.setProperty("outline-offset", "2px");
+        });
+      }
+      await this.page.screenshot({ path: file, type: "jpeg", quality: 60 });
+      if (highlight) {
+        await highlight.evaluate((el) => {
+          const s = (el as HTMLElement).style;
+          s.removeProperty("outline");
+          s.removeProperty("outline-offset");
+        });
+      }
+    } catch {
+      return undefined;
+    }
+    const rel = path.relative(this.opts.runDir, file).replace(/\\/g, "/");
+    this.opts.events.emit("screenshot", { path: rel, label, page: this.pageVar }, this.opts.scenarioId);
+    return rel;
+  }
+}
+
+/** 記録するステップの付加情報（操作したページ・開いたページ・ダイアログ） */
+function stepMeta(pv: string, fx: OpEffects): Pick<RecordedStep, "page" | "opens" | "dialogs"> {
+  return {
+    ...(pv !== "page" ? { page: pv } : {}),
+    ...(fx.opened.length ? { opens: fx.opened.map((o) => o.name) } : {}),
+    ...(fx.dialogs.length ? { dialogs: fx.dialogs } : {}),
+  };
+}
+
+/** LLM に返す、操作で起きたこと（新しいページ・閉じたページ・ダイアログ）の説明 */
+function effectsText(fx: OpEffects & { switched?: "opened" | "closed" }, s: BrowserSession): string {
+  const lines: string[] = [];
+  for (const d of fx.dialogs) {
+    const resp = d.response === "accept" ? `accept${d.text !== undefined ? `（入力: ${JSON.stringify(d.text)}）` : ""}` : "dismiss（キャンセル）";
+    lines.push(`dialog: ${d.type}「${d.message}」→ ${resp}`);
+    if (d.type !== "alert" && d.type !== "beforeunload" && d.response === "dismiss")
+      lines.push(`  （OK を選ぶ必要があったなら、undo して --dialog accept${d.type === "prompt" ? ' / --prompt "…"' : ""} を付けてやり直す。ブラウザの状態は戻らない）`);
+  }
+  for (const d of fx.downloads) {
+    let head = "";
+    try {
+      head = fs.readFileSync(d.file, "utf8").slice(0, 400);
+    } catch {}
+    const text = /[\u0000-\u0008]/.test(head) ? "（バイナリ）" : JSON.stringify(head);
+    lines.push(`ダウンロード ${d.name}: ${d.filename}（check download_name / download_contains で検証できる）\n  先頭: ${text}`);
+  }
+  for (const o of fx.opened) lines.push(`新しいページ ${o.name} が開きました。以降の操作は ${o.name} に対して行う（元のページに戻る: tab ${o.opener}）`);
+  for (const c of fx.closed) lines.push(`${c} が閉じました`);
+  if (fx.switched === "closed") lines.push(`操作するページ: ${s.pageVar}`);
+  if (fx.opened.length || fx.closed.length) lines.push(s.pageList());
+  return lines.length ? `\n${lines.join("\n")}` : "";
+}
+
+/**
+ * 操作 1 回分のコード。新しいページ・ウィンドウのクローズ・ダイアログがあれば、それを待つ・応答するコードで操作を挟む:
+ *   const page1Promise = page.waitForEvent('popup');
+ *   page.once('dialog', (dialog) => dialog.accept());
+ *   await page.getByRole('button', { name: '…' }).click();
+ *   const page1 = await page1Promise;
+ */
+export function composeCode(p: CodeParts): string {
+  const pre: string[] = [];
+  const post: string[] = [];
+  for (const o of p.fx.opened) {
+    pre.push(o.event === "popup" ? `const ${o.name}Promise = ${o.opener}.waitForEvent('popup');` : `const ${o.name}Promise = ${p.pv}.context().waitForEvent('page');`);
+    post.push(`const ${o.name} = await ${o.name}Promise;`);
+  }
+  for (const c of p.fx.closed) {
+    pre.push(`const ${c}Closed = ${c}.waitForEvent('close');`);
+    post.push(`await ${c}Closed;`);
+  }
+  for (const d of p.fx.downloads ?? []) {
+    pre.push(`const ${d.name}Promise = ${d.page}.waitForEvent('download');`);
+    post.push(`const ${d.name} = await ${d.name}Promise;`);
+  }
+  const byPage = new Map<string, DialogRecord[]>();
+  for (const d of p.fx.dialogs) byPage.set(d.page, [...(byPage.get(d.page) ?? []), d]);
+  const openedNames = new Set(p.fx.opened.map((o) => o.name));
+  for (const [pg, ds] of byPage) {
+    // 同じ操作で開いたページのダイアログは、そのページの変数がまだ無いのでコンテキストで待つ
+    const target = openedNames.has(pg) ? `${p.pv}.context()` : pg;
+    const resp = (d: DialogRecord) => (d.response === "accept" ? `dialog.accept(${d.text !== undefined ? q(d.text) : ""})` : "dialog.dismiss()");
+    const capture = p.capture && p.fx.dialogs[0].page === pg ? p.capture : undefined;
+    if (ds.length === 1) {
+      if (!capture) pre.push(`${target}.once('dialog', (dialog) => ${resp(ds[0])});`);
+      else pre.push(`let ${capture} = '';`, `${target}.once('dialog', (dialog) => {`, `  ${capture} = dialog.message();`, `  return ${resp(ds[0])};`, `});`);
+      continue;
+    }
+    // 1 回の操作で複数のダイアログ: 順番に応答し、操作の後でリスナーを外す（文言は配列に取っておく）
+    const list = capture ?? `${pg}Dialogs${p.capture ?? ""}`;
+    const same = ds.every((d) => resp(d) === resp(ds[0]));
+    const chain = same ? resp(ds[0]) : ds.slice(0, -1).reduceRight((acc, d, i) => `${list}.length === ${i + 1} ? ${resp(d)} : ${acc}`, resp(ds.at(-1)!));
+    pre.push(`const ${list}: string[] = [];`, `${target}.on('dialog', (dialog) => {`, `  ${list}.push(dialog.message());`, `  return ${chain};`, `});`);
+    post.unshift(`${target}.removeAllListeners('dialog');`);
+  }
+  return [...pre, p.action, ...post].join("\n");
+}
+
+function fail(e: unknown, actual: string): never {
+  // 原因の行（strict mode violation: 2 件に一致 など）も残す
+  const msg = pwErrorText(String((e as Error)?.message ?? e));
+  throw new Error(`check failed: ${msg}\n${actual}`);
+}
+
+/** check の待ち時間。生成するテストの expect（Playwright の既定 5 秒）より短いと、探索だけが失敗と判定する */
+const CHECK_TIMEOUT = Number(process.env.TRAILCACHE_CHECK_TIMEOUT ?? 5_000);
+/** act の対象がまだ現れていないとき（一覧のデータが遅れて届くなど）に待つ上限 */
+const ACT_APPEAR_TIMEOUT = 3_000;
+
+const SNAP_FAILED = "（画面全体の取得が 3 秒で終わらなかった。要素がとても多い画面です。snapshot に範囲（例: role=dialog、form、特定の行）を指定するか、probe で探す）";
+const SNAP_MAIN_ONLY = "（画面全体の取得が 3 秒で終わらなかったので、main だけを載せる。ヘッダー・メニューは省略）";
+const SNAP_FAILED_SCOPE = "（指定した範囲の取得が 3 秒で終わらなかった。もっと狭い範囲を指定するか、probe で探す）";
+
+/**
+ * Playwright のエラー文を短くする。先頭 2 行に加え、Call log の後ろにある原因の行
+ * （「<div class="overlay">…</div> intercepts pointer events」「element is not visible」など）を残す
+ */
+export function pwErrorText(s: string): string {
+  // eslint-disable-next-line no-control-regex
+  const lines = s.replace(/\u001b\[[0-9;]*m/g, "").split("\n").filter((l) => l.trim());
+  const CAUSE = /intercepts pointer events|is not visible|not enabled|not editable|not stable|outside of the viewport|detached from the DOM|did not match|strict mode violation/;
+  const causes = [...new Set(lines.slice(2).filter((l) => CAUSE.test(l)).map((l) => l.trim().replace(/^- /, "")))].slice(0, 3);
+  return [...lines.slice(0, 2), ...causes.map((c) => `  - ${c}`)].join("\n");
+}
+
+/**
+ * 上限で切る前に並べ替える: 開いているダイアログ → main → そのほか。長いナビゲーション（リンクの多いメニュー）は 1 行にまとめる。
+ * 先頭から切ると、ヘッダーとメニューで上限を使い切り、本文が届かない
+ */
+export function forBudget(snap: string): string {
+  const blocks: string[][] = [];
+  for (const line of snap.split("\n")) {
+    if (/^\S/.test(line) || !blocks.length) blocks.push([line]);
+    else blocks.at(-1)!.push(line);
+  }
+  const rank = (b: string[]) => (/^- (dialog|alertdialog)\b/.test(b[0]) ? 0 : /^- main\b/.test(b[0]) ? 1 : /^（/.test(b[0]) ? -1 : 2);
+  const fold = (b: string[]) => {
+    const text = b.join("\n");
+    if (!/^- navigation\b/.test(b[0]) || text.length < 800) return text;
+    const links = b.filter((l) => /^\s*- link\b/.test(l)).length;
+    return `${b[0].replace(/:$/, "")}（リンク ${links} 件。長いので省略。必要なら snapshot role=navigation で見る）`;
+  };
+  return blocks
+    .map((b, i) => ({ b, i, r: rank(b) }))
+    .sort((x, y) => x.r - y.r || x.i - y.i)
+    .map(({ b }) => fold(b))
+    .join("\n");
+}
+
+/**
+ * ページに入れるスクリプト: お知らせの領域（role=status / alert、aria-live、toast・snackbar という名前のクラス）に出た文言を、
+ * 時刻と一緒に最大 50 件覚える。ページを移ると消える。
+ * 文字列で渡す（関数で渡すと、tsx が足す __name(...) がブラウザに無くて動かない）
+ */
+const WATCH_LIVE_REGIONS = `(() => {
+  if (window.__tcLive) return;
+  const log = (window.__tcLive = []);
+  const SEL = '[role=status],[role=alert],[aria-live],[class*="toast" i],[class*="snackbar" i]';
+  const last = new WeakMap();
+  function note(el) {
+    const text = (el.innerText || el.textContent || "").replace(/\\s+/g, " ").trim();
+    if (!text || last.get(el) === text) return;
+    last.set(el, text);
+    log.push({ t: Date.now(), text: text.slice(0, 300) });
+    if (log.length > 50) log.shift();
+  }
+  function start() {
+    new MutationObserver(function (muts) {
+      const seen = new Set();
+      for (const m of muts) {
+        const n = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+        const el = n && n.closest ? n.closest(SEL) : null;
+        if (el && !seen.has(el)) { seen.add(el); note(el); }
+        for (const a of m.addedNodes)
+          if (a.nodeType === 1 && a.matches(SEL) && !seen.has(a)) { seen.add(a); note(a); }
+      }
+    }).observe(document.documentElement, { subtree: true, childList: true, characterData: true });
+  }
+  if (document.documentElement) start();
+  else document.addEventListener("DOMContentLoaded", start);
+})();`;
+
+/**
+ * 中でスクロールする一覧（仮想スクロールのリストボックス・表など）。見えている分しか画面（とスナップショット）に無いことがあるので知らせる。
+ * 高さが見えている分の 1.5 倍以上で、中にリンク・選択肢・行・項目があるもの（ページ全体のスクロールは除く）
+ */
+async function scrollNote(page: Page): Promise<string> {
+  if (page.isClosed()) return "";
+  const found = await Promise.race([
+    page
+      .evaluate(() => {
+        const out: { name: string; items: number; ratio: number }[] = [];
+        const walker = document.createTreeWalker(document.body ?? document.documentElement, NodeFilter.SHOW_ELEMENT);
+        for (let n = walker.nextNode() as HTMLElement | null; n && out.length < 3; n = walker.nextNode() as HTMLElement | null) {
+          if (n.clientHeight < 60 || n.scrollHeight < n.clientHeight * 1.5) continue;
+          // メニュー（サイドナビなど）は一覧ではない（goto・snapshot で別にまとめて知らせている）
+          if (n.closest("nav,[role=navigation],[role=menu],[role=menubar],header,[role=banner]")) continue;
+          const oy = getComputedStyle(n).overflowY;
+          if (oy !== "auto" && oy !== "scroll") continue;
+          const items = n.querySelectorAll('a[href],[role=option],[role=row],[role=listitem],[role=treeitem],li,tr').length;
+          if (!items) continue;
+          const role = n.getAttribute("role");
+          const labelled = n.getAttribute("aria-labelledby");
+          const label =
+            n.getAttribute("aria-label") ??
+            (labelled ? labelled.split(/\s+/).map((id) => document.getElementById(id)?.textContent?.trim() ?? "").join(" ").trim() : "");
+          const cls = typeof n.className === "string" && n.className ? `.${n.className.trim().split(/\s+/)[0]}` : "";
+          out.push({ name: `${role ?? n.tagName.toLowerCase() + cls}${label ? `「${label}」` : ""}`, items, ratio: n.scrollHeight / n.clientHeight });
+        }
+        return out;
+      })
+      .catch(() => []),
+    new Promise<[]>((r) => setTimeout(() => r([]), 1_500)),
+  ]);
+  if (!found.length) return "";
+  const list = found.map((f) => `${f.name}（中に ${f.items} 件。見えているのは全体の高さの ${Math.max(1, Math.round(100 / f.ratio))}%）`).join("、");
+  return `\nスクロールする一覧: ${list}。見えている分しか画面に無いことがある（仮想スクロール）。目的の項目が無くても「無い」と決めず、その一覧の中でキー入力（文字を打つ・End・PageDown）やスクロール、検索欄で探す`;
+}
+
+/** t 以降にお知らせの領域に出た文言（新しい順ではなく出た順。重複は除く） */
+async function liveSince(page: Page, t: number): Promise<string[]> {
+  if (!t || page.isClosed()) return [];
+  const got = await page
+    .evaluate((since) => ((window as unknown as { __tcLive?: { t: number; text: string }[] }).__tcLive ?? []).filter((x) => x.t >= since).map((x) => x.text), t)
+    .catch(() => [] as string[]);
+  return [...new Set(got)];
+}
+
+/**
+ * 打ち切った ariaSnapshot は、ページの中では最後まで動き続ける。
+ * ページで何か評価して、それが返るまで（＝前の処理が終わるまで）待つ。上限 8 秒
+ */
+async function drainPage(page: Page): Promise<void> {
+  await Promise.race([page.evaluate(() => 0).catch(() => 0), new Promise((r) => setTimeout(r, 8_000))]);
+}
+
+function truncate(s: string, max: number): string {
+  return s.length <= max ? s : s.slice(0, max) + `\n…(${s.length - max} 文字省略)`;
+}
+
+function escapeRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** アクセシビリティツリーの行単位差分（順序を保った多重集合差分） */
+export function lineDiff(before: string, after: string, maxLines = 30): string {
+  // 比較はインデントを無視して行い、出力は元のインデントを残す（親子関係＝within の手掛かりを保つ）
+  const norm = (s: string) => s.split("\n").filter((l) => l.trim());
+  const a = norm(before);
+  const b = norm(after);
+  const minus = (x: string[], y: string[]) => {
+    const counts = new Map<string, number>();
+    for (const l of y) counts.set(l.trim(), (counts.get(l.trim()) ?? 0) + 1);
+    const out: string[] = [];
+    for (const l of x) {
+      const c = counts.get(l.trim()) ?? 0;
+      if (c > 0) counts.set(l.trim(), c - 1);
+      else out.push(l);
+    }
+    return out;
+  };
+  const added = minus(b, a);
+  const removed = minus(a, b);
+  if (added.length === 0 && removed.length === 0) {
+    // 同じ行の並び替え（ドラッグ＆ドロップなど）は多重集合の差分には出ないので、順序の違いだけ知らせる
+    if (a.map((l) => l.trim()).join("\n") !== b.map((l) => l.trim()).join("\n")) return "(要素の並び順が変わった。内容は snapshot で確認できる)";
+    return "(画面に変化なし)";
+  }
+  const fmt = (arr: string[], sign: string) =>
+    arr.slice(0, maxLines).map((l) => `${sign} ${l}`).concat(arr.length > maxLines ? [`${sign} …ほか ${arr.length - maxLines} 行`] : []);
+  return [...fmt(added, "+"), ...fmt(removed, "-")].join("\n");
+}
+
+/**
+ * intent（いま何をしようとしているか）が無ければ、操作の内容から作る。
+ * 探索担当（LLM）に毎回書かせると出力が増えるので、操作から読み取れるものは機械で付ける。
+ */
+export function withIntent(name: string, input: Record<string, unknown>): Record<string, unknown> {
+  if (typeof input?.intent === "string" && input.intent.trim()) return input;
+  return { ...input, intent: describeOp(name, input ?? {}) };
+}
+
+function describeOp(name: string, input: Record<string, unknown>): string {
+  const t = input.target as LocatorSpec | undefined;
+  const label = (x?: LocatorSpec) => (x ? `「${x.name ?? x.value}」${x.within ? `（${x.within.name ?? x.within.value} の中）` : ""}` : "");
+  const v = input.value === undefined ? "" : `「${String(input.value)}」`;
+  switch (name) {
+    case "goto":
+      return `${String(input.path ?? "")} を開く`;
+    case "act": {
+      const verbs: Record<string, string> = {
+        click: `${label(t)}を押す`,
+        fill: `${label(t)}に${v}を入力`,
+        type: `${label(t)}で${v}を打つ`,
+        press: `${label(t)}で ${String(input.value ?? "")} キーを押す`,
+        select: `${label(t)}で${v}を選ぶ`,
+        check: `${label(t)}にチェックを入れる`,
+        uncheck: `${label(t)}のチェックを外す`,
+        hover: `${label(t)}にカーソルを合わせる`,
+        upload: `${label(t)}に ${String(input.value ?? "")} を添付`,
+        drag: `${label(t)}を${label(input.to as LocatorSpec | undefined)}へドラッグ`,
+      };
+      return verbs[String(input.action)] ?? `${String(input.action)} ${label(t)}`;
+    }
+    case "check": {
+      const not = input.not ? "ない" : "";
+      const kinds: Record<string, string> = {
+        visible: `${label(t)}が表示されている`,
+        hidden: `${label(t)}が表示されていない`,
+        contains_text: input.value ? `${label(t)}に${v}が含まれ${not ? "ない" : "る"}` : `${label(t)}が表示されている`,
+        has_text: `${label(t)}が${v}で${not ? "ない" : "ある"}`,
+        has_value: `${label(t)}の値が${v}で${not ? "ない" : "ある"}`,
+        count: `${label(t)}が ${String(input.value ?? "")} 件`,
+        url_contains: `URL に${v}が含まれ${not ? "ない" : "る"}`,
+        title_contains: `タイトルに${v}が含まれ${not ? "ない" : "る"}`,
+        dialog_message: `ダイアログの文言に${v}が含まれ${not ? "ない" : "る"}`,
+        page_closed: `${String(input.value ?? "")} が閉じている`,
+        download_name: `ダウンロードしたファイル名に${v}が含まれ${not ? "ない" : "る"}`,
+        download_contains: `ダウンロードしたファイルに${v}が含まれ${not ? "ない" : "る"}`,
+      };
+      return `${kinds[String(input.kind)] ?? String(input.kind)}ことを確認`;
+    }
+    case "snapshot":
+      return input.scope ? `${label(input.scope as LocatorSpec)}の中を見る` : "画面を見る";
+    case "probe":
+      return `${label(t)}を探す`;
+    case "tab":
+      return input.close ? `${String(input.name ?? "")} を閉じる` : input.name ? `${String(input.name)} に切り替える` : "開いているページを見る";
+    case "undo":
+      return "誤った操作を記録から外す";
+    case "use-seed":
+      return `seed '${String(input.name ?? "")}' を再生する`;
+    case "save-seed":
+      return `前提を満たした状態を seed '${String(input.name ?? "")}' として保存`;
+    case "resume-replay":
+      return "前回の残りの操作を再生する";
+    default:
+      return name;
+  }
+}
+
+/** ツールを実行し、ダッシュボード用のイベント（tool_call / tool_result）を記録する。API 直結・CLI・リプレイで共通 */
+export async function executeLogged(session: BrowserSession, events: EventLog, sid: string, name: string, input: Record<string, unknown>): Promise<ToolOutcome> {
+  input = withIntent(name, input);
+  events.emit("tool_call", { name, intent: input.intent, step: input.step, input }, sid);
+  const recorded = session.steps.length;
+  const before = session.screenUrl;
+  const out = await session.execute(name, input);
+  const code = session.steps.length > recorded ? session.steps.at(-1)?.code : undefined; // 今回記録された操作のみ
+  events.emit("tool_result", { name, ok: out.ok, summary: out.text.slice(0, 2000), code }, sid);
+  emitPosition(events, sid, before, session.screenUrl, { name, intent: input.intent, ok: out.ok, recorded: !!code, scenarioId: sid });
+  return out;
+}
+
+/**
+ * 探索担当・クローラーが今いる画面（ダッシュボードの「画面遷移」に現在地と通った道筋を描く）。画面（URL パターン）が変わったときだけ記録する。
+ * 画面マップへの反映（map_update）は探索の終了時だが、これは操作のたびに出るので、探索の途中の動きが見える
+ */
+export function emitPosition(
+  events: EventLog,
+  actor: string,
+  before: string | undefined,
+  after: string | undefined,
+  how: { name: string; intent?: unknown; ok?: boolean; recorded?: boolean; scenarioId?: string },
+): void {
+  if (!after) return;
+  const from = before ? urlPattern(before) : undefined;
+  const to = urlPattern(after);
+  if (from === to) return;
+  const data = { actor, ...(from ? { from } : {}), to, path: after, name: how.name, intent: typeof how.intent === "string" ? how.intent : undefined, ok: how.ok, recorded: how.recorded };
+  // 探索担当の現在地はシナリオのイベントとして（scenarioId 付き）、クローラーは actor だけで記録する
+  events.emit("position", data, how.scenarioId);
+}
+
+/** 画面マップの更新（増えた画面・遷移、探索で検証された遷移）を記録する。変化が無ければ何も出さない */
+/** note: ダッシュボードの変化の記録に出す説明（開けるかの確認など、画面・遷移が増えたのではない更新） */
+export function emitMapUpdate(events: EventLog, diff: MapDiff, who: { actor: string; scenarioId?: string; by: "crawl" | "explore"; note?: string }): void {
+  if (!diff.screens.length && !diff.transitions.length) return;
+  events.emit("map_update", { actor: who.actor, by: who.by, screens: diff.screens, transitions: diff.transitions, ...(who.note ? { note: who.note } : {}) }, who.scenarioId);
+}

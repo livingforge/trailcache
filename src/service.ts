@@ -1,0 +1,1531 @@
+/**
+ * エージェント向けコマンドの実装（通信方式に依存しない）。常駐サーバー（src/server.ts）が保持し、
+ * CLI（bin/trailcache.mjs）からの HTTP リクエストをここに振り分ける。
+ *
+ * API 直結モード（src/api-mode.ts）と同じブラウザツール・中間表現・イベントログを使うので、ダッシュボードも共通。
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { chromium, type Browser } from "@playwright/test";
+import { z } from "zod";
+import { ensureApp } from "./app.ts";
+import { explorerBriefing, writeSourceHints } from "./briefing.ts";
+import { BrowserSession, browserToolSpecs, emitMapUpdate, executeLogged } from "./browser-tools.ts";
+import { fileURLToPath } from "node:url";
+import { CLI, config } from "./config.ts";
+import { crawl, extraAuthStep, isLoginPage, seedLogin } from "./crawler.ts";
+import { EventLog, makeRunId } from "./events.ts";
+import { renderFlowMap, renderScenarioFlow } from "./flow-map.ts";
+import { mapSnapshot } from "./screen-map.ts";
+import { buildReport, completeFinish } from "./build-report.ts";
+import { pendingButtons, recordJudgments, sameButton, VERDICTS, type ButtonEntry, type Verdict } from "./buttons.ts";
+import { draftTest, reportForLLM, runPlaywright, runPlaywrightSuite, type SuiteFileResult } from "./generator.ts";
+import { renderHealed, snapshotKnownElements } from "./heal.ts";
+import { diffSteps, patchTest, renderHunks, stepCodes, type StepCode } from "./patch.ts";
+import { loadPrevious, persistExploration } from "./persist.ts";
+import { buildPom, rewriteRenamedMembers, writePom } from "./pom.ts";
+import { EXPLORER_RULES, GENERATOR_RULES, HANDOFF_RULES, loginTaskRules, mapTaskRules } from "./prompts.ts";
+import { loadReplayCache, scenarioKey } from "./replay-cache.ts";
+import { replayInSession, replayPrefix, runReplay } from "./replay.ts";
+import { buildPlan, findPrefixTrail, readPlan, renderPlan, renderScenarioPlan, seedForScenario, seedOfUser, wavesOf, writePlan, type Plan, type PlanUser } from "./plan.ts";
+import { renderMarkdown } from "./report.ts";
+import { DECISION_LABEL, DECISIONS, generationBlockedReason, readReview, writeReview, type Decision, type ReviewEntry } from "./review.ts";
+import { FinishShape, ScenarioSchema, type ExplorationReport, type FinishInput, type Scenario } from "./schema.ts";
+import { deleteSeed, getSeed, listSeeds, saveSeed, SEED_NAME, type Seed } from "./seeds.ts";
+import { parseSpecDetailed, readSpecText, specPreamble } from "./spec-parser.ts";
+import { readTestIndex, recordTest } from "./test-index.ts";
+
+export interface CmdResult {
+  text: string;
+  isError: boolean;
+}
+
+interface Run {
+  id: string;
+  dir: string;
+  events: EventLog;
+  scenarios: Scenario[];
+  /** 仕様の共通情報（対象URL・テストユーザーなど） */
+  context: string;
+  generateStarted: boolean;
+  genStatus: Map<string, string>;
+  /** ログインの seed を探索担当に任せる仕事（key: LOGIN-<name>）。runs/<RUN>/login-tasks.json */
+  loginTasks: Record<string, LoginTask>;
+}
+interface Live {
+  session: BrowserSession;
+  scenario: Scenario;
+  started: number;
+  toolCalls: number;
+  /** ログインの仕事のとき: 始める前にあった同じ名前の seed（確かめて使えなければ元に戻す） */
+  login?: { prev?: Seed };
+}
+
+/**
+ * trailcache seed-login --run で、推定ではログインできなかった利用者。探索担当（LLM）が begin LOGIN-<name>@<RUN> でログインして save-seed し、
+ * finish でサーバーが新しいブラウザで seed を再生して確かめる（LLM が判断し、機械が確かめる）
+ */
+interface LoginTask {
+  name: string;
+  user: string;
+  password: string;
+  path?: string;
+  covers: string;
+  /** 推定でログインできなかった理由（探索担当への手掛かり） */
+  reason: string;
+  status: "pending" | "exploring" | "done" | "failed";
+  note?: string;
+}
+const loginSid = (name: string) => `LOGIN-${name}`;
+/** ボタンを分類する仕事（begin MAP@<RUN> → classify MAP@<RUN>） */
+const MAP_SID = "MAP";
+/** 1 回の仕事で分類させるボタンの上限（残りは次の crawl の後に） */
+const MAX_CLASSIFY = 120;
+
+const Ids = { run_id: z.string(), scenario_id: z.string() };
+/** テストユーザー（親が plan --users / start --scenarios で渡すとき） */
+const UserZ = z.object({
+  name: z.string().regex(SEED_NAME),
+  user: z.string().min(1),
+  password: z.string(),
+  labels: z.array(z.string()).default([]),
+  covers: z.string().optional(),
+});
+const IdsZ = z.object(Ids);
+
+const schemas: Record<string, z.ZodType> = {
+  start: z.object({
+    spec_path: z.string().optional(),
+    scenarios: z.array(ScenarioSchema).optional(),
+    users: z.array(UserZ).optional(),
+    context: z.string().optional(),
+    source: z.array(z.string()).optional(),
+  }),
+  plan: z.object({ run_id: z.string(), users: z.array(UserZ).optional() }),
+  prepare: z.object({ run_id: z.string() }),
+  "auto-gen": z.object({ run_id: z.string(), only: z.array(z.string()).optional(), all: z.boolean().optional() }),
+  begin: z.object({ ...Ids, no_replay: z.boolean().optional() }),
+  finish: z.object({ ...Ids, ...FinishShape }),
+  report: z.object({ run_id: z.string() }),
+  status: z.object({ run_id: z.string() }),
+  "gen-input": z.object({ ...Ids, full: z.boolean().optional() }),
+  triage: z.object({ run_id: z.string() }),
+  patch: IdsZ,
+  test: z.object({ ...Ids, file: z.string().optional() }),
+  "test-all": z.object({ run_id: z.string() }),
+  "gen-end": z.object({ ...Ids, status: z.enum(["failed", "passed"]), notes: z.string().default("") }),
+  draft: IdsZ,
+  replay: z.object({ run_id: z.string(), only: z.array(z.string()).optional() }),
+  crawl: z.object({
+    run_id: z.string().optional(),
+    seeds: z.array(z.string().regex(SEED_NAME)).optional(),
+    start: z.string().optional(),
+    max: z.number().int().min(1).max(200).optional(),
+    probe: z.boolean().optional(),
+    access: z.boolean().optional(),
+  }),
+  classify: z.object({ ...Ids, items: z.array(z.object({ id: z.string(), verdict: z.enum(VERDICTS as [Verdict, ...Verdict[]]), reason: z.string().default("") })) }),
+  "seed-login": z.object({
+    name: z.string().regex(SEED_NAME),
+    user: z.string().min(1),
+    password: z.string(),
+    path: z.string().optional(),
+    covers: z.string().optional(),
+    run_id: z.string().optional(),
+  }),
+  pom: z.object({ rename: z.boolean().optional() }),
+  map: z.object({
+    run_id: z.string().optional(),
+    scenario_id: z.string().optional(),
+    focus: z.string().optional(),
+    depth: z.number().int().min(0).max(20).optional(),
+    all: z.boolean().optional(),
+    nav: z.boolean().optional(),
+  }),
+  review: z.object({
+    run_id: z.string(),
+    scenario_id: z.string().optional(),
+    decision: z.enum(DECISIONS as [Decision, ...Decision[]]).optional(),
+    notes: z.string().optional(),
+    answers: z.array(z.string()).optional(),
+    by: z.enum(["dashboard", "cli"]).default("cli"),
+  }),
+  ...Object.fromEntries(browserToolSpecs.map((t) => [t.name, (t.schema as z.ZodObject).extend(Ids)])),
+};
+
+export const COMMANDS = Object.keys(schemas);
+
+/** 応答を待ち時間で区切るコマンド（どれもテストの実行やブラウザ操作をまとめて行い、数分かかることがある） */
+const SLICED = new Set(["prepare", "auto-gen", "triage", "replay", "crawl", "test-all"]);
+
+interface Job {
+  promise: Promise<void>;
+  result?: CmdResult;
+  started: number;
+}
+
+const ok = (text: string): CmdResult => ({ text, isError: false });
+const fail = (text: string): CmdResult => ({ text, isError: true });
+
+export class TrailcacheService {
+  private runs = new Map<string, Run>();
+  private live = new Map<string, Live>(); // key: `${runId}/${scenarioId}`
+  private genAttempts = new Map<string, number>();
+  /** ドラフトをそのまま実行して落ちたときの出力（生成担当がそこだけ直す。key: `${runId}/${scenarioId}`） */
+  private draftFailures = new Map<string, { output: string; errorContext?: string }>();
+  private browser?: Promise<Browser>;
+  /** 時間のかかるコマンドの実行（key: コマンド + 引数）。CLI への応答は待ち時間で区切り、同じコマンドの再実行で続きを待つ */
+  private jobs = new Map<string, Job>();
+  /** 実行中の工程（run ごと。区切って返すときに進み具合として見せる） */
+  private stage = new Map<string, string>();
+
+  constructor(private readonly dashboardUrl: string) {}
+
+  /** 探索中のシナリオ数 + 実行中のジョブ数（アイドル終了・再起動の判定に使う） */
+  get activeSessions(): number {
+    return this.live.size + [...this.jobs.values()].filter((j) => !j.result).length;
+  }
+
+  /**
+   * コマンドを実行する。時間のかかるコマンド（SLICED）は waitSec 秒で応答を区切る:
+   * 終わっていなければ「RUNNING: …」を返し、サーバー側では実行を続ける。同じコマンドをもう一度実行すると、やり直さずに続きを待つ。
+   * エージェントの Bash は 1 回 2 分で打ち切られてバックグラウンドに回るので、その前に必ず返すため（waitSec 0 で最後まで待つ）
+   */
+  async dispatch(cmd: string, rawArgs: unknown, o: { waitSec?: number } = {}): Promise<CmdResult> {
+    const schema = schemas[cmd];
+    if (!schema) return fail(`unknown command: ${cmd}（${CLI} help）`);
+    const parsed = schema.safeParse(rawArgs);
+    if (!parsed.success) return fail(`引数が不正: ${parsed.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; ")}`);
+    const args = parsed.data as Record<string, any>;
+    const waitSec = o.waitSec ?? config.cmdWaitSec;
+    if (!SLICED.has(cmd) || !(waitSec > 0)) return this.run(cmd, args);
+    const key = `${cmd} ${JSON.stringify(args)}`;
+    let job = this.jobs.get(key);
+    if (!job) {
+      const j: Job = { started: Date.now(), promise: Promise.resolve() };
+      j.promise = this.run(cmd, args).then((r) => void (j.result = r));
+      this.jobs.set(key, (job = j));
+    }
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([job.promise, new Promise((r) => (timer = setTimeout(r, waitSec * 1000)))]);
+    clearTimeout(timer);
+    if (job.result) {
+      this.jobs.delete(key);
+      return job.result;
+    }
+    const stage = args.run_id ? this.stage.get(args.run_id) : undefined;
+    return ok(
+      `RUNNING: ${cmd} はまだ実行中です（開始から ${Math.round((Date.now() - job.started) / 1000)} 秒${stage ? `。いま: ${stage}` : ""}）。
+` +
+        `同じコマンドをそのままもう一度実行してください（最初からやり直しにはならず、続きを待って結果を返します）。ほかのコマンドは、この結果が出てから実行します。`,
+    );
+  }
+
+  private async run(cmd: string, args: Record<string, any>): Promise<CmdResult> {
+    try {
+      switch (cmd) {
+        case "start":
+          return await this.start(args.spec_path, args.scenarios, args.source, args.users, args.context);
+        case "plan":
+          return this.plan(args.run_id, args.users);
+        case "prepare":
+          return await this.prepare(args.run_id);
+        case "auto-gen":
+          return await this.autoGen(args.run_id, args.only, args.all);
+        case "begin":
+          return await this.begin(args.run_id, args.scenario_id, args.no_replay);
+        case "finish":
+          return await this.finish(args);
+        case "report":
+          return this.report(args.run_id);
+        case "status":
+          return this.status(args.run_id);
+        case "gen-input":
+          return this.genInput(args.run_id, args.scenario_id, args.full);
+        case "triage":
+          return await this.triage(args.run_id);
+        case "patch":
+          return await this.patch(args.run_id, args.scenario_id);
+        case "test":
+          return await this.test(args.run_id, args.scenario_id, args.file);
+        case "test-all":
+          return await this.testAll(args.run_id);
+        case "gen-end":
+          return this.genEnd(args.run_id, args.scenario_id, args.status, args.notes);
+        case "draft":
+          return await this.draft(args.run_id, args.scenario_id);
+        case "replay":
+          return await this.replay(args.run_id, args.only);
+        case "crawl":
+          return await this.crawl(args);
+        case "classify":
+          return this.classify(args.run_id, args.scenario_id, args.items);
+        case "seed-login":
+          return await this.seedLogin(args as Parameters<TrailcacheService["seedLogin"]>[0]);
+        case "pom":
+          return this.pom(args.rename);
+        case "map":
+          // <SID>@<RUN> を指定したらそのシナリオの順路、なければ画面マップ全体
+          if (args.run_id && args.scenario_id)
+            return ok(renderScenarioFlow(this.readReport(this.getRun(args.run_id), args.scenario_id), `${args.scenario_id}@${args.run_id}`));
+          return ok(renderFlowMap({ focus: args.focus, depth: args.depth, all: args.all, nav: args.nav }));
+        case "review":
+          return this.review(args as Parameters<TrailcacheService["review"]>[0]);
+        default:
+          return await this.browserTool(cmd, args);
+      }
+    } catch (err) {
+      return fail(`error: ${(err as Error)?.message ?? String(err)}`);
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    // 各セッションはトレースを書き出してから閉じるので時間がかかる。並列に閉じる
+    await Promise.all([...this.live.values()].map((l) => l.session.stop().catch(() => {})));
+    this.live.clear();
+    if (this.browser) await (await this.browser.catch(() => undefined))?.close().catch(() => {});
+  }
+
+  // ---- 親（オーケストレーター） -----------------------------------------------------
+
+  private async start(specPath: string | undefined, scenarios?: Scenario[], source?: string[], users?: UserInput[], givenContext?: string): Promise<CmdResult> {
+    const jsonExample =
+      `{ "context": "<仕様の共通情報（対象URL・テストユーザー・テストデータなど。仕様の文面のまま）>",\n` +
+      `  "scenarios": [{ "id": "S1", "title": "...", "preconditions": [], "steps": [], "expected": [] }] }`;
+    let list = scenarios ?? [];
+    if (!specPath && !list.length)
+      return fail(
+        `仕様ファイルを指定してください: ${CLI} start <spec.md> [--scenarios -] [--source dir,dir]\n` +
+          `仕様ファイルが無いときは、シナリオを JSON で直接渡せます（--scenarios <file.json> または標準入力）:\n` +
+          `${CLI} start --scenarios - <<'EOF'\n${jsonExample}\nEOF`,
+      );
+    if (specPath && !fs.existsSync(specPath)) return fail(`仕様ファイルが見つかりません: ${specPath}`);
+    // UTF-8 のテキストとして読めない仕様（Excel・Word・PDF・Shift_JIS など）は文面を使わない（文字化けを探索担当に渡さない）
+    const specText = specPath ? readSpecText(fs.readFileSync(specPath)) : undefined;
+    if (specPath && specText === undefined && !list.length)
+      return fail(
+        `仕様ファイル ${specPath} は UTF-8 のテキストとして読めません（Excel・Word・PDF などのバイナリ、または Shift_JIS などの文字コード）。\n` +
+          `仕様を読んで、シナリオと共通情報を JSON にして標準入力で渡してください（仕様に書かれていることだけを忠実に。手順や期待結果を追加・推測しない）:\n` +
+          `${CLI} start ${specPath} --scenarios - <<'EOF'\n${jsonExample}\nEOF`,
+      );
+    if (specText !== undefined && !list.length) {
+      // まず LLM なしで読む。読み取れない箇所が 1 つでもあれば、取りこぼさないよう親（LLM）に抽出を任せる
+      const parsed = parseSpecDetailed(specText);
+      if (!parsed.scenarios.length || parsed.issues.length)
+        return fail(
+          `仕様を LLM なしでは読み取れませんでした（${parsed.scenarios.length ? parsed.issues.slice(0, 5).join(" / ") + (parsed.issues.length > 5 ? ` ほか ${parsed.issues.length - 5} 件` : "") : "「## ID: タイトル」の見出しが無い"}）。\n` +
+            `仕様を読んでシナリオを JSON 配列に抽出し、標準入力で渡してください（仕様に書かれていることだけを忠実に。手順や期待結果を追加・推測しない）:\n` +
+            `${CLI} start ${specPath} --scenarios - <<'EOF'\n[{ "id": "S1", "title": "...", "preconditions": [], "steps": [], "expected": [] }]\nEOF`,
+        );
+      list = parsed.scenarios;
+    }
+    const id = makeRunId(specPath ?? "scenarios");
+    const dir = path.join(config.runsDir, id);
+    const context = givenContext?.trim() || (specText !== undefined ? specPreamble(specText) : "");
+    const run: Run = { id, dir, events: new EventLog(dir, true), scenarios: list, context, generateStarted: false, genStatus: new Map(), loginTasks: {} };
+    this.runs.set(id, run);
+    fs.writeFileSync(path.join(dir, "scenarios.json"), JSON.stringify(list, null, 2));
+    fs.writeFileSync(path.join(dir, "context.md"), context);
+    const hints = writeSourceHints(dir, source ?? config.sourceDirs);
+    snapshotKnownElements(dir);
+    const plan = buildPlan(list, context, users?.length ? users.map(toPlanUser) : undefined);
+    writePlan(dir, plan);
+    run.events.emit("run_start", { runId: id, phase: "explore", spec: specPath ?? "(--scenarios)", model: "subagents (CLI)" });
+    run.events.emit("scenarios", { scenarios: list });
+    run.events.emit("map_snapshot", mapSnapshot());
+    const cached = list.filter((s) => loadReplayCache(s)).map((s) => s.id);
+    return ok(
+      `run_id: ${id}\ndashboard: ${this.dashboardUrl}/?run=${encodeURIComponent(id)}\n` +
+        `source hints: ${hints ? `${(source ?? config.sourceDirs).join(", ")} から抽出` : "なし"}\n` +
+        `シナリオの抽出: ${scenarios?.length ? "渡された JSON" : "LLM なし（簡易パーサ）"}\n` +
+        `共通情報（context.md）: ${givenContext?.trim() ? "渡された JSON" : specText !== undefined ? "仕様の最初のシナリオより前" : "なし（UTF-8 のテキストとして読めない仕様。JSON の context で渡せます）"}\n` +
+        `replay 可能（LLM なしで再確認できる）: ${cached.length ? cached.join(", ") : "なし"}\nscenarios:\n` +
+        list.map((s) => `- ${s.id}@${id}  ${s.title}`).join("\n") +
+        `\n\n# 共通操作の計画（LLM なし。${rel(path.join(dir, "plan.json"))}）\n${renderPlan(plan, list)}\n\n` +
+        `次: ${CLI} prepare ${id}（仕分け・リプレイ・ログインの seed・画面マップを LLM なしでまとめて行う）`,
+    );
+  }
+
+  /** 共通操作の計画（run の開始時に作ったもの。以前の版で作った run には無いので、その場で作る） */
+  private planOf(run: Run): Plan {
+    let plan = readPlan(run.dir);
+    if (!plan) writePlan(run.dir, (plan = buildPlan(run.scenarios, run.context)));
+    return plan;
+  }
+
+  /** 共通操作の計画と、今の状態から決めた探索の順番を表示する。users を渡すとテストユーザーを差し替えて作り直す */
+  private plan(runId: string, users?: UserInput[]): CmdResult {
+    const run = this.getRun(runId);
+    let plan = this.planOf(run);
+    if (users) writePlan(run.dir, (plan = buildPlan(run.scenarios, run.context, users.map(toPlanUser))));
+    return ok(`${renderPlan(plan, run.scenarios)}\n\n${this.renderOrder(run, plan)}`);
+  }
+
+  /** まだ探索が要るシナリオ（仕分けで kept / fixme のもの、この run で探索済みのものを除く） */
+  private needExploring(run: Run): string[] {
+    const triage = readTriage(run.dir).results;
+    return run.scenarios
+      .filter((s) => triage[s.id]?.state !== "kept" && triage[s.id]?.state !== "fixme" && !fs.existsSync(path.join(run.dir, "exploration", `${s.id}.json`)))
+      .map((s) => s.id);
+  }
+
+  /**
+   * 探索の順番（LLM なし）。親はこのとおりに探索担当を起動する。
+   *   - seed を作るシナリオ・同じ手順で始まるシナリオの元になるシナリオを先に
+   *   - リプレイが複数失敗しているときは、まず 1 件だけ直して replay をやり直す（同じ変更を 1 回だけ直す）
+   */
+  private renderOrder(run: Run, plan: Plan): string {
+    const need = this.needExploring(run);
+    if (!need.length) return `## 探索の順番\n探索が必要なシナリオはありません（${CLI} report ${run.id} へ）`;
+    const rp = readReplayState(run.dir);
+    const failed = rp.failed.filter((id) => need.includes(id));
+    const prompt = `プロンプトは「<SID>@${run.id} を探索してください。」だけ`;
+    if (failed.length >= 2 && rp.runs < 2)
+      return (
+        `## 探索の順番\n` +
+        `リプレイが失敗したシナリオが ${failed.length} 件あります（${failed.join(", ")}）。同じ画面の変更が原因かもしれないので、まず 1 件だけ直します。\n` +
+        `1. trailcache-explorer を ${failed[0]} だけ起動する（${prompt}）\n` +
+        `2. 終わったら ${CLI} replay ${run.id} をもう一度実行する（直した対象の置き換えが、ほかのシナリオに LLM なしで当たる）\n` +
+        `3. ${CLI} plan ${run.id} で残りの順番を見る`
+      );
+    const seeds = listSeeds();
+    // 前提の seed がすでにあるなら、作る役のシナリオを待たなくてよい
+    const waves = wavesOf(need, plan, (sid, dep) => plan.scenarios[sid]?.prefix?.donor === dep || !seedForScenario(plan, sid, seeds));
+    const why = (sid: string) => {
+      const sp = plan.scenarios[sid];
+      const notes = [
+        sp?.builder === sid && sp.preShared.length && !seedForScenario(plan, sid, seeds) ? `前提の seed を作る` : "",
+        failed.includes(sid) ? "リプレイの失敗箇所から" : "",
+      ].filter(Boolean);
+      return notes.length ? `${sid}（${notes.join("・")}）` : sid;
+    };
+    return (
+      `## 探索の順番（trailcache-explorer を段ごとに並列で起動。同時に最大3つ。${prompt}）\n` +
+      waves.map((w, i) => `${i + 1} 段目${i ? "（前の段が終わってから）" : ""}: ${w.map(why).join(", ")}`).join("\n") +
+      (waves.length > 1 ? `\n（後の段のシナリオは、前の段が作った seed・検証済みの操作を LLM なしで再生してから始まる）` : "")
+    );
+  }
+
+  /**
+   * 探索の前に LLM なしで済むことをまとめて行う: 仕分け（triage）→ リプレイ → テストユーザーごとのログインの seed → 画面マップ（crawl）。
+   * 機械で決められなかった所（推定でログインできない利用者・未分類のボタン）だけ探索担当に任せる案内を出し、
+   * 済んだらもう一度 prepare を実行すると続きから進む（runs/<RUN>/prepare.json に進み具合を残す）。
+   */
+  private async prepare(runId: string): Promise<CmdResult> {
+    const run = this.getRun(runId);
+    const plan = this.planOf(run);
+    const file = path.join(run.dir, "prepare.json");
+    const st = readJson<PrepareState>(file, { triage: false, replay: false, logins: {}, crawls: 0, mapPending: false });
+    const save = () => fs.writeFileSync(file, JSON.stringify(st, null, 2));
+    const out: string[] = [];
+    const at = (s: string) => this.stage.set(runId, s);
+    if (!st.triage) {
+      at("仕分け（既存のテストを実行）");
+      out.push(`## 仕分け（既存のテストを実行）`, (await this.triage(runId)).text);
+      st.triage = true;
+      save();
+    }
+    if (!st.replay) {
+      at("リプレイ");
+      out.push(``, `## リプレイ（過去に成功した操作の再生）`, (await this.replay(runId)).text);
+      st.replay = true;
+      save();
+    }
+    const need = this.needExploring(run);
+    if (!need.length) {
+      out.push(``, `探索が必要なシナリオはありません。次: ${CLI} report ${runId}（すべて仕分けで kept / fixme なら ${CLI} status ${runId} で結果報告へ）`);
+      return ok(out.join("\n"));
+    }
+    // ログインの seed: 探索が要るシナリオに出てくる利用者だけ。使える seed があれば再生して確かめるだけにする
+    const wanted = new Set(need.flatMap((sid) => [plan.scenarios[sid]?.preUser, ...(plan.scenarios[sid]?.logins.map((l) => l.user) ?? [])].filter(Boolean) as string[]));
+    const users = plan.users.filter((u) => wanted.has(u.name));
+    const waiting: string[] = [];
+    const lines: string[] = [];
+    at("ログインの seed");
+    for (const u of users) {
+      const sid = loginSid(u.name);
+      const task = run.loginTasks[sid];
+      if (task && (task.status === "pending" || task.status === "exploring")) {
+        waiting.push(sid);
+        lines.push(`- ${u.name}: 探索担当に任せ中（${sid}）`);
+        continue;
+      }
+      if (task?.status === "failed") {
+        lines.push(`- ${u.name}: seed なし（${task.note ?? "ログインできなかった"}）。探索担当がシナリオの中でログインする`);
+        continue;
+      }
+      const existing = seedOfUser(u);
+      if (existing && (st.logins[u.name] === "ok" || (await this.verifySeed(existing.name)).ok)) {
+        if (st.logins[u.name] !== "ok") lines.push(`- ${u.name}: seed '${existing.name}' を再生してログインできることを確認`);
+        st.logins[u.name] = "ok";
+        continue;
+      }
+      const r = await this.seedLogin({ name: u.name, user: u.user, password: u.password, covers: u.covers, run_id: runId });
+      if (seedOfUser(u) && !run.loginTasks[sid]) st.logins[u.name] = "ok";
+      else if (run.loginTasks[sid]?.status === "pending") waiting.push(sid);
+      lines.push(`- ${u.name}: ${r.text.split("\n")[0]}`);
+    }
+    save();
+    if (users.length) out.push(``, `## ログインの seed（${users.length} 人）`, ...(lines.length ? lines : [`（確認済み）`]));
+    if (waiting.length) {
+      out.push(
+        ``,
+        `→ 推定ではログインできない利用者がいます。trailcache-explorer を次のプロンプトで起動してください（1つのメッセージで並列に、同時に最大3つ）:`,
+        ...waiting.map((sid) => `  「${sid}@${runId} を探索してください。」`),
+        `  全員分が終わったら、もう一度 ${CLI} prepare ${runId} を実行する（続きから進む）`,
+      );
+      return ok(out.join("\n"));
+    }
+    // 画面マップ: 1 回目は必ず。未分類のボタンがあれば探索担当に分類させてから、もう 1 回だけ
+    if (st.crawls === 0 || (st.crawls === 1 && st.mapPending)) {
+      const seeds = [...new Set(plan.users.map((u) => seedOfUser(u)?.name).filter(Boolean) as string[])];
+      at(`画面マップ（crawl ${st.crawls + 1} 回目。利用者 ${seeds.length || 1} 人）`);
+      const r = await this.crawl({ run_id: runId, seeds: seeds.length ? seeds : undefined });
+      st.crawls++;
+      const pending = pendingButtons().length > 0;
+      st.mapPending = st.crawls === 1 && pending && !r.isError;
+      save();
+      out.push(``, `## 画面マップ（crawl ${st.crawls} 回目）`, r.text.split("\n").filter((l) => !l.startsWith("未分類のボタン")).join("\n"));
+      if (st.mapPending) {
+        out.push(
+          ``,
+          `→ 押してよいか機械で決められないボタンがあります。trailcache-explorer を「${MAP_SID}@${runId} を探索してください。」で1つ起動してください（分類だけ。ブラウザは使わない）。`,
+          `  終わったら、もう一度 ${CLI} prepare ${runId} を実行する（safe と分類したボタンを押して画面マップを広げる）`,
+        );
+        return ok(out.join("\n"));
+      }
+    }
+    out.push(``, this.renderOrder(run, plan));
+    return ok(out.join("\n"));
+  }
+
+  /**
+   * 画面マップを作る（LLM なし）。run_id を指定するとその run のイベントに記録し、ダッシュボードでクロールから探索まで続けて見られる。
+   * 指定しなければクロールだけの run（runs/<日時>-crawl）を作って記録する
+   */
+  private async crawl(args: { run_id?: string; seeds?: string[]; start?: string; max?: number; probe?: boolean; access?: boolean }): Promise<CmdResult> {
+    let events: EventLog;
+    let runId: string;
+    if (args.run_id) {
+      const run = this.getRun(args.run_id);
+      events = run.events;
+      runId = run.id;
+    } else {
+      runId = makeRunId("crawl");
+      events = new EventLog(path.join(config.runsDir, runId), true);
+      // シナリオの無い run として読めるようにする（MAP@<RUN> でボタンの分類を任せるため）
+      fs.writeFileSync(path.join(config.runsDir, runId, "scenarios.json"), "[]");
+      events.emit("run_start", { runId, phase: "crawl" });
+      events.emit("map_snapshot", mapSnapshot());
+    }
+    try {
+      const r = await crawl(await this.getBrowser(), { seeds: args.seeds, start: args.start, max: args.max, events, probe: args.probe, access: args.access });
+      // 押してよいか機械で決められなかったボタンは、探索担当（LLM）に分類を任せる。分類したら次の crawl で safe のものを押す
+      const pending = new Set(pendingButtons().map(([, b]) => sameButton(b.target))).size;
+      const next = pending
+        ? `\n未分類のボタン ${pending} 個 → 探索担当（LLM）に分類を任せます: trailcache-explorer を「${MAP_SID}@${runId} を探索してください。」で起動し、` +
+          `終わったらもう一度 crawl を実行してください（safe と分類したボタンを押してたどります）`
+        : "";
+      return ok(`${r.text}${next}
+dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runId)}&view=map`);
+    } finally {
+      if (!args.run_id) events.emit("run_end", { phase: "crawl" });
+    }
+  }
+
+  private report(runId: string): CmdResult {
+    const run = this.getRun(runId);
+    const reports = this.reportsOf(run);
+    const triage = readTriage(run.dir).results;
+    const settled = (id: string) => triage[id]?.state === "kept" || triage[id]?.state === "fixme";
+    const unexplored = run.scenarios.filter((s) => !reports.some((r) => r.scenario.id === s.id)).map((s) => s.id);
+    const kept = unexplored.filter(settled);
+    const missing = unexplored.filter((id) => !settled(id));
+    fs.writeFileSync(path.join(run.dir, "report.md"), renderMarkdown(run.id, reports, missing, kept));
+    run.events.emit("run_end", { phase: "explore", report: "report.md" });
+    const lines = reports.map((r) => {
+      const extra = [...r.assumptions.map((a) => `    前提: ${a}`), ...r.openQuestions.map((q) => `    ? ${q}`)].join("\n");
+      return `- ${r.scenario.id} ${r.scenario.title}: ${r.feasibility}${modeNote(r)} — ${r.summary}${extra ? "\n" + extra : ""}`;
+    });
+    return ok(
+      `report: ${rel(path.join(run.dir, "report.md"))}\ndashboard（承認・回答）: ${this.dashboardUrl}/?run=${encodeURIComponent(run.id)}\n${lines.join("\n")}` +
+        (kept.length ? `\n既存のテストをそのまま使う（仕分けで通過・fixme。探索もレビューも不要）: ${kept.join(", ")}` : "") +
+        (missing.length ? `\n未完了: ${missing.join(", ")}` : ""),
+    );
+  }
+
+  private status(runId: string): CmdResult {
+    const run = this.getRun(runId);
+    const review = readReview(run.dir);
+    const triage = readTriage(run.dir);
+    const lines = run.scenarios.map((s) => {
+      const exploring = this.live.has(`${run.id}/${s.id}`);
+      const file = path.join(run.dir, "exploration", `${s.id}.json`);
+      const rep = fs.existsSync(file) ? (JSON.parse(fs.readFileSync(file, "utf8")) as ExplorationReport) : undefined;
+      const feas = rep ? `${rep.feasibility}${rep.mode === "replay" ? "(replay)" : rep.replayed !== undefined ? `(replay ${rep.replayed}+agent ${rep.steps.length - rep.replayed})` : ""}` : exploring ? "exploring" : "pending";
+      const tri = triage.results[s.id];
+      return `${s.id}: explore=${feas} review=${review[s.id]?.decision ?? "-"} generate=${run.genStatus.get(s.id) ?? "-"}${tri ? ` triage=${tri.state}` : ""}`;
+    });
+    for (const [sid, t] of Object.entries(run.loginTasks))
+      lines.push(`${sid}: login-seed=${this.live.has(`${run.id}/${sid}`) ? "exploring" : t.status}（seed '${t.name}'${t.note ? `。${t.note}` : ""}）`);
+    return ok(lines.join("\n"));
+  }
+
+  // ---- 探索 ----------------------------------------------------------------------
+
+  /**
+   * 探索の開始。リプレイのキャッシュがあれば、まず LLM なしで再生する:
+   * - 全部通れば探索は完了（サブエージェントは finish 不要）
+   * - 途中で失敗したら、そこまでの記録とブラウザの状態を残したまま、失敗した操作からの続きをサブエージェントに任せる
+   * レビューで「再探索」と判断されたシナリオ、--no-replay 指定時は再生せず最初から探索する。
+   */
+  private async begin(runId: string, sid: string, noReplay = false): Promise<CmdResult> {
+    const run = this.getRun(runId);
+    const scenario = run.scenarios.find((s) => s.id === sid);
+    if (!scenario && run.loginTasks[sid]) return this.beginLogin(run, sid);
+    if (!scenario && sid === MAP_SID) return this.beginMap(run);
+    if (!scenario) return fail(`シナリオが見つかりません: ${sid}`);
+    const key = `${runId}/${sid}`;
+    const prev = this.live.get(key);
+    this.live.delete(key);
+    await prev?.session.stop(); // やり直し時は前のセッションを破棄
+    const browser = await this.getBrowser();
+    const newSession = async () => {
+      const s = new BrowserSession(browser, { runDir: run.dir, scenarioId: sid, events: run.events, baseURL: config.baseURL });
+      await s.start();
+      return s;
+    };
+    const started = Date.now();
+    let session = await newSession();
+    let handoffText = "";
+    const cache = noReplay || readReview(run.dir)[sid]?.decision === "reexplore" ? undefined : loadReplayCache(scenario);
+    if (cache) {
+      run.events.emit("scenario_start", { title: scenario.title, mode: "replay" }, sid);
+      let r: Awaited<ReturnType<typeof replayInSession>>;
+      try {
+        r = await replayInSession({ session, scenario, cache, runDir: run.dir, events: run.events, started, handoff: true });
+      } catch (err) {
+        await session.stop();
+        throw err;
+      }
+      if (r.ok) {
+        await session.stop();
+        if (readReview(run.dir)[sid]) writeReview(run.dir, sid, undefined);
+        return ok(
+          `探索は完了しました（finish 不要）。過去に成功した操作 ${r.report.steps.length} 件をリプレイで再生し、すべて通りました（LLM 不使用）。\n` +
+            `${sid}: ${r.report.feasibility} — ${r.report.summary}` +
+            (r.report.healed?.length ? `\n対象を置き換えた操作（LLM なし。最後まで通ったので採用）:\n${renderHealed(r.report.healed).join("\n")}` : ""),
+        );
+      }
+      if (r.handoff) handoffText = r.handoff.text;
+      else {
+        await session.stop();
+        session = await newSession();
+        run.events.emit("scenario_start", { title: scenario.title }, sid);
+      }
+    } else run.events.emit("scenario_start", { title: scenario.title }, sid);
+    // 同じ手順で始まるシナリオを先に探索してあれば、その手順までの検証済みの操作を LLM なしで再生してから渡す
+    let prefixText = "";
+    if (!handoffText && !noReplay && readReview(run.dir)[sid]?.decision !== "reexplore") {
+      const trail = findPrefixTrail(scenario);
+      if (trail) {
+        const r = await replayPrefix({ session, scenario, trail, runDir: run.dir, events: run.events }).catch((err) => {
+          run.events.emit("prefix_replay", { source: trail.source, steps: trail.steps, replayed: 0, ok: false, error: String(err instanceof Error ? err.message : err).slice(0, 300) }, sid);
+          return undefined;
+        });
+        if (r) prefixText = r.text;
+        else {
+          // seed の適用から失敗した: 状態が分からないので作り直す
+          await session.stop();
+          session = await newSession();
+        }
+      }
+    }
+    this.live.set(key, { session, scenario, started, toolCalls: 0 });
+    if (handoffText)
+      // 引き継ぎ: 失敗した操作を直すのに要るものだけ（短いルール・使うコマンド・シナリオ・引き継ぎ本文）でトークンを減らす
+      return ok(
+        `${HANDOFF_RULES}\n\n## コマンド（${sid}@${runId} を毎回指定）\n${referenceSection("引き継ぎ").replace(/^## 引き継ぎ\n+/, "")}\n\n` +
+          `${explorerBriefing({ runDir: run.dir, scenario, context: run.context, handoff: true })}\n\n## シナリオ\n${JSON.stringify(scenario)}\n\n${handoffText}`,
+      );
+    const commons = renderScenarioPlan(this.planOf(run), scenario, { prefixReplayed: !!prefixText });
+    return ok(
+      `${EXPLORER_RULES}\n\n## このモードのコマンド（${sid}@${runId} を毎回指定）\n${referenceSection("探索")}\n\n` +
+        `${explorerBriefing({ runDir: run.dir, scenario, context: run.context, commons })}\n\n## シナリオ\n${JSON.stringify(scenario, null, 2)}` +
+        (prefixText ? `\n\n${prefixText}` : ""),
+    );
+  }
+
+  // ---- ログインの seed（推定でできなければ探索担当に任せる） --------------------------------
+
+  /**
+   * まず LLM なしで推定してログインする。できなければ、run_id があればその run にログインの仕事（LOGIN-<name>）を登録し、
+   * 探索担当に任せる手順を返す（LLM は機械の手が止まった所だけで使う）
+   */
+  private async seedLogin(a: { name: string; user: string; password: string; path?: string; covers?: string; run_id?: string }): Promise<CmdResult> {
+    const covers = a.covers ?? `${a.name}でログイン済み`;
+    const run = a.run_id ? this.getRun(a.run_id) : undefined;
+    const sid = loginSid(a.name);
+    if (run && this.live.has(`${run.id}/${sid}`)) return fail(`${sid}@${run.id} は探索担当がログイン中です（終わるまで待ってください）`);
+    const r = await seedLogin(await this.getBrowser(), { name: a.name, user: a.user, password: a.password, path: a.path, covers });
+    if (r.ok && run && r.from && r.to) {
+      // ログインの画面と遷移は seed の保存で画面マップに入るが、イベントは run の外（.trailcache/seed-login）に出る。
+      // ダッシュボードの「画面遷移」でログイン画面に業務の分類（入口）が付くよう、run にも通知する（LLM 不使用なのでクロールとして）
+      const snap = mapSnapshot();
+      const diff = {
+        screens: snap.screens.filter((s) => s.pattern === r.from || s.pattern === r.to),
+        transitions: snap.transitions.filter((t) => t.from === r.from && t.to === r.to).map((t) => ({ ...t, change: "new" as const })),
+      };
+      emitMapUpdate(run.events, diff, { actor: `crawl:${a.name}`, by: "crawl", note: `seed '${a.name}' のログイン（LLM 不使用）` });
+    }
+    if (r.ok) {
+      if (run?.loginTasks[sid]) {
+        Object.assign(run.loginTasks[sid], { status: "done", note: "推定で作成" });
+        this.saveLoginTasks(run);
+      }
+      return ok(r.text);
+    }
+    if (!run) return fail(`${r.text}\n（--run <RUN> を付けると、探索担当（LLM）にログインを任せる仕事をその run に用意します）`);
+    if (run.scenarios.some((s) => s.id === sid)) return fail(`${r.text}\n（シナリオ ${sid} と名前が重なるので、探索担当に任せられません。別の seed 名にしてください）`);
+    run.loginTasks[sid] = { name: a.name, user: a.user, password: a.password, path: a.path, covers, reason: r.reason ?? r.text, status: "pending" };
+    this.saveLoginTasks(run);
+    return ok(
+      `${r.text}\n` +
+        `→ 探索担当（LLM）に任せます: trailcache-explorer サブエージェントを「${sid}@${run.id} を探索してください。」で起動してください。\n` +
+        `  探索担当がログインして seed '${a.name}' を保存し、finish でサーバーが新しいブラウザで再生して確かめます。できたら crawl --seed に ${a.name} を含めてください。`,
+    );
+  }
+
+  private async beginLogin(run: Run, sid: string): Promise<CmdResult> {
+    const t = run.loginTasks[sid];
+    const key = `${run.id}/${sid}`;
+    const prev = this.live.get(key);
+    this.live.delete(key);
+    await prev?.session.stop();
+    const session = new BrowserSession(await this.getBrowser(), { runDir: run.dir, scenarioId: sid, events: run.events, baseURL: config.baseURL });
+    await session.start();
+    const scenario: Scenario = {
+      id: sid,
+      title: `ログインの seed を作る（${t.name}）`,
+      preconditions: [],
+      steps: [`${t.user} でログインする`],
+      expected: [`ログイン済みの状態を seed '${t.name}' として保存する`],
+    };
+    // 前回の仕事で上書きした seed ではなく、最初にあったものを元に戻す対象にする
+    this.live.set(key, { session, scenario, started: Date.now(), toolCalls: 0, login: { prev: prev?.login ? prev.login.prev : getSeed(t.name) } });
+    t.status = "exploring";
+    this.saveLoginTasks(run);
+    run.events.emit("scenario_start", { title: scenario.title }, sid);
+    const ref = `${sid}@${run.id}`;
+    return ok(`${loginTaskRules({ ref, ...t })}\n\n## このモードのコマンド（${ref} を毎回指定）\n${referenceSection("探索")}`);
+  }
+
+  /** 探索担当がログインを終えた: save-seed した seed を新しいブラウザで再生して、本当にログインできるかを機械が確かめる */
+  private async finishLogin(run: Run, sid: string, l: Live, finish: FinishInput): Promise<CmdResult> {
+    const t = run.loginTasks[sid];
+    // この仕事で save-seed した seed か（use-seed で既存の seed を当てただけでは数えない）
+    const made = getSeed(t.name);
+    const saved = !!made && made.createdBy === `${path.basename(run.dir)}/${sid}` && Date.parse(made.createdAt) >= l.started;
+    // 保存し忘れ: セッションは残したまま、save-seed してから finish し直してもらう
+    if (!saved && finish.feasibility !== "blocked")
+      return fail(`seed '${t.name}' が保存されていません。ログインできたなら save-seed ${sid}@${run.id} ${t.name} --covers "${t.covers}" をしてから finish してください（できなければ feasibility を blocked に）`);
+    await l.session.stop();
+    this.live.delete(`${run.id}/${sid}`);
+    let result: CmdResult;
+    if (!saved) {
+      t.status = "failed";
+      t.note = `探索担当もログインできず: ${finish.summary}`;
+      result = ok(`記録しました: seed '${t.name}' は作れませんでした（${finish.summary}）。前提にこのログインが要るシナリオは、探索担当がシナリオの中でログインします`);
+    } else {
+      const v = await this.verifySeed(t.name);
+      if (v.ok) {
+        t.status = "done";
+        t.note = "探索担当が作成し、再生で確認";
+        result = ok(`seed '${t.name}' を作成しました（探索担当がログインし、新しいブラウザでの再生でもログインできることを確認）。次: crawl --run ${run.id} --seed ${t.name}`);
+      } else {
+        if (l.login?.prev) saveSeed(l.login.prev);
+        else deleteSeed(t.name);
+        t.status = "failed";
+        t.note = `再生で確かめるとログインできない: ${v.reason}`;
+        result = fail(
+          `seed '${t.name}' を新しいブラウザで再生しても、ログインできませんでした: ${v.reason}\n` +
+            `（seed は${l.login?.prev ? "前のものに戻しました" : "消しました"}。やり直すなら begin ${sid}@${run.id} から。ログイン後の画面になったことを check で確かめてから save-seed してください）`,
+        );
+      }
+    }
+    this.saveLoginTasks(run);
+    run.events.emit("scenario_end", { feasibility: t.status === "done" ? "feasible" : "blocked", summary: t.note }, sid);
+    return result;
+  }
+
+  /** seed を新しいブラウザコンテキストで再生し、ログイン画面（パスワード欄のある画面）のままでないことを確かめる */
+  private async verifySeed(name: string): Promise<{ ok: boolean; reason?: string }> {
+    const dir = path.resolve(".trailcache", "seed-verify");
+    const s = new BrowserSession(await this.getBrowser(), { runDir: dir, scenarioId: `verify-${name}`, events: new EventLog(dir, true), baseURL: config.baseURL });
+    await s.start();
+    try {
+      const r = await s.execute("use-seed", { name, intent: "保存した seed でログインできるか確かめる" });
+      if (!r.ok) return { ok: false, reason: r.text.split("\n")[0] };
+      if (await isLoginPage(s.page)) return { ok: false, reason: `再生後の画面 ${new URL(s.page.url()).pathname} にパスワード欄がある（ログイン画面のまま）` };
+      // 確認コードを打った記録は、次の再生では通らない（コードが毎回変わる）。その手前の入力画面で止まる seed も同じ
+      const extra = await extraAuthStep(s.page);
+      if (extra) return { ok: false, reason: `再生後の画面 ${new URL(s.page.url()).pathname} が二段階認証の入力（${extra}）。確認コードは毎回変わるので seed にできない` };
+      return { ok: true };
+    } finally {
+      await s.stop();
+    }
+  }
+
+  // ---- ボタンの分類（crawl が押してよいか決められなかったもの） ------------------------------
+
+  /** 未分類のボタンを画面ごとに並べて、分類のルールと一緒に渡す。id → ボタンの対応は runs/<RUN>/map-task.json に残す */
+  private beginMap(run: Run): CmdResult {
+    // 同じロール・名前のボタン（共通ヘッダーの「通知」など）は1つにまとめて1回だけ分類させる
+    const groups = new Map<string, { keys: string[]; b: ButtonEntry; screens: string[] }>();
+    for (const [key, b] of pendingButtons()) {
+      const g = groups.get(sameButton(b.target));
+      if (g) {
+        g.keys.push(key);
+        g.screens.push(b.pattern);
+      } else groups.set(sameButton(b.target), { keys: [key], b, screens: [b.pattern] });
+    }
+    const all = [...groups.values()];
+    const pending = all.slice(0, MAX_CLASSIFY);
+    if (!pending.length) return ok("分類するボタンはありません（finish 不要）。最終返答は「MAP: 分類 0 個」の1行");
+    const items = pending.map((g, i) => ({ id: `b${i + 1}`, keys: g.keys }));
+    fs.writeFileSync(path.join(run.dir, "map-task.json"), JSON.stringify({ items }, null, 2));
+    const byScreen = new Map<string, { g: (typeof pending)[number]; id: string }[]>();
+    pending.forEach((g, i) => byScreen.set(g.b.pattern, [...(byScreen.get(g.b.pattern) ?? []), { g, id: items[i].id }]));
+    const listing = [...byScreen.entries()]
+      .map(([pattern, list]) => {
+        const { b } = list[0].g;
+        const hints = [b.headings.length ? `見出し: ${b.headings.join(" / ")}` : "", b.inputs.length ? `入力欄: ${b.inputs.join(", ")}` : ""].filter(Boolean).join(" ／ ");
+        return [
+          `### ${pattern}（${b.title || "タイトルなし"}）`,
+          ...(hints ? [hints] : []),
+          ...list.map(({ g, id }) => {
+            const where = g.b.target.within ? `${g.b.target.within.value} "${g.b.target.within.name ?? ""}" の中` : "";
+            const others = g.screens.slice(1);
+            const extra = [where, g.b.repeat ? `同じものが ${g.b.repeat} 個` : "", others.length ? `ほかに ${others.slice(0, 4).join(", ")}${others.length > 4 ? ` ほか ${others.length - 4} 画面` : ""} にもある` : ""]
+              .filter(Boolean)
+              .join("。");
+            return `- ${id}: ${g.b.target.value} "${g.b.target.name}"${extra ? `（${extra}）` : ""}`;
+          }),
+        ].join("\n");
+      })
+      .join("\n\n");
+    const rest = all.length - pending.length;
+    return ok(mapTaskRules(`${MAP_SID}@${run.id}`, listing + (rest > 0 ? `\n\n（ほかに ${rest} 個あります。次の crawl の後に分類します）` : ""), pending.length));
+  }
+
+  private classify(runId: string, sid: string, items: { id: string; verdict: Verdict; reason: string }[]): CmdResult {
+    const run = this.getRun(runId);
+    if (sid !== MAP_SID) return fail(`classify は ${MAP_SID}@<RUN> で使います（ボタンの分類の仕事）`);
+    const task = readJson<{ items: { id: string; keys: string[] }[] }>(path.join(run.dir, "map-task.json"), { items: [] });
+    const keyOf = new Map(task.items.map((x) => [x.id, x.keys]));
+    const unknown = items.filter((x) => !keyOf.has(x.id)).map((x) => x.id);
+    if (unknown.length) return fail(`一覧に無い id: ${unknown.join(", ")}（begin ${MAP_SID}@${run.id} の一覧の id を使ってください）`);
+    recordJudgments(items.flatMap((x) => keyOf.get(x.id)!.map((key) => ({ key, verdict: x.verdict, reason: x.reason }))));
+    const count = (v: Verdict) => items.filter((x) => x.verdict === v).length;
+    const left = task.items.filter((x) => !items.some((y) => y.id === x.id)).map((x) => x.id);
+    return ok(
+      `分類を記録しました: ${items.length} 個（safe ${count("safe")}・side_effect ${count("side_effect")}・needs_input ${count("needs_input")}・unknown ${count("unknown")}）` +
+        (left.length ? `\n未分類のまま: ${left.join(", ")}` : "") +
+        `\n次の crawl で、safe のボタンを押して画面マップを広げます`,
+    );
+  }
+
+  private saveLoginTasks(run: Run): void {
+    fs.writeFileSync(path.join(run.dir, "login-tasks.json"), JSON.stringify(run.loginTasks, null, 2));
+  }
+
+  private async browserTool(name: string, args: Record<string, unknown>): Promise<CmdResult> {
+    const { run_id, scenario_id, ...input } = args as { run_id: string; scenario_id: string } & Record<string, unknown>;
+    const run = this.getRun(run_id);
+    const l = this.getLive(run_id, scenario_id);
+    l.toolCalls++;
+    const out = await executeLogged(l.session, run.events, scenario_id, name, input);
+    return { text: out.text, isError: !out.ok };
+  }
+
+  private async finish(a: Record<string, any>): Promise<CmdResult> {
+    const { run_id, scenario_id, ...finish } = a as { run_id: string; scenario_id: string } & FinishInput;
+    const run = this.getRun(run_id);
+    const l = this.getLive(run_id, scenario_id);
+    if (l.login) return this.finishLogin(run, scenario_id, l, finish);
+    // 「実現可能」と言うには、全手順の操作と全期待結果の検証が記録されている必要がある（機械で確かめる）
+    const { unverified } = completeFinish(l.scenario, l.session.steps, finish);
+    if (unverified.length && (finish.feasibility === "feasible" || finish.feasibility === "feasible_with_assumptions"))
+      return fail(
+        `finish を受け付けませんでした（探索は続いています）: ${finish.feasibility} ですが、記録が無いものがあります: ${unverified.join("、")}\n` +
+          `- 検証できるなら check（--expected K）や act（--step N）で記録してから、もう一度 finish する\n` +
+          `- 操作が要らない手順・別の検証で確かめた期待結果なら、理由を付けて明示する: --step-result "N:ok:理由" / --expected-result "K:ok:理由"\n` +
+          `- 実行・検証できないなら、--step-result "N:blocked:理由" / --expected-result "K:not_checked:理由" を付け、feasibility を blocked か ambiguous にする`,
+      );
+    await l.session.stop();
+    this.live.delete(`${run_id}/${scenario_id}`);
+    const report = buildReport({
+      scenario: l.scenario,
+      finish,
+      session: l.session,
+      runDir: run.dir,
+      mode: "agent",
+      // トークン数はエージェント側の会話なのでサーバーからは見えない。代わりにコマンド実行回数を turns に入れる
+      stats: { turns: l.toolCalls, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, durationMs: Date.now() - l.started },
+    });
+    persistExploration(run.dir, report, l.session);
+    // 探索し直したので、前回の結果へのレビューは無効（コメントは begin で反映済み）
+    if (readReview(run.dir)[scenario_id]) writeReview(run.dir, scenario_id, undefined);
+    run.events.emit("scenario_end", { feasibility: report.feasibility, summary: report.summary, report }, scenario_id);
+    return ok(
+      `saved: ${scenario_id} → ${report.feasibility}（記録された操作・検証 ${report.steps.length} 件${report.replayed !== undefined ? `、うちリプレイ ${report.replayed} 件` : ""}${report.seed ? `、seed: ${report.seed}` : ""}）`,
+    );
+  }
+
+  /** 過去の検証済み操作を LLM なしで再生する。成功したシナリオは探索済みになり、サブエージェントは不要 */
+  private async replay(runId: string, only?: string[]): Promise<CmdResult> {
+    const run = this.getRun(runId);
+    const targets = run.scenarios.filter((s) => !only?.length || only.includes(s.id));
+    const browser = await this.getBrowser();
+    const lines: string[] = [];
+    const need: string[] = [];
+    const triage = readTriage(run.dir).results;
+    for (const s of targets) {
+      const tri = triage[s.id]?.state;
+      // 仕分けで「既存のテストをそのまま使う」と決まったものは再生しない（テストが通ることのほうが強い確認）
+      if ((tri === "kept" || tri === "fixme") && !only?.includes(s.id)) {
+        lines.push(`${s.id}: ${tri}（仕分け済み。既存のテストをそのまま使う）`);
+        continue;
+      }
+      // この run で探索済みのものは再生し直さない（ほかのシナリオを直した後に replay をもう一度実行するとき）
+      if (!only?.includes(s.id) && fs.existsSync(path.join(run.dir, "exploration", `${s.id}.json`))) {
+        lines.push(`${s.id}: explored（この run で探索済み）`);
+        continue;
+      }
+      const cache = loadReplayCache(s);
+      if (!cache) {
+        lines.push(`${s.id}: no-cache（探索が必要）`);
+        need.push(s.id);
+        continue;
+      }
+      if (this.live.has(`${run.id}/${s.id}`)) {
+        lines.push(`${s.id}: skip（探索中）`);
+        continue;
+      }
+      const r = await runReplay({ browser, scenario: s, cache, runDir: run.dir, events: run.events });
+      if (r.ok) {
+        if (readReview(run.dir)[s.id]) writeReview(run.dir, s.id, undefined);
+        const healed = r.report.healed ?? [];
+        lines.push(
+          `${s.id}: replayed → ${r.report.feasibility}（${r.report.steps.length} 件を再生。LLM 不使用${healed.length ? `。対象を置き換えた操作 ${healed.length} 件` : ""}）` +
+            (healed.length ? `\n${renderHealed(healed).map((l) => `    ${l}`).join("\n")}` : ""),
+        );
+      } else {
+        lines.push(`${s.id}: replay-failed — ${r.reason}（探索が必要。begin が失敗した操作の手前まで再生して引き継ぐ）`);
+        need.push(s.id);
+      }
+    }
+    const failedNow = lines.filter((l) => l.includes(": replay-failed")).map((l) => l.split(":")[0]);
+    const prevState = readReplayState(run.dir);
+    if (!only?.length) fs.writeFileSync(path.join(run.dir, "replay.json"), JSON.stringify({ runs: prevState.runs + 1, failed: failedNow }, null, 2));
+    return ok(`${lines.join("\n")}\n探索が必要: ${need.length ? need.join(", ") : "なし"}`);
+  }
+
+  /** 画面マップから Page Object を作り直す。rename なら今の命名規則で名前を付け直し、生成テストの参照も書き換える */
+  private pom(rename = false): CmdResult {
+    const model = buildPom(undefined, { persist: true, rename });
+    const files = writePom(model);
+    const rewritten = rename ? rewriteRenamedMembers(model.renamed) : [];
+    const renameNote = rename
+      ? `\n名前の付け直し: ${model.renamed.length ? model.renamed.map((r) => `${r.className}.${r.from} → ${r.to}`).join(", ") : "なし"}` +
+        (rewritten.length ? `\n参照を書き換えたテスト: ${rewritten.map(rel).join(", ")}` : "")
+      : "";
+    return ok(
+      `Page Object ${model.classes.size} クラス → ${rel(config.pagesDir)}\n` +
+        [...model.classes.values()].map((c) => `- ${c.className} (${c.pattern}): ${c.members.map((m) => m.name + (m.param ? `(${m.param})` : "")).join(", ")}`).join("\n") +
+        (files.length ? "" : "\n（検証済みの要素がありません。先に探索してください）") +
+        renameNote,
+    );
+  }
+
+  /** レビューの記録（CLI / ダッシュボード）。scenario_id なしなら一覧を表示 */
+  review(a: { run_id: string; scenario_id?: string; decision?: Decision; notes?: string; answers?: string[]; by: "dashboard" | "cli" }): CmdResult {
+    const run = this.getRun(a.run_id);
+    if (a.scenario_id) {
+      if (!run.scenarios.some((s) => s.id === a.scenario_id)) return fail(`シナリオが見つかりません: ${a.scenario_id}`);
+      if (!a.decision) return fail(`decision を指定してください: ${DECISIONS.join(" | ")}`);
+      const entry: ReviewEntry = { decision: a.decision, answers: a.answers ?? [], comment: a.notes ?? "", at: new Date().toISOString(), by: a.by };
+      writeReview(run.dir, a.scenario_id, entry);
+      run.events.emit("review", { ...entry }, a.scenario_id);
+      return ok(`recorded: ${a.scenario_id} ${a.decision}`);
+    }
+    const all = readReview(run.dir);
+    const reports = this.reportsOf(run);
+    const lines = run.scenarios.map((s) => {
+      const r = all[s.id];
+      const rep = reports.find((x) => x.scenario.id === s.id);
+      if (!r) return `- ${s.id}: 未レビュー${rep ? `（${rep.feasibility}）` : "（未探索）"}`;
+      const qa = r.answers.map((ans, i) => (ans ? `\n    回答${i + 1}: ${rep?.openQuestions[i] ?? ""} → ${ans}` : "")).join("");
+      return `- ${s.id}: ${DECISION_LABEL[r.decision]}（${r.decision}, ${r.by}）${r.comment ? `\n    コメント: ${r.comment}` : ""}${qa}`;
+    });
+    return ok(lines.join("\n"));
+  }
+
+  // ---- 生成 ----------------------------------------------------------------------
+
+  private genInput(runId: string, sid: string, full = false): CmdResult {
+    const run = this.getRun(runId);
+    const report = this.readReport(run, sid);
+    const blocked = generationBlockedReason(run.dir, sid);
+    if (blocked) return fail(blocked);
+    this.markGenerateStarted(run, sid);
+    if (!full) {
+      const repair = this.repairInput(run, report);
+      if (repair) return ok(repair);
+    }
+    const review = readReview(run.dir)[sid];
+    const answers = review?.answers
+      .map((a, i) => (a ? `- ${report.openQuestions[i] ?? `確認事項${i + 1}`} → ${a}` : ""))
+      .filter(Boolean);
+    const reviewMd =
+      review && (review.comment || answers?.length) ? `\n\n## レビューでの回答・コメント（テストに反映すること）\n${[review.comment && `- ${review.comment}`, ...(answers ?? [])].filter(Boolean).join("\n")}` : "";
+    const { draft, pomNote } = this.draftWithPom(run, report);
+    const suiteFail = readSuite(run.dir).results[sid];
+    const draftFail = this.draftFailures.get(`${runId}/${sid}`);
+    const existing = path.join(config.testsDir, `${sid}.spec.ts`);
+    const suiteMd =
+      suiteFail?.status === "failed"
+        ? `\n\n## 通し実行での失敗（このテストを直す）\n` +
+          `全シナリオのテストを順に実行（test-all）したところ、このテストが失敗しました。単体では通っていたなら、前に実行されたテストが変えたデータ・状態の影響です。\n` +
+          `- 失敗: ${suiteFail.error ?? ""}\n` +
+          `- 既存のテスト ${testFileRel(sid)} を Read して Edit で直す（書き直さない）。test を実行すると、前に実行されるテストと続けて実行して確かめる\n` +
+          `- 直し方の例: 仕様の共通事項にあるデータの初期化を test.beforeEach で呼ぶ / 実行のたびに変わる値（申請番号など）を画面から読み取る\n` +
+          (fs.existsSync(existing) ? "" : `- （テストファイルが見つからない。新しく書く）\n`)
+        : "";
+    // ドラフトをそのまま実行して落ちた（auto-gen）: ドラフトは保存済みなので、書き直さずに落ちた所だけ直す
+    if (draftFail && !suiteMd && fs.existsSync(existing))
+      return ok(
+        `${GENERATOR_RULES}\n\n## このモードの進め方（ドラフトの修復。テストを書き直さない）\n` +
+          `- ${testFileRel(sid)} に、検証済みの操作を並べたドラフトが保存済み。LLM なしで実行したところ失敗した（下の出力）\n` +
+          `- そのファイルを Read し、失敗の原因になっている箇所だけ Edit で直して、\`${CLI} test ${sid}@${runId}\` で実行する（修正は最大2回）\n` +
+          `- よくある原因: 実行のたびに変わる値（申請番号など）を書き写している → 画面から読み取って変数にする / 待ちが足りない → expect で待つ / データが前の実行の影響を受けている → 仕様の共通事項の初期化を test.beforeEach で呼ぶ\n` +
+          `- ロケーターとアサーションは検証済みのもの。発明しない・弱めない\n\n` +
+          (run.context.trim() ? `## 仕様の共通事項（テスト環境・データの初期化・テストユーザーなど）\n${run.context.trim()}\n\n` : "") +
+          `## シナリオ\n${JSON.stringify(report.scenario)}\n\n## 探索の結果: ${report.feasibility} — ${report.summary}${reviewMd}\n\n` +
+          `## ドラフトの実行結果（失敗）\n${draftFail.output.slice(-3000)}` +
+          (draftFail.errorContext ? `\n\n## 失敗時点のページ（error-context）\n${draftFail.errorContext.slice(0, 3000)}` : ""),
+      );
+    return ok(
+      `${GENERATOR_RULES}\n\n## このモードの進め方\n` +
+        `- テストは Write で ${testFileRel(sid)} に書き、\`${CLI} test ${sid}@${runId}\` で実行する\n` +
+        `- 失敗したら出力を読み、Edit で必要な箇所だけ直して再実行する（修正は最大2回）。失敗時点のページ（error-context）は出力に含まれる\n` +
+        `${referenceSection("生成")}\n\n` +
+        (run.context.trim() ? `## 仕様の共通事項（テスト環境・データの初期化・テストユーザーなど）\n${run.context.trim()}\n\n` : "") +
+        `## 探索レポート\n${JSON.stringify(reportForLLM(report), null, 2)}${reviewMd}\n\n` +
+        `## 決定的ドラフト（検証済みコードを並べたもの）${pomNote}\n\`\`\`ts\n${draft}\`\`\`${suiteMd}`,
+    );
+  }
+
+  /** 画面マップから Page Object を作り直し、それを使ったドラフトを返す（TRAILCACHE_POM=0 なら素のドラフト） */
+  private draftWithPom(run: Run, report: ExplorationReport): { draft: string; pomNote: string } {
+    const reset = this.planOf(run).reset;
+    if (!config.pom) return { draft: draftTest(report, { reset }), pomNote: "" };
+    const model = buildPom();
+    writePom(model);
+    const draft = draftTest(report, { pom: model, reset });
+    const used = [...model.classes.values()].filter((c) => draft.includes(`new ${c.className}(page)`));
+    const pomNote = used.length
+      ? `\nPage Object（${rel(config.pagesDir)}。自動生成・編集禁止。中身を見るときはこのファイルを Read）:\n` +
+        used.map((c) => `- ${c.className}（${rel(c.file)}）{${c.members.map((m) => m.name + (m.param ? "()" : "")).join(", ")}}`).join("\n")
+      : "";
+    return { draft, pomNote };
+  }
+
+  private async test(runId: string, sid: string, fileArg?: string): Promise<CmdResult> {
+    const run = this.getRun(runId);
+    const file = fileArg ? path.resolve(fileArg) : path.join(config.testsDir, `${sid}.spec.ts`);
+    if (!fs.existsSync(file)) return fail(`テストファイルがありません: ${rel(file)}（先に Write で作成してください）`);
+    this.markGenerateStarted(run, sid);
+    const key = `${runId}/${sid}`;
+    const attempt = (this.genAttempts.get(key) ?? 0) + 1;
+    this.genAttempts.set(key, attempt);
+    await this.ensureAppRunning(); // 対象アプリに接続できるか先に確かめる（Playwright の失敗より分かりやすい）
+    run.events.emit("gen_code", { attempt, notes: "", code: fs.readFileSync(file, "utf8") }, sid);
+    // 通し実行で失敗したテストは、前に実行されるテストと続けて実行して確かめる（単体では干渉が再現しない）
+    const suite = readSuite(run.dir);
+    const res: { passed: boolean; output: string; errorContext?: string; note?: string } =
+      suite.results[sid]?.status === "failed" && !fileArg ? await this.runAfterPredecessors(run, sid, file) : await runPlaywright(file, sid);
+    run.events.emit("gen_attempt", { attempt, passed: res.passed, output: res.output.slice(-3000), source: "agent" }, sid);
+    if (res.passed) {
+      run.genStatus.set(sid, "passed");
+      const scenario = run.scenarios.find((s) => s.id === sid);
+      if (scenario && !fileArg) recordTest(scenario, "passed");
+      if (suite.results[sid]) {
+        suite.results[sid] = { status: "passed" };
+        writeSuite(run.dir, suite);
+      }
+      run.events.emit("gen_end", { file: rel(file), status: "passed", attempts: attempt }, sid);
+      return ok(`PASSED (attempt ${attempt})${res.note ?? ""}\n${res.output.trim().split("\n").slice(-2).join("\n")}`);
+    }
+    run.genStatus.set(sid, `failing(${attempt})`);
+    return fail(
+      `FAILED (attempt ${attempt})${res.note ?? ""}\n## 出力\n${res.output.slice(-4000)}` +
+        (res.errorContext ? `\n## 失敗時点のページ（error-context）\n${res.errorContext.slice(0, 4000)}` : ""),
+    );
+  }
+
+  /** sid のテストを、通し実行で前に来るテストと続けて実行する。合否は sid のテストだけで決める */
+  private async runAfterPredecessors(run: Run, sid: string, file: string): Promise<{ passed: boolean; output: string; errorContext?: string; note: string }> {
+    const files = this.suiteFiles(run);
+    const idx = files.findIndex((f) => path.resolve(f) === path.resolve(file));
+    const list = idx >= 0 ? files.slice(0, idx + 1) : [...files, file];
+    const r = await runPlaywrightSuite(list, `gen-${sid}-suite`);
+    const mine = r.results.get(path.resolve(file));
+    const before = list.length - 1;
+    return {
+      passed: mine?.status === "passed",
+      output: mine?.status === "passed" ? r.output : `${mine?.error ?? ""}\n\n${r.output}`,
+      errorContext: r.errorContexts.get(path.resolve(file)),
+      note: `\n（通し実行モード: 前に実行される ${before} 件のテストに続けて実行。結果はこのテストだけで判定）`,
+    };
+  }
+
+  /** run のシナリオ順に、存在するテストファイル */
+  private suiteFiles(run: Run): string[] {
+    return run.scenarios.map((s) => path.join(config.testsDir, `${s.id}.spec.ts`)).filter((f) => fs.existsSync(f));
+  }
+
+  /**
+   * 全シナリオのテストを1ワーカーで順に実行する（通し実行）。単体では通るのに、前のテストの影響で落ちるテストを見つける。
+   * 結果は runs/<RUN>/suite.json に保存し、失敗したシナリオの gen-input / test は通し実行の失敗を直すモードになる。
+   */
+  private async testAll(runId: string): Promise<CmdResult> {
+    const run = this.getRun(runId);
+    const files = this.suiteFiles(run);
+    if (!files.length) return fail("テストファイルがありません（先に生成してください）");
+    await this.ensureAppRunning();
+    const r = await runPlaywrightSuite(files, `suite-${run.id}`);
+    const suite: SuiteRecord = { at: new Date().toISOString(), results: {} };
+    for (const s of run.scenarios) {
+      const res = r.results.get(path.resolve(path.join(config.testsDir, `${s.id}.spec.ts`)));
+      if (res) suite.results[s.id] = res;
+    }
+    writeSuite(run.dir, suite);
+    const entries = Object.entries(suite.results);
+    const failed = entries.filter(([, v]) => v.status === "failed");
+    run.events.emit("suite", { results: suite.results }, undefined);
+    const count = (st: string) => entries.filter(([, v]) => v.status === st).length;
+    return {
+      isError: failed.length > 0,
+      text:
+        `通し実行（1ワーカーで順に ${files.length} ファイル）: passed ${count("passed")} / failed ${failed.length} / fixme ${count("fixme")}\n` +
+        entries.map(([id, v]) => `- ${id}: ${v.status}${v.error ? ` — ${v.error.slice(0, 300)}` : ""}`).join("\n") +
+        (failed.length
+          ? `\n\n失敗したシナリオは trailcache-generator を「<SID>@${run.id} の通し実行での失敗を直してください。」で起動する（同時に最大3つ）。` +
+            `gen-input に失敗の内容が出て、test は前のテストと続けて実行して確かめる。直したら test-all をもう一度実行する（直すのは1回まで）`
+          : ""),
+    };
+  }
+
+  // ---- 追従（既存のテストを先に実行し、落ちたものだけ直す） -------------------------------
+
+  /**
+   * 既存のテストの仕分け（LLM なし）。仕様が前回と同じシナリオのテストを1ワーカーで順に実行し、シナリオごとに次を決める:
+   *   kept    … テストが通った。探索も生成もしない
+   *   fixme   … 前回 blocked で test.fixme のまま。探索も生成もしない（アプリが変わって実現できそうなら begin で探索し直す）
+   *   broken  … テストが落ちた。replay / begin で失敗した操作だけ直し、patch で差分だけテストに当てる
+   *   changed … 仕様が前回と違う（または前回の記録が無い）。通常どおり探索・生成
+   *   new     … テストが無い。通常どおり探索・生成
+   * 結果は runs/<RUN>/triage.json。
+   */
+  private async triage(runId: string): Promise<CmdResult> {
+    const run = this.getRun(runId);
+    const index = readTestIndex();
+    const record: TriageRecord = { at: new Date().toISOString(), results: {} };
+    const fileOf = (sid: string) => path.join(config.testsDir, `${sid}.spec.ts`);
+    const unchanged: Scenario[] = [];
+    for (const s of run.scenarios) {
+      if (!fs.existsSync(fileOf(s.id))) record.results[s.id] = { state: "new" };
+      // 台帳に無いテスト（以前の版で作ったもの）は、同じ内容のシナリオのリプレイ用キャッシュがあれば「仕様は同じ」とみなす
+      else if (index[s.id] ? index[s.id].key === scenarioKey(s) : !!loadReplayCache(s)) unchanged.push(s);
+      else record.results[s.id] = { state: "changed" };
+    }
+    if (unchanged.length) {
+      await this.ensureAppRunning();
+      // 画面が変わって見つからない要素を、テスト全体の制限時間（30 秒）まで待たない。落ちたものはリプレイで確かめ直すので、短くてよい
+      const r = await runPlaywrightSuite(unchanged.map((s) => fileOf(s.id)), `triage-${run.id}`, { actionTimeoutMs: config.triageActionTimeoutMs });
+      for (const s of unchanged) {
+        const res = r.results.get(path.resolve(fileOf(s.id)));
+        if (res?.status === "passed") {
+          record.results[s.id] = { state: "kept" };
+          recordTest(s, "passed");
+          run.genStatus.set(s.id, "passed(kept)");
+          run.events.emit("gen_end", { file: testFileRel(s.id), status: "passed", attempts: 0, kept: true }, s.id);
+        } else if (res?.status === "fixme") {
+          record.results[s.id] = { state: "fixme" };
+          run.genStatus.set(s.id, "fixme(kept)");
+          run.events.emit("gen_end", { file: testFileRel(s.id), status: "fixme", attempts: 0, kept: true }, s.id);
+        } else record.results[s.id] = { state: "broken", error: res?.error ?? "テストが実行されませんでした" };
+      }
+    }
+    fs.writeFileSync(path.join(run.dir, "triage.json"), JSON.stringify(record, null, 2));
+    run.events.emit("triage", { results: record.results }, undefined);
+    const ids = (st: TriageState) => run.scenarios.filter((s) => record.results[s.id]?.state === st).map((s) => s.id);
+    const note: Record<TriageState, string> = {
+      kept: "テストが通過。探索・生成とも不要",
+      fixme: "前回 blocked の test.fixme のまま。探索・生成とも不要",
+      broken: "テストが失敗。失敗した操作だけ直して patch",
+      changed: "仕様が前回と違うか、前回の記録が無い。通常どおり探索・生成",
+      new: "テストなし。通常どおり探索・生成",
+    };
+    const need = [...ids("broken"), ...ids("changed"), ...ids("new")];
+    return ok(
+      `既存のテストの仕分け（${unchanged.length} ファイルを1ワーカーで順に実行。LLM 不使用）: ` +
+        TRIAGE_STATES.map((st) => `${st} ${ids(st).length}`).join(" / ") +
+        "\n" +
+        run.scenarios
+          .map((s) => {
+            const t = record.results[s.id];
+            return `- ${s.id}: ${t.state}（${note[t.state]}）${t.error ? ` — ${t.error.slice(0, 300)}` : ""}`;
+          })
+          .join("\n") +
+        `\n探索が必要: ${need.length ? need.join(", ") : "なし"}` +
+        (ids("broken").length ? `\npatch で直す（探索の後。生成担当は patch ができなかったものだけ）: ${ids("broken").join(", ")}` : ""),
+    );
+  }
+
+  /** 変更前（この run で探索し直す前）と変更後の操作を、テストに書かれている形のコードにする */
+  private stepDiff(run: Run, report: ExplorationReport, source: string): { before: StepCode[]; after: StepCode[]; seedChanged: boolean } | undefined {
+    const prev = loadPrevious(run.dir, report.scenario.id);
+    if (!prev?.steps) return undefined;
+    const pom = config.pom ? buildPom() : undefined;
+    if (pom) writePom(pom);
+    return { before: stepCodes(prev.steps, pom, source), after: stepCodes(report.steps, pom, source), seedChanged: prev.seed !== report.seed };
+  }
+
+  /**
+   * 探索し直して変わった操作だけを、既存のテストに当てて実行する（LLM なし）。通ればそのシナリオの生成は終わり。
+   * 当てられない・当てても落ちるときは、生成担当に差分で直させる（gen-input が修復用の短い入力になる）。
+   */
+  private async patch(runId: string, sid: string): Promise<CmdResult> {
+    const run = this.getRun(runId);
+    const report = this.readReport(run, sid);
+    const blocked = generationBlockedReason(run.dir, sid);
+    if (blocked) return fail(blocked);
+    const toGenerator = `trailcache-generator を「${sid}@${runId} のテストを生成してください。」で起動してください`;
+    if (report.feasibility === "blocked") return fail(`${sid} は blocked です。patch は使えません（レビューの後、draft で test.fixme にする）`);
+    const file = path.join(config.testsDir, `${sid}.spec.ts`);
+    if (!fs.existsSync(file)) return fail(`既存のテストがありません: ${rel(file)}。${toGenerator}`);
+    const source = fs.readFileSync(file, "utf8");
+    const d = this.stepDiff(run, report, source);
+    this.markGenerateStarted(run, sid);
+    let hunks = 0;
+    if (d?.seedChanged) return fail(`前提の seed が前回と違うため、差分を当てられません。${toGenerator}（gen-input に差分が出る）`);
+    if (d) {
+      const p = patchTest(source, d.before, d.after);
+      if (!p.ok) return fail(`差分を当てられません: ${p.reason}\n${toGenerator}（gen-input に差分が出る。テストは書き換えていない）`);
+      hunks = p.applied;
+      if (hunks) fs.writeFileSync(file, p.source);
+    }
+    // 操作が前回と同じ（d が無い・差分 0 件）でも実行して確かめる。通れば、仕分けの失敗は一時的なものだった
+    await this.ensureAppRunning();
+    const key = `${runId}/${sid}`;
+    const attempt = (this.genAttempts.get(key) ?? 0) + 1;
+    this.genAttempts.set(key, attempt);
+    if (hunks) run.events.emit("gen_code", { attempt, notes: `patch: ${hunks} か所（LLM 不使用）`, code: fs.readFileSync(file, "utf8") }, sid);
+    const res = await runPlaywright(file, sid);
+    run.events.emit("gen_attempt", { attempt, passed: res.passed, output: res.output.slice(-3000), source: "patch" }, sid);
+    const changes = d && hunks ? `\n${renderHunks(diffOf(d), d.before, d.after)}` : "";
+    if (res.passed) {
+      run.genStatus.set(sid, "passed(patch)");
+      recordTest(report.scenario, "passed");
+      run.events.emit("gen_end", { file: rel(file), status: "passed", attempts: attempt }, sid);
+      return ok(`PATCHED PASSED: ${rel(file)}（${hunks} か所を書き換え。LLM 不使用。生成担当は不要）${changes}`);
+    }
+    run.genStatus.set(sid, `failing(${attempt})`);
+    return fail(
+      `PATCHED FAILED: ${rel(file)}（${hunks ? `${hunks} か所を書き換えたが、テストが落ちる` : "操作は前回と同じだが、テストが落ちる。画面の変更以外の原因"}）\n` +
+        `${toGenerator}（gen-input が修復用の短い入力になる）\n## 出力\n${res.output.slice(-1500)}`,
+    );
+  }
+
+  /**
+   * 生成担当への修復用の入力。既存のテストがあり、仕分けで落ちたか、探索し直して操作が変わったシナリオでは、
+   * 探索レポートとドラフトの全文の代わりに、変わった操作だけを渡して Edit で直させる（テストを書き直さない）。
+   * 通し実行（test-all）で落ちたシナリオは、そのための入力（genInput の suiteMd）を使う。
+   */
+  private repairInput(run: Run, report: ExplorationReport): string | undefined {
+    const sid = report.scenario.id;
+    const file = path.join(config.testsDir, `${sid}.spec.ts`);
+    if (!fs.existsSync(file) || report.feasibility === "blocked" || readSuite(run.dir).results[sid]?.status === "failed") return undefined;
+    const tri = readTriage(run.dir).results[sid];
+    const d = this.stepDiff(run, report, fs.readFileSync(file, "utf8"));
+    const hunks = d ? diffOf(d) : [];
+    if (!hunks.length && tri?.state !== "broken") return undefined;
+    const review = readReview(run.dir)[sid];
+    return (
+      `${GENERATOR_RULES}\n\n## このモードの進め方（修復。テストを書き直さない）\n` +
+      `- 既存のテスト ${testFileRel(sid)} を Read し、下の「変わった操作」に当たる箇所だけ Edit で直す。ほかの行（test.step の区切り・データの初期化・変数）は変えない\n` +
+      `- \`${CLI} test ${sid}@${run.id}\` で実行する。失敗したら出力を読み、必要な箇所だけ直して再実行する（修正は最大2回）\n` +
+      `- 「+」の行は探索担当が今のアプリで検証済みのコード。ロケーターを発明しない\n` +
+      `- 探索レポートとドラフトの全文が要るときだけ \`${CLI} gen-input ${sid}@${run.id} --full\`\n\n` +
+      (run.context.trim() ? `## 仕様の共通事項（テスト環境・データの初期化・テストユーザーなど）\n${run.context.trim()}\n\n` : "") +
+      `## シナリオ\n${JSON.stringify(report.scenario)}\n\n` +
+      `## 探索の結果: ${report.feasibility} — ${report.summary}\n` +
+      (review?.comment ? `レビューのコメント（テストに反映すること）: ${review.comment}\n` : "") +
+      (tri?.error ? `\n## 仕分けでの失敗（直す前のテストを今のアプリで実行した結果）\n${tri.error}\n` : "") +
+      (d?.seedChanged ? `\n## 前提の seed が変わった\nテストの最初の seed の呼び出しを await seeds['${report.seed ?? ""}'](page); にする${report.seed ? "" : "（seed なし。呼び出しを消す）"}\n` : "") +
+      (hunks.length
+        ? `\n## 変わった操作（- 前回 / + 今回。この差分だけをテストに反映する）\n\`\`\`diff\n${renderHunks(hunks, d!.before, d!.after)}\n\`\`\``
+        : `\n## 操作は前回と同じ\n探索し直しても操作は変わらなかった。失敗の原因は画面の変更ではない（データ・実行順・実行のたびに変わる値など）。test を実行して出力から原因を調べる`)
+    );
+  }
+
+  /**
+   * LLM なしで済む生成をまとめて行う。生成担当（LLM）が要るのは、ここで通らなかったシナリオだけになる。
+   *   blocked            … test.fixme のドラフトを保存
+   *   仕分けで broken    … 変わった操作だけを既存のテストに当てて実行（patch）
+   *   それ以外            … 検証済みの操作を並べたドラフトを保存して実行。通ればそのままテストにする
+   * レビューの記録（review.json）がある run では、承認されたシナリオだけを対象にする（broken で feasible のものは承認を待たない）。
+   */
+  private async autoGen(runId: string, only?: string[], all = false): Promise<CmdResult> {
+    const run = this.getRun(runId);
+    const triage = readTriage(run.dir).results;
+    const review = readReview(run.dir);
+    const gated = !all && fs.existsSync(path.join(run.dir, "review.json"));
+    const lines: string[] = [];
+    const needGenerator: string[] = [];
+    const waiting: string[] = [];
+    for (const s of run.scenarios) {
+      if (only?.length && !only.includes(s.id)) continue;
+      const tri = triage[s.id]?.state;
+      if (tri === "kept" || tri === "fixme") {
+        lines.push(`- ${s.id}: ${tri}（既存のテストをそのまま使う）`);
+        continue;
+      }
+      const done = run.genStatus.get(s.id) ?? "";
+      if (/^(passed|fixme)/.test(done)) {
+        lines.push(`- ${s.id}: ${done}（済み）`);
+        continue;
+      }
+      let report: ExplorationReport;
+      try {
+        report = this.readReport(run, s.id);
+      } catch {
+        lines.push(`- ${s.id}: 未探索`);
+        continue;
+      }
+      const blockedBy = generationBlockedReason(run.dir, s.id);
+      if (blockedBy) {
+        lines.push(`- ${s.id}: 対象外（${blockedBy}）`);
+        continue;
+      }
+      const autoOk = tri === "broken" && report.feasibility === "feasible";
+      if (gated && !autoOk && review[s.id]?.decision !== "approve") {
+        waiting.push(s.id);
+        lines.push(`- ${s.id}: レビュー待ち（承認されていない）`);
+        continue;
+      }
+      const hasTest = fs.existsSync(path.join(config.testsDir, `${s.id}.spec.ts`));
+      const r = report.feasibility === "blocked" ? await this.draft(runId, s.id) : tri === "broken" && hasTest ? await this.patch(runId, s.id) : await this.draft(runId, s.id);
+      const how = report.feasibility === "blocked" ? "fixme" : tri === "broken" && hasTest ? "patch" : "ドラフト";
+      if (r.isError) {
+        needGenerator.push(s.id);
+        lines.push(`- ${s.id}: ${how}では通らない → 生成担当へ（${r.text.split("\n")[0].slice(0, 160)}）`);
+      } else lines.push(`- ${s.id}: ${r.text.split("\n")[0]}`);
+    }
+    const passed = lines.filter((l) => /PASSED|PATCHED PASSED|fixme|kept/.test(l)).length;
+    return ok(
+      `LLM なしの生成: ${passed} 件が完了、生成担当が必要 ${needGenerator.length} 件${waiting.length ? `、レビュー待ち ${waiting.length} 件` : ""}\n${lines.join("\n")}\n` +
+        (needGenerator.length
+          ? `生成担当が必要: ${needGenerator.join(", ")}\n→ trailcache-generator を「<SID>@${runId} のテストを生成してください。」で起動する（並列、同時に最大3つ）。gen-input は落ちた所だけを直す短い入力になる`
+          : `生成担当が必要: なし`) +
+        `\n次: 全部終わったら ${CLI} test-all ${runId}`,
+    );
+  }
+
+  private genEnd(runId: string, sid: string, status: string, notes: string): CmdResult {
+    const run = this.getRun(runId);
+    const attempts = this.genAttempts.get(`${runId}/${sid}`) ?? 0;
+    run.genStatus.set(sid, status);
+    run.events.emit("gen_end", { file: testFileRel(sid), status, attempts, notes }, sid);
+    return ok(`recorded: ${sid} ${status}`);
+  }
+
+  private async draft(runId: string, sid: string): Promise<CmdResult> {
+    const run = this.getRun(runId);
+    const report = this.readReport(run, sid);
+    const file = path.join(config.testsDir, `${sid}.spec.ts`);
+    fs.mkdirSync(config.testsDir, { recursive: true });
+    fs.writeFileSync(file, this.draftWithPom(run, report).draft);
+    this.markGenerateStarted(run, sid);
+    this.draftFailures.delete(`${runId}/${sid}`);
+    if (report.feasibility === "blocked") {
+      run.genStatus.set(sid, "fixme");
+      recordTest(report.scenario, "fixme");
+      run.events.emit("gen_end", { file: rel(file), status: "fixme", attempts: 0 }, sid);
+      return ok(`saved as test.fixme: ${rel(file)}`);
+    }
+    await this.ensureAppRunning();
+    const res = await runPlaywright(file, sid);
+    const status = res.passed ? "passed" : "failed";
+    run.genStatus.set(sid, status);
+    if (res.passed) recordTest(report.scenario, "passed");
+    else this.draftFailures.set(`${runId}/${sid}`, { output: res.output, errorContext: res.errorContext });
+    run.events.emit("gen_attempt", { attempt: 1, passed: res.passed, output: res.output.slice(-3000), source: "draft" }, sid);
+    run.events.emit("gen_end", { file: rel(file), status, attempts: 1 }, sid);
+    return { text: `${status.toUpperCase()}: ${rel(file)}`, isError: !res.passed };
+  }
+
+  // ---- helpers -------------------------------------------------------------------
+
+  private getRun(runId: string): Run {
+    let run = this.runs.get(runId);
+    if (run) return run;
+    // 別のサーバー起動時に作った run もディスクから復元する
+    const dir = path.join(config.runsDir, runId);
+    if (!/^[\w.-]+$/.test(runId) || !fs.existsSync(path.join(dir, "scenarios.json"))) throw new Error(`run が見つかりません: ${runId}`);
+    run = {
+      id: runId,
+      dir,
+      events: new EventLog(dir, true),
+      scenarios: JSON.parse(fs.readFileSync(path.join(dir, "scenarios.json"), "utf8")),
+      context: fs.existsSync(path.join(dir, "context.md")) ? fs.readFileSync(path.join(dir, "context.md"), "utf8") : "",
+      generateStarted: false,
+      genStatus: new Map(),
+      loginTasks: readJson(path.join(dir, "login-tasks.json"), {}),
+    };
+    this.runs.set(runId, run);
+    return run;
+  }
+
+  private getLive(runId: string, sid: string): Live {
+    const l = this.live.get(`${runId}/${sid}`);
+    if (!l) throw new Error(`${sid} は探索中ではありません。先に begin ${sid}@${runId} を実行してください。`);
+    return l;
+  }
+
+  private readReport(run: Run, sid: string): ExplorationReport {
+    const file = path.join(run.dir, "exploration", `${sid}.json`);
+    if (!fs.existsSync(file)) throw new Error(`${sid} の探索結果がありません（finish 済みか確認してください）`);
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  }
+
+  private reportsOf(run: Run): ExplorationReport[] {
+    return run.scenarios.flatMap((s) => {
+      try {
+        return [this.readReport(run, s.id)];
+      } catch {
+        return [];
+      }
+    });
+  }
+
+  private markGenerateStarted(run: Run, sid: string): void {
+    if (!run.generateStarted) {
+      run.generateStarted = true;
+      run.events.emit("run_start", { runId: run.id, phase: "generate" });
+    }
+    if (!run.genStatus.has(sid)) {
+      run.genStatus.set(sid, "generating");
+      run.events.emit("gen_start", { file: testFileRel(sid) }, sid);
+    }
+  }
+
+  private async ensureAppRunning(): Promise<void> {
+    await ensureApp();
+  }
+
+  private getBrowser(): Promise<Browser> {
+    this.browser ??= (async () => {
+      await this.ensureAppRunning();
+      return chromium.launch({ headless: !config.headed, slowMo: config.headed ? 150 : 0 });
+    })();
+    return this.browser;
+  }
+}
+
+/** src/cli-reference.md の「## <name>」節を取り出す（help と begin / gen-input で同じ文面を使う） */
+export function referenceSection(name: string): string {
+  const md = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "cli-reference.md"), "utf8").replaceAll("node bin/trailcache.mjs", CLI);
+  const start = md.indexOf(`## ${name}`);
+  if (start < 0) return "";
+  const end = md.indexOf("\n## ", start + 1);
+  return md.slice(start, end < 0 ? undefined : end).trim();
+}
+
+/** report の行に付ける探索方式の注記 */
+function modeNote(r: ExplorationReport): string {
+  if (r.mode === "replay") return "（リプレイ）";
+  if (r.replayed !== undefined) return `（リプレイ ${r.replayed} 件 + 探索 ${r.steps.length - r.replayed} 件）`;
+  return "";
+}
+
+function rel(p: string): string {
+  return path.relative(process.cwd(), p).replace(/\\/g, "/");
+}
+
+function testFileRel(sid: string): string {
+  return rel(path.join(config.testsDir, `${sid}.spec.ts`));
+}
+
+/** 通し実行（test-all）の結果。runs/<RUN>/suite.json */
+interface SuiteRecord {
+  at: string;
+  results: Record<string, SuiteFileResult>;
+}
+
+/** 既存のテストの仕分け（triage）の結果。runs/<RUN>/triage.json */
+type TriageState = "kept" | "fixme" | "broken" | "changed" | "new";
+const TRIAGE_STATES: TriageState[] = ["kept", "fixme", "broken", "changed", "new"];
+interface TriageRecord {
+  at: string;
+  results: Record<string, { state: TriageState; error?: string }>;
+}
+
+function readTriage(runDir: string): TriageRecord {
+  return readJson(path.join(runDir, "triage.json"), { at: "", results: {} });
+}
+
+const diffOf = (d: { before: StepCode[]; after: StepCode[] }) => diffSteps(d.before, d.after);
+
+function readSuite(runDir: string): SuiteRecord {
+  const file = path.join(runDir, "suite.json");
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8")) as SuiteRecord;
+  } catch {
+    return { at: "", results: {} };
+  }
+}
+
+function writeSuite(runDir: string, suite: SuiteRecord): void {
+  fs.writeFileSync(path.join(runDir, "suite.json"), JSON.stringify(suite, null, 2));
+}
+
+function readJson<T>(file: string, fallback: T): T {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8")) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+type UserInput = { name: string; user: string; password: string; labels: string[]; covers?: string };
+
+const toPlanUser = (u: UserInput): PlanUser => ({ name: u.name, user: u.user, password: u.password, labels: u.labels, covers: u.covers ?? (u.labels[0] ? `${u.labels[0]}でログイン済み` : "ログイン済み") });
+
+/** prepare の進み具合。runs/<RUN>/prepare.json */
+interface PrepareState {
+  triage: boolean;
+  replay: boolean;
+  /** ログインの seed を確かめた利用者 */
+  logins: Record<string, "ok">;
+  crawls: number;
+  /** 1 回目の crawl の後、未分類のボタンが残っている（分類の後にもう 1 回 crawl する） */
+  mapPending: boolean;
+}
+
+/** replay の結果（何回実行したか・失敗したシナリオ）。探索の順番を決めるのに使う。runs/<RUN>/replay.json */
+function readReplayState(runDir: string): { runs: number; failed: string[] } {
+  return readJson(path.join(runDir, "replay.json"), { runs: 0, failed: [] });
+}

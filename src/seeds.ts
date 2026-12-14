@@ -1,0 +1,143 @@
+import fs from "node:fs";
+import path from "node:path";
+import { config } from "./config.ts";
+import { q } from "./locator.ts";
+import type { RecordedStep, ToolCall } from "./schema.ts";
+
+/**
+ * seed = 前提条件（ログイン済み・カートに商品がある など）を満たした状態の再利用。
+ *   - 定義（knowledge/seeds/<name>.json）: 前提を満たす検証済みの操作列。LLM なしで再生できる
+ *   - テスト（tests/seeds/index.ts）: seed ごとの関数。生成テストは最初に await seeds['<name>'](page) を呼ぶ
+ * 1つのシナリオで一度前提を満たせば、後続のシナリオは前提の探索をやり直さなくて済む。
+ *
+ * ログイン状態（storageState）は保存して使い回さない。探索・テストのたびに seed の操作を再生してログインし直す。
+ * 使い回すとサーバー側のセッションを共有するので、あるテストがログアウトすると、同じ状態を使うほかのテストや
+ * 並列の探索がログイン画面に戻される。
+ */
+export interface SeedStep {
+  intent: string;
+  kind: RecordedStep["kind"];
+  code: string;
+  call: ToolCall;
+  /** この操作の後、この画面になるのを待つ（base の seed の終わり。tests/seeds/index.ts でだけ使う） */
+  waitAfter?: string;
+}
+
+export interface Seed {
+  name: string;
+  /** 満たす前提条件（仕様の文言。例: ログイン済み） */
+  covers: string[];
+  /** 別の seed の上に積んだ場合、その名前（steps は base の分も含めて展開済み） */
+  base?: string;
+  steps: SeedStep[];
+  /** 前提を満たし終えた時点の画面（seed の関数はこの URL になるのを待って終わる） */
+  endPath?: string;
+  createdAt: string;
+  createdBy: string;
+}
+
+export const SEED_NAME = /^[A-Za-z0-9][\w-]{0,40}$/;
+
+const seedsDir = () => path.join(config.knowledgeDir, "seeds");
+export const seedsModulePath = () => path.join(config.seedTestsDir, "index.ts");
+/** 生成テスト（tests/generated）から seed の関数を読み込むパス */
+export const seedsImportPath = () => path.relative(config.testsDir, seedsModulePath()).replace(/\\/g, "/");
+const relCwd = (p: string) => path.relative(process.cwd(), p).replace(/\\/g, "/");
+
+export function listSeeds(): Seed[] {
+  if (!fs.existsSync(seedsDir())) return [];
+  return fs
+    .readdirSync(seedsDir())
+    .filter((f) => f.endsWith(".json"))
+    .flatMap((f) => {
+      try {
+        return [JSON.parse(fs.readFileSync(path.join(seedsDir(), f), "utf8")) as Seed];
+      } catch {
+        return [];
+      }
+    });
+}
+
+export function getSeed(name: string): Seed | undefined {
+  if (!SEED_NAME.test(name)) return undefined;
+  const file = path.join(seedsDir(), `${name}.json`);
+  return fs.existsSync(file) ? (JSON.parse(fs.readFileSync(file, "utf8")) as Seed) : undefined;
+}
+
+export function saveSeed(seed: Seed): void {
+  if (!SEED_NAME.test(seed.name)) throw new Error(`seed 名は英数字・_・- で指定してください: ${seed.name}`);
+  fs.mkdirSync(seedsDir(), { recursive: true });
+  fs.writeFileSync(path.join(seedsDir(), `${seed.name}.json`), JSON.stringify(seed, null, 2));
+  writeSeedsModule();
+}
+
+/** seed を消す（確かめたら使えなかった seed を残さない）。最後の1つなら seed の関数も空にする */
+export function deleteSeed(name: string): void {
+  if (!SEED_NAME.test(name)) return;
+  fs.rmSync(path.join(seedsDir(), `${name}.json`), { force: true });
+  if (writeSeedsModule()) return;
+  if (fs.existsSync(seedsModulePath()))
+    fs.writeFileSync(seedsModulePath(), `// 自動生成（trailcache save-seed）。seed はありません。\nimport type { Page } from '@playwright/test';\n\nexport const seeds: Record<string, (page: Page) => Promise<void>> = {};\n`);
+}
+
+/**
+ * tests/seeds/index.ts: すべての seed を、検証済みの操作を並べた関数として書き出す。
+ * 生成テストは最初に await seeds['<name>'](page) を呼び、テストごとに前提を満たし直す（ログイン状態を共有しない）。
+ */
+export function writeSeedsModule(): string | undefined {
+  removeLegacySetupFiles();
+  const seeds = listSeeds().sort((a, b) => a.name.localeCompare(b.name));
+  if (!seeds.length) return undefined;
+  const file = seedsModulePath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const usesExpect = seeds.some((s) => s.steps.some((st) => st.code.includes("expect(")));
+  const out = [
+    `// 自動生成（trailcache save-seed）。${relCwd(seedsDir())}/*.json から作られます。直接編集しないでください。`,
+    `// テストごとに前提（ログイン済みなど）を検証済みの操作で満たします。ログイン状態を共有しないので、`,
+    `// あるテストがログアウトしても、ほかのテストには影響しません。`,
+    `import { ${usesExpect ? "expect, " : ""}type Page } from '@playwright/test';`,
+    ``,
+    `export const seeds: Record<string, (page: Page) => Promise<void>> = {`,
+    ...seeds.flatMap((seed) => [
+      `  /** 満たす前提: ${seed.covers.join("、")} */`,
+      `  ${q(seed.name)}: async (page) => {`,
+      ...seed.steps.flatMap((s) => [
+        ...s.code.split("\n").map((l) => `    ${l}`),
+        ...(s.waitAfter ? [`    await page.waitForURL((u) => u.pathname === ${q(s.waitAfter)});`] : []),
+      ]),
+      // 画面遷移（ログイン後のリダイレクトなど）が終わるのを待つ
+      ...(seed.endPath ? [`    await page.waitForURL((u) => u.pathname === ${q(seed.endPath)});`] : []),
+      `  },`,
+    ]),
+    `};`,
+    ``,
+  ];
+  fs.writeFileSync(file, out.join("\n"));
+  return file;
+}
+
+/** 以前の形式（seed ごとの setup ファイル + storageState）で自動生成したファイルを消す */
+function removeLegacySetupFiles(): void {
+  const dir = config.seedTestsDir;
+  if (!fs.existsSync(dir)) return;
+  for (const f of fs.readdirSync(dir).filter((f) => f.endsWith(".setup.ts"))) {
+    const p = path.join(dir, f);
+    if (fs.readFileSync(p, "utf8").startsWith("// 自動生成（trailcache save-seed）")) fs.rmSync(p);
+  }
+}
+
+/** begin / API モードの初期メッセージに載せる一覧 */
+export function renderSeeds(preconditions: string[]): string {
+  const seeds = listSeeds();
+  if (!seeds.length) return "";
+  const lines = seeds.map((s) => {
+    const match = s.covers.some((c) => preconditions.some((p) => similar(p, c)));
+    return `- ${s.name}${match ? "（このシナリオの前提に一致しそう）" : ""}: ${s.covers.join("、")}（${s.steps.length} 操作${s.base ? `、${s.base} の上に構築` : ""}）`;
+  });
+  return lines.join("\n");
+}
+
+function similar(a: string, b: string): boolean {
+  const n = (s: string) => s.replace(/[\s、。・「」]/g, "");
+  return n(a) === n(b) || n(a).includes(n(b)) || n(b).includes(n(a));
+}

@@ -1,0 +1,42 @@
+{
+  "name": "trailcache",
+  "version": "1.0.0",
+  "description": "Speeds up agent-driven E2E testing: verified steps, seeds and screen maps are cached so known trails replay without an LLM (Playwright)",
+  "author": "R.S.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "trailcache": "bin/trailcache.mjs"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "templates",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "prepack": "node scripts/build.mjs"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "peerDependencies": {
+    "@playwright/test": "^1.66.0",
+    "@anthropic-ai/sdk": "^1.20.0"
+  },
+  "peerDependenciesMeta": {
+    "@anthropic-ai/sdk": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@anthropic-ai/sdk": "^1.20.0",
+    "@playwright/test": "^1.66.0",
+    "tsx": "^4.23.15",
+    "@types/node": "^26.6.12",
+    "mermaid": "^12.4.1",
+    "typescript": "^7.0.2"
+  }
+}

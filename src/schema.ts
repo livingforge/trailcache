@@ -1,0 +1,118 @@
+import { z } from "zod";
+
+/** テスト仕様から抽出した1シナリオ */
+export const ScenarioSchema = z.object({
+  id: z.string().describe("仕様に書かれたID（例: S1）。無ければ S1, S2... と採番"),
+  title: z.string(),
+  preconditions: z.array(z.string()),
+  steps: z.array(z.string()).describe("手順。番号順"),
+  expected: z.array(z.string()).describe("期待結果"),
+});
+export const ScenarioListSchema = z.object({ scenarios: z.array(ScenarioSchema) });
+export type Scenario = z.infer<typeof ScenarioSchema>;
+
+export type Feasibility = "feasible" | "feasible_with_assumptions" | "blocked" | "ambiguous";
+export type StepStatus = "ok" | "blocked" | "ambiguous" | "not_checked";
+
+/** 探索中に「実際に成功した」操作・検証。code はそのまま Playwright テストに使える */
+export interface RecordedStep {
+  seq: number;
+  /** 仕様の手順番号（1始まり）。前提条件を満たすための操作は 0 */
+  specStep: number;
+  /** 期待結果の検証（kind=assert）の場合、対応する期待結果番号（1始まり） */
+  expectedIndex?: number;
+  intent: string;
+  /** page = タブの切り替え・クローズ（tab） */
+  kind: "goto" | "action" | "assert" | "page";
+  /** 複数行のこともある（新しいタブを待つ・ダイアログに応答する・ウィンドウが閉じるのを待つコードを含む） */
+  code: string;
+  /** 操作したページの変数名（最初のページ page 以外のとき。新しいタブ・ウィンドウは開いた順に page1, page2 …） */
+  page?: string;
+  /** この操作で開いたページの変数名 */
+  opens?: string[];
+  /** この操作中に表示されたダイアログ（alert / confirm / prompt / beforeunload）と応答 */
+  dialogs?: DialogRecord[];
+  /** 記録時点（操作後）の URL */
+  url: string;
+  /** 操作前の URL（要素がどの画面にあったか。画面マップ・Page Object に使う） */
+  from?: string;
+  /** 記録の元になったツール呼び出し。LLM なしでそのまま再実行（リプレイ）できる */
+  call?: ToolCall;
+  screenshot?: string;
+}
+
+export interface DialogRecord {
+  /** ダイアログを出したページの変数名 */
+  page: string;
+  type: string;
+  message: string;
+  response: "accept" | "dismiss";
+  /** prompt に入力した文字列 */
+  text?: string;
+}
+
+export interface ToolCall {
+  name: string;
+  input: Record<string, unknown>;
+}
+
+/** 探索の方式: llm = API 直結、agent = サブエージェント（CLI）、replay = 過去の検証済み操作の再生（LLM なし） */
+export type ExploreMode = "llm" | "agent" | "replay";
+
+/** Explorer → Generator に渡す中間表現（これが「探索結果を効率的に渡す」ための成果物） */
+export interface ExplorationReport {
+  scenario: Scenario;
+  feasibility: Feasibility;
+  summary: string;
+  stepResults: { specStep: number; status: StepStatus; note: string }[];
+  expectedResults: { index: number; status: StepStatus; note: string }[];
+  assumptions: string[];
+  openQuestions: string[];
+  /** 前提条件を満たすために使った seed。生成テストは最初に seeds[name](page) を呼んで再利用する */
+  seed?: string;
+  mode?: ExploreMode;
+  /**
+   * リプレイが途中で失敗し、LLM / エージェントが失敗箇所から引き継いだ場合の、steps のうちリプレイで記録した件数
+   * （引き継ぎ前の再生と、失敗した操作を直した後の resume-replay の再生。残りが LLM / エージェントの操作）
+   */
+  replayed?: number;
+  /** リプレイ中に LLM なしで対象を置き換えた操作（置き換え表・推定。前回の対象 → 置き換えた対象） */
+  healed?: { from: string; to: string; by: "table" | "guess"; intent: string }[];
+  /** 検証済みの操作・アサーション（成功したものだけ、実行順） */
+  steps: RecordedStep[];
+  stats: {
+    turns: number;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    failedAttempts: number;
+    durationMs: number;
+  };
+  evidence: { trace: string; screenshotsDir: string };
+}
+
+const StepStatusZ = z.enum(["ok", "blocked", "ambiguous", "not_checked"]);
+
+/** 探索の終了報告（API モードの finish ツール / CLI の finish で共通の内容） */
+export const FinishShape = {
+  feasibility: z.enum(["feasible", "feasible_with_assumptions", "blocked", "ambiguous"]),
+  summary: z.string().describe("結果の要約（1〜2文）"),
+  step_results: z
+    .array(z.object({ step: z.number().int(), status: StepStatusZ, note: z.string().default("") }))
+    .default([])
+    .describe("ok 以外の手順だけ書けばよい。書かなかった手順は、記録された操作・検証があれば ok、無ければ not_checked になる"),
+  expected_results: z
+    .array(z.object({ index: z.number().int(), status: StepStatusZ, note: z.string().default("") }))
+    .default([])
+    .describe("ok 以外の期待結果だけ書けばよい。書かなかった期待結果は、check（expected 付き）の記録があれば ok、無ければ not_checked になる"),
+  assumptions: z.array(z.string()).default([]),
+  open_questions: z.array(z.string()).default([]).describe("人間に確認したいこと"),
+};
+export const FinishZ = z.object(FinishShape);
+export type FinishInput = z.infer<typeof FinishZ>;
+
+/** Generator の出力 */
+export const GeneratedTestSchema = z.object({
+  code: z.string().describe("完全な Playwright テストファイル（TypeScript）"),
+  notes: z.string().describe("生成上の判断・注意点（日本語で簡潔に）"),
+});
