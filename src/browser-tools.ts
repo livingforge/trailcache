@@ -61,9 +61,16 @@ export const SnapshotInput = z.object({
   intent: Intent,
 });
 export const ProbeInput = z.object({ target: LocatorZ, intent: Intent });
+export const NavInput = z.object({
+  to: z.enum(["back", "forward", "reload"]).describe("back = ブラウザの「戻る」、forward = 「進む」、reload = 再読み込み"),
+  dialog: DialogResponse,
+  prompt_text: PromptText,
+  step: Step,
+  intent: Intent,
+});
 export const ActInput = z.object({
-  target: LocatorZ,
-  action: z.enum(["click", "fill", "type", "press", "select", "check", "uncheck", "hover", "upload", "drag"]),
+  target: LocatorZ.optional().describe("操作する要素。press だけは省略でき、そのときはフォーカスのある所にキーを送る（Escape でモーダルを閉じる、ショートカットなど）"),
+  action: z.enum(["click", "dblclick", "fill", "type", "press", "select", "check", "uncheck", "hover", "upload", "drag"]),
   value: z
     .string()
     .optional()
@@ -136,6 +143,13 @@ function toInputSchema(schema: z.ZodType): Anthropic.Beta.Messages.BetaTool.Inpu
 export const browserToolSpecs = [
   { name: "goto", schema: GotoInput, description: "ページを開く。結果としてページ概要（アクセシビリティツリー、上限あり）を返す。" },
   {
+    name: "nav",
+    schema: NavInput,
+    description:
+      "ブラウザの「戻る」「進む」「再読み込み」。結果は URL の変化と画面差分。テストコード（goBack / goForward / reload）として記録される。" +
+      "仕様が「ブラウザの戻るボタン」「再読み込み」と書いているときに使う（画面の中の「戻る」ボタンは act click）。",
+  },
+  {
     name: "snapshot",
     schema: SnapshotInput,
     description: "現在のページ（または scope 内）のアクセシビリティツリーを取得する。iframe の中も含む。必要なときだけ、範囲を絞って使う。",
@@ -146,6 +160,7 @@ export const browserToolSpecs = [
     schema: ActInput,
     description:
       "要素を操作する。一致が1件のときだけ実行される。結果は URL の変化と画面差分（+追加/-削除された行）。成功した操作はテストコードとして記録される。" +
+      "dblclick はダブルクリック。press は target を省略するとフォーカスのある所にキーを送る。" +
       "新しいタブ・ウィンドウが開いたら自動でそちらに切り替わる。ダイアログが出る操作には dialog（と prompt_text）を指定する。" +
       "upload はファイルを添付（value にパス）、drag は to の要素へドラッグ＆ドロップ。操作でダウンロードが始まったら自動で保存される（check download_name / download_contains で検証）。",
   },
@@ -634,11 +649,13 @@ export class BrowserSession {
     this.currentCall = { name, input: { ...(rawInput as Record<string, unknown>) } };
     try {
       // 開いた操作が記録に無いページへの操作は、宣言の無い変数を使うコードになるので記録しない
-      if ((name === "goto" || name === "act" || name === "check") && this.undeclared.has(this.pageVar))
+      if ((name === "goto" || name === "nav" || name === "act" || name === "check") && this.undeclared.has(this.pageVar))
         return { ok: false, text: `error: 操作中のページ ${this.pageVar} は、開いた操作が記録にありません（${UNDECLARED_HOW(this.pageVar)}）\n${this.pageList()}` };
       switch (name) {
         case "goto":
           return await this.goto(GotoInput.parse(rawInput));
+        case "nav":
+          return await this.nav(NavInput.parse(rawInput));
         case "snapshot":
           return await this.snapshot(SnapshotInput.parse(rawInput));
         case "probe":
@@ -695,6 +712,39 @@ export class BrowserSession {
     return { ok: true, text: `url: ${this.urlPath()}\ntitle: ${await this.page.title()}${effectsText(fx, this)}\npage:\n${truncate(forBudget(snap), 2500)}${await scrollNote(this.page)}` };
   }
 
+  /** ブラウザの「戻る」「進む」「再読み込み」。画面の中の要素を使わない移動なので、記録の種類は goto と同じ */
+  private async nav(input: z.infer<typeof NavInput>): Promise<ToolOutcome> {
+    const from = this.urlPath();
+    const pv = this.pageVar;
+    const label = NAV_LABEL[input.to];
+    const before = await this.ariaPage();
+    const openBefore = this.beginOp(input.dialog, input.prompt_text);
+    if (input.to === "back") await this.page.goBack();
+    else if (input.to === "forward") await this.page.goForward();
+    else await this.page.reload();
+    const fx = await this.endOp(openBefore);
+    // 最初に開いた画面からの「戻る」は、ブラウザを開いた直後の空白ページ（about:blank）に出る。利用者には起きない移動なので、元に戻して断る
+    if (input.to === "back" && this.page.url() === "about:blank") {
+      await this.page.goForward().catch(() => {});
+      await this.settle();
+      this.failedAttempts++;
+      return { ok: false, text: `not executed: ${label}で移る先がありません（最初に開いた画面です）。url: ${this.urlPath()}` };
+    }
+    const after = await this.ariaPage();
+    const to = this.urlPath();
+    // 履歴が無いと goBack / goForward は何もしない（エラーにもならない）。何も起きなかった操作をテストに残さない
+    if (input.to !== "reload" && to === from && after === before && !fx.dialogs.length) {
+      this.failedAttempts++;
+      return { ok: false, text: `not executed: ${label}で移る先がありません（履歴がありません）。url: ${to}` };
+    }
+    const method = input.to === "back" ? "goBack" : input.to === "forward" ? "goForward" : "reload";
+    const parts = this.codeFor(pv, `await ${pv}.${method}();`, fx);
+    const code = composeCode(parts);
+    const shot = await this.shot(input.to);
+    this.record({ specStep: input.step, intent: input.intent, kind: "goto", code, screenshot: shot, from, ...stepMeta(pv, fx) }, undefined, parts);
+    return this.opReport(`ok: ${code}`, fx, before, from);
+  }
+
   /** 今の画面（within があればその中）にある、指定したロールの要素の名前。リプレイの自己修復が代わりの要素を探すのに使う */
   async roleNames(role: string, within?: LocatorSpec): Promise<string[]> {
     const snap = await this.aria(within ? toLocator(this.page, within).first() : this.page.locator("body"));
@@ -725,7 +775,7 @@ export class BrowserSession {
     const spec = input.target as LocatorSpec;
     const loc = toLocator(this.page, spec);
     const count = await loc.count();
-    return { ok: count > 0, text: `${this.pageHeader()}locator: ${toCode(spec, this.pageVar)}\ncount: ${count}\n${await this.candidates(loc, count)}${count === 0 ? await scrollNote(this.page) : ""}` };
+    return { ok: count > 0, text: `${this.pageHeader()}locator: ${toCode(spec, this.pageVar)}\ncount: ${count}\n${count === 0 ? await this.nearMisses(spec) : ""}${await this.candidates(loc, count)}${count === 0 ? await scrollNote(this.page) : ""}` };
   }
 
   private async act(input: z.infer<typeof ActInput>): Promise<ToolOutcome> {
@@ -736,6 +786,7 @@ export class BrowserSession {
           "not executed: この仕事では、渡された利用者名・パスワード（と仕様の共通情報にある値）だけを入力できます。別の ID・パスワードを推測して試さないでください。" +
           "渡された値でログインできなければ、save-seed せずに blocked で finish し、--summary に画面の表示を書いてください",
       };
+    if (!input.target) return this.pressKey(input);
     let spec = input.target as LocatorSpec;
     const pv = this.pageVar;
     let loc = toLocator(this.page, spec);
@@ -761,7 +812,8 @@ export class BrowserSession {
     if (count !== 1) {
       this.failedAttempts++;
       const hint = count === 0 ? "一致する要素がありません。snapshot で確認してください（iframe の中なら frame を指定）。" : "複数一致。within / exact / name で一意に絞り込んでください。";
-      return { ok: false, text: `not executed: ${locCode} は ${count} 件一致。${hint}\n${await this.candidates(loc, count)}${count === 0 ? await scrollNote(this.page) : ""}` };
+      const near = count === 0 ? await this.nearMisses(spec) : "";
+      return { ok: false, text: `not executed: ${locCode} は ${count} 件一致。${hint}\n${near}${await this.candidates(loc, count)}${count === 0 ? await scrollNote(this.page) : ""}` };
     }
     const actedOn = this.page;
     this.lastActAt = Date.now();
@@ -820,6 +872,10 @@ export class BrowserSession {
           call = "click()";
           await loc.click();
           break;
+        case "dblclick":
+          call = "dblclick()";
+          await loc.dblclick();
+          break;
         case "fill":
           call = `fill(${q(v)})`;
           await loc.fill(v);
@@ -859,7 +915,12 @@ export class BrowserSession {
     const code = composeCode(parts);
     this.record({ specStep: input.step, intent: input.intent, kind: "action", code, screenshot: shot, from: urlBefore, ...stepMeta(pv, fx) }, undefined, parts);
 
-    const lines = [`ok: ${code}${narrowedNote}`];
+    return this.opReport(`ok: ${code}${narrowedNote}`, fx, before, urlBefore);
+  }
+
+  /** 操作の結果（URL の変化・画面の差分・お知らせ）。開いたページに切り替わったときはそのページの概要、閉じたときは戻った先の差分 */
+  private async opReport(head: string, fx: OpEffects & { switched?: "opened" | "closed" }, before: string, urlBefore: string): Promise<ToolOutcome> {
+    const lines = [head];
     if (fx.switched === "opened") {
       const snap = await this.ariaPage();
       lines.push(`${effectsText(fx, this).trim()}`, `url: ${this.urlPath()}`, `title: ${await this.page.title()}`, `page:`, truncate(snap, 2500));
@@ -883,6 +944,29 @@ export class BrowserSession {
     if (live.length)
       lines.push(`表示されたお知らせ（数秒で消えることがある。期待結果ならすぐ check する）: ${live.map((m) => `「${truncate(m, 80)}」`).join(" ")}`);
     return { ok: true, text: lines.join("\n") };
+  }
+
+  /** 対象なしの press: フォーカスのある所にキーを送る（Escape でモーダルを閉じる、ショートカット、Tab での移動） */
+  private async pressKey(input: z.infer<typeof ActInput>): Promise<ToolOutcome> {
+    if (input.action !== "press") return { ok: false, text: `error: ${input.action} には操作する要素（target）が必要です。省略できるのは press だけです` };
+    if (!input.value) return { ok: false, text: "error: press には押すキー（value / --value。例: Escape, Enter, Control+s）が必要です" };
+    const pv = this.pageVar;
+    const actedOn = this.page;
+    this.lastActAt = Date.now();
+    const before = await this.ariaPage();
+    const urlBefore = this.urlPath();
+    const openBefore = this.beginOp(input.dialog, input.prompt_text);
+    try {
+      await this.page.keyboard.press(input.value);
+    } catch (err) {
+      if (!actedOn.isClosed()) throw err;
+    }
+    const fx = await this.endOp(openBefore);
+    const shot = await this.shot("after-press");
+    const parts = this.codeFor(pv, `await ${pv}.keyboard.press(${q(input.value)});`, fx);
+    const code = composeCode(parts);
+    this.record({ specStep: input.step, intent: input.intent, kind: "action", code, screenshot: shot, from: urlBefore, ...stepMeta(pv, fx) }, undefined, parts);
+    return this.opReport(`ok: ${code}`, fx, before, urlBefore);
   }
 
   private async check(input: z.infer<typeof CheckInput>): Promise<ToolOutcome> {
@@ -1347,7 +1431,9 @@ export class BrowserSession {
    * 要素が多すぎて打ち切られたら、空にせず main だけで取り直し、それも無理ならそう書く（「変化なし」と取り違えない） */
   private async ariaPage(page = this.page): Promise<string> {
     const key = urlPattern(page.url());
-    let snap = this.heavyPages.has(key) ? null : await page.locator("body").ariaSnapshot({ timeout: 3_000 }).catch(() => null);
+    const layers = await scanLayers(page);
+    // frameset の画面には body が無い（body を待つと 3 秒待って失敗する）。中身は下の各フレーム
+    let snap = layers.frameset ? SNAP_FRAMESET : this.heavyPages.has(key) ? null : await page.locator("body").ariaSnapshot({ timeout: 3_000 }).catch(() => null);
     if (snap === null) {
       if (!this.heavyPages.has(key)) await drainPage(page);
       this.heavyPages.add(key);
@@ -1368,6 +1454,8 @@ export class BrowserSession {
         ...(main === null ? [] : [`- main:`, ...main.split("\n").map((l) => `  ${l}`)]),
       ].join("\n");
     }
+    const notes = layerNotes(layers);
+    if (notes.length) snap += `\n${notes.join("\n")}`;
     const frames = await this.frameSections(page.mainFrame(), undefined, 0);
     if (frames.length) snap += `\n${frames.join("\n")}`;
     this.lastAria.set(page, snap);
@@ -1384,20 +1472,22 @@ export class BrowserSession {
         .then((el) =>
           el.evaluate((node) => {
             const e = node as Element;
-            return { title: e.getAttribute("title"), testid: e.getAttribute("data-testid"), name: e.getAttribute("name"), id: e.id, src: (e as HTMLIFrameElement).src };
+            return { tag: e.tagName.toLowerCase(), title: e.getAttribute("title"), testid: e.getAttribute("data-testid"), name: e.getAttribute("name"), id: e.id, src: (e as HTMLIFrameElement).src };
           }),
         )
         .catch(() => undefined);
       if (!attrs) continue;
+      // frameset の <frame> は iframe[…] では当たらない
+      const tag = attrs.tag === "frame" ? "frame" : "iframe";
       const base: LocatorSpec = attrs.title
         ? { by: "title", value: attrs.title, exact: true }
         : attrs.testid
           ? { by: "testid", value: attrs.testid }
           : attrs.name
-            ? { by: "css", value: /^[A-Za-z_][\w-]*$/.test(attrs.name) ? `iframe[name=${attrs.name}]` : `iframe[name="${attrs.name}"]` }
+            ? { by: "css", value: /^[A-Za-z_][\w-]*$/.test(attrs.name) ? `${tag}[name=${attrs.name}]` : `${tag}[name="${attrs.name}"]` }
             : attrs.id
               ? { by: "css", value: `#${attrs.id}` }
-              : { by: "css", value: "iframe", nth: i };
+              : { by: "css", value: tag, nth: i };
       const spec: LocatorSpec = parentSpec ? { ...base, frame: parentSpec } : base;
       // 通信をブロックした iframe はブラウザのエラーページになり URL が変わるので、iframe 要素の src で判断する
       const url = /^https?:/.test(attrs.src) ? attrs.src : child.url();
@@ -1413,12 +1503,60 @@ export class BrowserSession {
         : parentSpec
           ? `入れ子の iframe。--frame "${toCli(parentSpec)} >> ${toCli(base)}"`
           : `--frame "${toCli(base)}"`;
-      out.push(`- iframe の中 [${how}] (${url}):`);
+      out.push(`- ${FRAME_HEAD} [${how}] (${url}):`);
       if (blocked) out.push(`  （通信をブロックしたオリジン ${origin} のため中身なし。TRAILCACHE_ALLOWED_ORIGINS で許可できる）`);
       else out.push(...(body ? body.split("\n").map((l) => `  ${l}`) : ["  （空）"]));
       out.push(...(await this.frameSections(child, spec, depth + 1)));
     }
     return out;
+  }
+
+  /**
+   * 0 件のときの手掛かり（無ければ空文字。あれば改行で終わる）:
+   * - 名前の表記が違うだけの要素（全角の「ＯＫ」、字間に空白のある「は い」）。画面の表記どおりの指定を返す
+   * - role では当たらないが文言では当たる要素（role の無い div のボタン、aria-hidden の中）
+   * 自動では置き換えない（記録するコードは、探索担当が確かめた指定だけにする）
+   */
+  private async nearMisses(spec: LocatorSpec): Promise<string> {
+    const wanted = spec.by === "role" ? spec.name : ["text", "label", "placeholder", "title"].includes(spec.by) ? spec.value : undefined;
+    if (!wanted || !looseKey(wanted)) return "";
+    const key = looseKey(wanted);
+    const out: string[] = [];
+    const snap = await this.ariaPage();
+    let frame = "";
+    const seen = new Set<string>();
+    const hits: { role: string; name: string; frame: string }[] = [];
+    for (const line of snap.split("\n")) {
+      if (/^- /.test(line)) frame = line.startsWith(`- ${FRAME_HEAD} [`) ? (line.match(/\[(--frame ".*?")\] \(/)?.[1] ?? "") : "";
+      const m = line.match(/^\s*- ([\w-]+) "((?:[^"\\]|\\.)*)"/);
+      if (!m) continue;
+      const name = m[2].replace(/\\(.)/g, "$1");
+      // 表記をそろえれば一致するのに、そのままでは一致しない名前だけ（そのままで一致するなら、別の理由で 0 件）
+      if (!looseKey(name).includes(key) || (name.toLowerCase().includes(wanted.toLowerCase()) && !frame)) continue;
+      const id = `${m[1]}|${name}|${frame}`;
+      if (!seen.has(id)) hits.push({ role: m[1], name, frame });
+      seen.add(id);
+    }
+    // 同じロールを先に
+    hits.sort((a, b) => Number(b.role === spec.value) - Number(a.role === spec.value));
+    if (hits.length)
+      out.push(
+        `名前の近い要素（全角・半角、空白の違い、または iframe・frame の中。画面の表記どおりに指定する）: ` +
+          hits.slice(0, 4).map((h) => `${toCli({ by: "role", value: h.role, name: h.name })}${h.frame ? ` ${h.frame}` : ""}`).join(" / "),
+      );
+    if (spec.by === "role" && spec.name) {
+      const byText: LocatorSpec = { by: "text", value: spec.name, exact: true, ...(spec.within ? { within: spec.within } : {}), ...(spec.frame ? { frame: spec.frame } : {}) };
+      const loc = toLocator(this.page, byText);
+      const n = await loc.count().catch(() => 0);
+      let visible = 0;
+      for (let i = 0; i < Math.min(n, 5); i++) if (await loc.nth(i).isVisible().catch(() => false)) visible++;
+      if (visible)
+        out.push(
+          `role=${spec.value} では 0 件だが、文言では当たる: ${toCli(byText)} が ${visible} 件表示されている` +
+            `（role の付いていない要素か、aria-hidden の中にある。押せる見た目なら ${toCli(byText)} で指定する）`,
+        );
+    }
+    return out.length ? `${out.join("\n")}\n` : "";
   }
 
   /** 部分一致で複数一致した指定を完全一致にしたとき、1件に絞れればその指定を返す */
@@ -1624,8 +1762,13 @@ const CHECK_TIMEOUT = Number(process.env.TRAILCACHE_CHECK_TIMEOUT ?? 5_000);
 /** act の対象がまだ現れていないとき（一覧のデータが遅れて届くなど）に待つ上限 */
 const ACT_APPEAR_TIMEOUT = 3_000;
 
+const NAV_LABEL = { back: "ブラウザの「戻る」", forward: "ブラウザの「進む」", reload: "再読み込み" } as const;
+
 const SNAP_FAILED = "（画面全体の取得が 3 秒で終わらなかった。要素がとても多い画面です。snapshot に範囲（例: role=dialog、form、特定の行）を指定するか、probe で探す）";
 const SNAP_MAIN_ONLY = "（画面全体の取得が 3 秒で終わらなかったので、main だけを載せる。ヘッダー・メニューは省略）";
+const SNAP_FRAMESET = "（frameset の画面。中身は下の各 frame の中にある。要素は --frame を付けて指定する）";
+/** スナップショットの中の、iframe・frame ごとの見出し */
+const FRAME_HEAD = "iframe の中";
 const SNAP_FAILED_SCOPE = "（指定した範囲の取得が 3 秒で終わらなかった。もっと狭い範囲を指定するか、probe で探す）";
 
 /**
@@ -1640,6 +1783,104 @@ export function pwErrorText(s: string): string {
   return [...lines.slice(0, 2), ...causes.map((c) => `  - ${c}`)].join("\n");
 }
 
+/** 表記の違いを無視した比較用のキー（全角・半角、大文字・小文字、空白） */
+function looseKey(s: string): string {
+  return s.normalize("NFKC").replace(/\s+/g, "").toLowerCase();
+}
+
+interface LayerPart {
+  text: string;
+  items: { tag: string; text: string }[];
+}
+interface Layers {
+  frameset: boolean;
+  /** 画面に見えていて押せるのに、aria-hidden="true" でアクセシビリティツリーに出ない部品 */
+  hidden: LayerPart[];
+  /** role=dialog の無い、画面の中央で前面に出ている部品（div だけのモーダル・お知らせ） */
+  front?: LayerPart;
+}
+
+/**
+ * ページに入れるスクリプト: アクセシビリティツリー（ariaSnapshot）からは分からない部品を探す。
+ * - aria-hidden="true" なのに見えていて、その位置でいちばん手前にある押せる要素（背景を aria-hidden にする正しい使い方は、モーダルに覆われるので当たらない）
+ * - 画面の中央にある position: fixed / z-index 付きの部品で、role=dialog が無いもの（長い画面の末尾にあると、上限で切れて届かない）
+ * 文字列で渡す（関数で渡すと、tsx が足す __name(...) がブラウザに無くて動かない）
+ */
+const LAYER_SCAN = `(() => {
+  const out = { frameset: !!document.querySelector("frameset"), hidden: [] };
+  if (out.frameset || !document.body) return out;
+  const CLICK = 'button,a[href],input:not([type=hidden]),select,textarea,[role=button],[role=link],[onclick]';
+  const DIALOG = '[role=dialog],[role=alertdialog],dialog';
+  const vis = (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return false;
+    const cs = getComputedStyle(el);
+    return cs.visibility !== "hidden" && cs.display !== "none" && cs.opacity !== "0";
+  };
+  const text = (el) => (el.innerText || el.value || el.getAttribute("aria-label") || el.getAttribute("alt") || el.getAttribute("title") || "").replace(/\\s+/g, " ").trim();
+  const onTop = (el) => {
+    const r = el.getBoundingClientRect();
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) return false;
+    const t = document.elementFromPoint(x, y);
+    return !!t && el.contains(t);
+  };
+  const items = (box, needTop) => {
+    const found = [];
+    const all = box.querySelectorAll(CLICK);
+    for (let i = 0; i < all.length && i < 200 && found.length < 8; i++) {
+      const el = all[i];
+      if (!vis(el) || (needTop && !onTop(el))) continue;
+      found.push({ tag: el.tagName.toLowerCase(), text: text(el).slice(0, 40) });
+    }
+    return found;
+  };
+  for (const box of document.querySelectorAll('[aria-hidden="true"]')) {
+    if (out.hidden.length >= 3) break;
+    if (box.parentElement && box.parentElement.closest('[aria-hidden="true"]')) continue;
+    if (!vis(box)) continue;
+    const found = items(box, true);
+    if (found.length) out.hidden.push({ text: text(box).slice(0, 120), items: found });
+  }
+  // 画面の中央と、その少し上・下（上寄せのモーダル、小さいモーダル）で、いちばん手前にある部品を見る
+  let layer = null;
+  for (const y of [0.5, 0.4, 0.3, 0.6].map((r) => innerHeight * r)) {
+    for (let n = document.elementFromPoint(innerWidth / 2, y); n && n !== document.body && n !== document.documentElement; n = n.parentElement) {
+      const cs = getComputedStyle(n);
+      if (cs.position === "fixed" || (cs.position === "absolute" && Number(cs.zIndex) > 0)) layer = n;
+    }
+    if (layer) break;
+  }
+  if (
+    layer &&
+    !layer.closest(DIALOG) && !layer.querySelector(DIALOG) &&
+    !layer.closest('[aria-hidden="true"]') &&
+    !layer.querySelector('main,[role=main],nav,[role=navigation],header,[role=banner]') &&
+    !layer.closest('main,[role=main],nav,[role=navigation],header,[role=banner]')
+  ) {
+    const t = text(layer);
+    if (t && (layer.textContent || "").length * 2 < (document.body.textContent || "").length) out.front = { text: t.slice(0, 120), items: items(layer, false) };
+  }
+  return out;
+})()`;
+
+async function scanLayers(page: Page): Promise<Layers> {
+  const none: Layers = { frameset: false, hidden: [] };
+  if (page.isClosed()) return none;
+  return Promise.race([page.evaluate(LAYER_SCAN).then((r) => r as Layers, () => none), new Promise<Layers>((r) => setTimeout(() => r(none), 1_500))]);
+}
+
+/** scanLayers の結果を、スナップショットに足す行にする（先頭の行は forBudget がダイアログと同じ順位で前に出す） */
+function layerNotes(l: Layers): string[] {
+  const part = (head: string, p: LayerPart) => [`- ${head}: ${JSON.stringify(p.text)}`, ...p.items.map((i) => `  - <${i.tag}> ${JSON.stringify(i.text)}`)];
+  return [
+    ...(l.front ? part(LAYER_FRONT, l.front) : []),
+    ...l.hidden.flatMap((p) => part(LAYER_HIDDEN, p)),
+  ];
+}
+const LAYER_FRONT = "（role=dialog の無い前面の部品。下の画面の操作を遮っていることがある。中の要素はふつうに指定できる）";
+const LAYER_HIDDEN = '（画面に見えているが aria-hidden="true" の部品。上の一覧には出ず、role では指定できない。text=… か css=… で指定する）';
+
 /**
  * 上限で切る前に並べ替える: 開いているダイアログ → main → そのほか。長いナビゲーション（リンクの多いメニュー）は 1 行にまとめる。
  * 先頭から切ると、ヘッダーとメニューで上限を使い切り、本文が届かない
@@ -1650,7 +1891,7 @@ export function forBudget(snap: string): string {
     if (/^\S/.test(line) || !blocks.length) blocks.push([line]);
     else blocks.at(-1)!.push(line);
   }
-  const rank = (b: string[]) => (/^- (dialog|alertdialog)\b/.test(b[0]) ? 0 : /^- main\b/.test(b[0]) ? 1 : /^（/.test(b[0]) ? -1 : 2);
+  const rank = (b: string[]) => (/^- (dialog|alertdialog)\b/.test(b[0]) || /^- （/.test(b[0]) ? 0 : /^- main\b/.test(b[0]) ? 1 : /^（/.test(b[0]) ? -1 : 2);
   const fold = (b: string[]) => {
     const text = b.join("\n");
     if (!/^- navigation\b/.test(b[0]) || text.length < 800) return text;
@@ -1804,9 +2045,14 @@ function describeOp(name: string, input: Record<string, unknown>): string {
   switch (name) {
     case "goto":
       return `${String(input.path ?? "")} を開く`;
+    case "nav":
+      return NAV_LABEL[input.to as keyof typeof NAV_LABEL] ?? String(input.to ?? "");
     case "act": {
+      // 対象なしの press（フォーカスのある所にキーを送る）
+      if (!t && input.action === "press") return `${String(input.value ?? "")} キーを押す`;
       const verbs: Record<string, string> = {
         click: `${label(t)}を押す`,
+        dblclick: `${label(t)}をダブルクリック`,
         fill: `${label(t)}に${v}を入力`,
         type: `${label(t)}で${v}を打つ`,
         press: `${label(t)}で ${String(input.value ?? "")} キーを押す`,

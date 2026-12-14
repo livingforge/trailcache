@@ -75,7 +75,7 @@ function loadConfig() {
   return c;
 }
 
-const BROWSER_CMDS = new Set(["goto", "act", "check", "snapshot", "probe", "tab", "undo", "use-seed", "save-seed", "resume-replay"]);
+const BROWSER_CMDS = new Set(["goto", "nav", "act", "check", "snapshot", "probe", "tab", "undo", "use-seed", "save-seed", "resume-replay"]);
 const VALUE_FLAGS = new Set([
   "wait",
   "value",
@@ -259,6 +259,9 @@ function browserArgs(cmd, rest, flags) {
         path: rest[0] && !/^[a-z]+:/i.test(rest[0]) && !rest[0].startsWith("/") ? "/" + rest[0] : rest[0],
         step: num(flags.step),
       };
+    case "nav":
+      // nav back | forward | reload: ブラウザの「戻る」「進む」「再読み込み」
+      return { ...common, ...dialog, to: rest[0], step: num(flags.step) };
     case "act":
       return {
         ...common,

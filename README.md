@@ -203,6 +203,9 @@ trailcache act S6@<RUN> click role=button name=削除 --dialog accept --step 2 -
 trailcache check S6@<RUN> dialog_message --value 削除しますか --step 2 --expected 1 --intent "確認ダイアログの文言"
 trailcache act S9@<RUN> click role=button name=メッセージを追加 --prompt お誕生日おめでとう --step 4 --intent "prompt に入力"
 trailcache act S9@<RUN> check label=18-20時 --frame "title=配送日時の指定 exact" --step 3 --intent "iframe の中のラジオ"
+trailcache nav S3@<RUN> back --step 3                     # ブラウザの「戻る」。forward（進む）/ reload（再読み込み）。テストには page.goBack() などが残る
+trailcache act S3@<RUN> dblclick text=受入数 --step 2      # ダブルクリック
+trailcache act S3@<RUN> press --value Escape --step 2     # locator なしの press: フォーカスのある所にキーを送る（モーダルを閉じる、ショートカット）
 trailcache tab S7@<RUN> page --intent "元のタブに戻る"      # 新しいタブ・ウィンドウは自動で切り替わる。tab で一覧・切り替え・--close
 trailcache triage <RUN>             # LLM なし: 既存のテストを実行して仕分ける（kept / fixme / broken / changed / new）
 trailcache replay <RUN>             # LLM なし: 過去に成功したシナリオを再生（仕分けで kept / fixme のものは飛ばす）
@@ -235,6 +238,10 @@ trailcache server start|stop|status
 | ファイルの添付・ダウンロード | `act upload`（`--value` にプロジェクト直下からの相対パス）はファイル入力なら `setInputFiles`、ボタンならファイル選択ダイアログを待って渡すコードを記録。ダウンロードは操作中に始まったものを **自動で捕まえて保存**（`download1`, `download2` …）し、操作の前に `waitForEvent('download')` を置いたコードを記録。ファイル名・中身は `check download_name` / `download_contains` で検証（「含まれない」は `--not`） | `act()`, `endOp()`, `composeCode()` |
 | ドラッグ＆ドロップ | `act drag <つかむ要素> --to "<ドロップ先>"`。ドロップ先も一致が1件のときだけ実行し、`dragTo()` のコードを記録 | `act()` |
 | iframe | ariaSnapshot は iframe の中を含まないので、**iframe ごとの中身と `--frame` の指定方法をスナップショットに付ける**。ロケーターの `frame` から `contentFrame()` のコードを決定的に作る。ブロックしたオリジンの iframe は理由を返す | `frameSections()`, `src/locator.ts` |
+| ブラウザの戻る・進む・再読み込み | `nav back\|forward\|reload`。`goBack()` / `goForward()` / `reload()` のコードを記録する。移る先が無い「戻る」（最初に開いた画面・履歴なし）は実行も記録もしない | `nav()` |
+| frameset（旧式の `<frame>`） | body が無い画面として扱い、frame ごとの中身と `--frame "css=frame[name=…]"` の指定方法をスナップショットに付ける | `ariaPage()`, `frameSections()` |
+| アクセシビリティツリーに出ないモーダル | 見えているのに `aria-hidden="true"` の部品と、`role=dialog` の無い前面の部品（div だけのモーダル）をページの中で探し、スナップショットの先頭に付ける。操作の後の差分にも出る | `scanLayers()`, `layerNotes()` |
+| 「はい」「OK」が 0 件 | 表記の違い（全角の「ＯＫ」、字間に空白のある「は い」）で当たらない要素と、role では当たらないが文言では当たる要素（div だけのボタン）を、指定の書き方と一緒に返す。自動では置き換えない | `nearMisses()` |
 
 ## 知識の蓄積（run をまたいで探索を減らす）
 
@@ -413,6 +420,9 @@ Generator にはこのうち `scenario / feasibility / stepResults / expectedRes
   ページ名は開いた順なので、開いた操作を undo すると、リプレイ時の名前（`tab page2` など）がずれることがある。save-seed は最初のページだけが開いている状態でしか使えない。
 - **ダイアログ**: 1 回の操作で同じページに複数のダイアログが出る場合は `page.on('dialog')` で順番に応答し、操作の後で `removeAllListeners('dialog')` する（そのページのほかの dialog リスナーも外れる）。
   操作の外（タイマーなど）で出たダイアログは dismiss され、テストには残らない。
+- **見え方の手掛かり**: 前面の部品は、画面の左右の中央（高さの 30〜60%）にある `position: fixed`（または z-index 付きの absolute）の部品だけを見る。端に出る部品や、閉じた Shadow DOM の中、alt の無い画像のボタンは見分けられない。
+  操作から 0.25 秒より後に出るモーダルは、その操作の結果には出ない（次の操作・snapshot で見える）。操作の外（タイマーなど）で出た alert は知らせない。
+- **戻る・進む**: 画面マップには遷移として入れない（履歴しだいで行き先が変わるため）。シナリオの順路図には「ブラウザの戻る」などの名前で描く。
 - **iframe**: 入れ子の iframe は 3 階層まで。`--frame` の CLI 指定は 1 階層だけ（入れ子は API 直結モードの `frame.frame` で指定する）。
 - (A) ではトークン使用量がエージェント側の会話にあるためサーバーからは見えず、ダッシュボードにはコマンド実行回数を表示する。
 ## ソースからのビルド

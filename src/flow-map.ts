@@ -183,6 +183,8 @@ export function renderScenarioFlow(report: ExplorationReport, ref: string): stri
 }
 
 function stepLabel(st: RecordedStep): string {
+  // ブラウザの「戻る」「進む」「再読み込み」（記録の種類は goto と同じ）
+  if (st.call?.name === "nav") return ({ back: "ブラウザの戻る", forward: "ブラウザの進む", reload: "再読み込み" } as Record<string, string>)[String(st.call.input?.to)] ?? "直接開く";
   if (st.kind === "goto") return "直接開く";
   if (st.kind === "page") return "タブ切り替え";
   const target = st.call?.input?.target as Parameters<typeof labelOf>[0] | undefined;

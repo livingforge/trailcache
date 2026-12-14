@@ -13,8 +13,10 @@ trailcache begin    <SID>@<RUN> [--no-replay] [--part N]            # 最初に1
              # 出力が長いと全 N 部に分けて 1 部目だけ出す。続きは begin <SID>@<RUN> --part 2 …（表示だけで、探索はやり直さない）。全部読んでから始める
              # --intent "..."（いま何をしようとしているか）はどのコマンドでも省略できる。省略すると操作の内容から自動で付く
 trailcache goto     <SID>@<RUN> <path> --step N
+trailcache nav      <SID>@<RUN> back|forward|reload --step N       # ブラウザの戻る・進む・再読み込み（画面の中の「戻る」ボタンは act click）
 trailcache act      <SID>@<RUN> <action> <locator> [--value V] [--within "<locator>"] [--frame "<locator>"] [--dialog accept|dismiss] [--prompt "入力"] --step N
-             # action: click | fill | type | press | select | check | uncheck | hover | upload | drag
+             # action: click | dblclick | fill | type | press | select | check | uncheck | hover | upload | drag
+             #   press:  locator を省略すると、フォーカスのある所にキーを送る（Escape でモーダルを閉じるなど）
              #   upload: --value にファイル（プロジェクト直下からの相対パス。複数はカンマ区切り）。ファイル入力でもボタンでもよい
              #   drag:   --to "<locator>" にドロップ先
 trailcache check    <SID>@<RUN> <kind> [<locator>] [--value V] [--within "<locator>"] [--frame "<locator>"] --step N [--expected K]
@@ -77,11 +79,12 @@ nth=0  （複数一致時の最後の手段）     title=配送日時の指定
 ```
              # --intent "..." は省略できる（操作の内容から自動で付く）
 trailcache act      <SID>@<RUN> <action> <locator> [--value V] [--within "<locator>"] [--frame "<locator>"] [--dialog accept|dismiss] [--prompt "入力"] --step N
-             # action: click | fill | type（--value の文字を 1 文字ずつ打つ） | press | select | check | uncheck | hover | upload（--value ファイル） | drag（--to "<locator>"）
+             # action: click | dblclick | fill | type（--value の文字を 1 文字ずつ打つ） | press | select | check | uncheck | hover | upload（--value ファイル） | drag（--to "<locator>"）
 trailcache check    <SID>@<RUN> <kind> [<locator>] [--value V] [--within "<locator>"] [--frame "<locator>"] --step N [--expected K]
              # kind: visible | hidden | contains_text | has_text | has_value | count | url_contains | title_contains | dialog_message | page_closed
              #       | download_name | download_contains
              # --not: 否定（含まれない・一致しない）。contains_text / has_text / has_value / url_contains / title_contains / download_* で使える
+trailcache nav      <SID>@<RUN> back|forward|reload --step N       # ブラウザの戻る・進む・再読み込み（画面の中の「戻る」ボタンは act click）
 trailcache tab      <SID>@<RUN> [<page>] [--close]                 # ページ（タブ・ウィンドウ）の一覧 / 切り替え / クローズ
 trailcache probe    <SID>@<RUN> <locator>                          # 一致件数と候補を見る（操作しない）
 trailcache snapshot <SID>@<RUN> [<locator>]                        # 範囲を絞って画面を見る

@@ -18,9 +18,10 @@ note・summary・assumptions・open_questions は日本語で簡潔に書いて�
 const PAGES_DIALOGS_FRAMES = `## 新しいタブ・ウィンドウ / ダイアログ / iframe
 - 操作で新しいタブ・ウィンドウが開くと、自動でそちらに切り替わる（開いた順に page1, page2 …。最初のページは page）。元のページを操作するときは tab で切り替える。ウィンドウが閉じたら開いた元のページに戻る
 - 確認ダイアログ（confirm / prompt / alert）を出す操作には --dialog accept|dismiss を付ける（prompt の入力は --prompt "…"）。付けないと dismiss（キャンセル）になる。ダイアログの文言は、その操作の後に check dialog_message で検証できる
-- iframe の中の要素は --frame で iframe を指定する（snapshot の「iframe の中 [--frame "…"]」に指定方法が出る）。入れ子の iframe は外側から " >> " でつなぐ（--frame "css=iframe >> css=iframe[name=menu]"）
+- iframe・frame（frameset）の中の要素は --frame で指定する（snapshot の「iframe の中 [--frame "…"]」に指定方法が出る）。入れ子の iframe は外側から " >> " でつなぐ（--frame "css=iframe >> css=iframe[name=menu]"）
 - ファイルの添付は act upload（--value にプロジェクト直下からの相対パス。ファイル入力でもボタンでもよい）、ドラッグ＆ドロップは act drag（--to にドロップ先）。
   文字を 1 文字ずつ打つ操作（入力欄でないセルへの数字の打鍵、先頭文字の連続入力で選ぶ一覧）は act type --value "…"（press は 1 キーずつ）。
+- 仕様が「ブラウザの戻る」「再読み込み」と書く手順は nav back|forward|reload（goto で代用しない）
   操作でダウンロードが始まると自動で保存される（download1, download2 …）。ファイル名・中身は check download_name / download_contains で検証する`;
 
 export const EXPLORER_RULES = `あなたはE2Eテストの「探索担当」です。テスト仕様の1シナリオについて、実際のWebアプリをブラウザで操作し、シナリオが実現可能かを確認します。
@@ -114,7 +115,7 @@ export const GENERATOR_RULES = `あなたは Playwright テストの実装担当
   - 申請番号・注文番号など、実行のたびに変わり得る値は探索時の値を書き写さない。画面から読み取って変数に入れ、後の操作・検証で使う（例: const id = (await page.getByRole('heading').textContent())?.match(/TR-\\d+/)?.[0]）
   - 確認コード・ワンタイムパスワードなど、別のページ（メールボックスなど）で読んで入力した値も同じ。探索時のコードやメールの番号（/mail/63 のような URL）は書き写さず、
     テストの中で取得元を開いて最新のものを選び、正規表現で読み取って入力する（新しいページを開いて読むなら context().newPage() を使い、読み終えたら閉じる）
-- 新しいタブ・ウィンドウ（waitForEvent('popup') / waitForEvent('close')）、ダイアログへの応答（page.once('dialog', …)）、iframe（contentFrame()）、ダウンロード（waitForEvent('download')）、ファイル選択（waitForEvent('filechooser') / setInputFiles）の検証済みコードは、行の順序も含めてそのまま使う（ダイアログの応答・イベントの待ち受けは操作より前に置く必要がある）。page1・download1 などの変数もそのまま使う
+- 新しいタブ・ウィンドウ（waitForEvent('popup') / waitForEvent('close')）、ダイアログへの応答（page.once('dialog', …)）、iframe（contentFrame()）、ダウンロード（waitForEvent('download')）、ファイル選択（waitForEvent('filechooser') / setInputFiles）、ブラウザの戻る・進む・再読み込み（goBack() / goForward() / reload()）の検証済みコードは、行の順序も含めてそのまま使う（ダイアログの応答・イベントの待ち受けは操作より前に置く必要がある）。page1・download1 などの変数もそのまま使う
 - テスト名は "<ID>: <タイトル>"`;
 
 /**

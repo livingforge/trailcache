@@ -267,7 +267,7 @@ function describeCall(c: ToolCall): string {
     kind?: string;
     value?: string;
     target?: LocatorSpec;
-    to?: LocatorSpec;
+    to?: LocatorSpec | string;
     expected?: number;
     dialog?: string;
     prompt_text?: string;
@@ -281,8 +281,10 @@ function describeCall(c: ToolCall): string {
   const body =
     c.name === "goto"
       ? `goto ${i.path}${dlg}`
+      : c.name === "nav"
+        ? `nav ${String(i.to)}${dlg}`
       : c.name === "act"
-        ? `act ${i.action}${tgt}${i.to ? ` to=${toCode(i.to)}` : ""}${val}${dlg}`
+        ? `act ${i.action}${tgt}${i.to && typeof i.to !== "string" ? ` to=${toCode(i.to)}` : ""}${val}${dlg}`
         : c.name === "check"
           ? `check ${i.kind}${i.not ? " --not" : ""}${tgt}${val}${i.expected ? ` (期待結果${i.expected})` : ""}`
           : c.name === "tab"

@@ -6,7 +6,7 @@
    - 「全 N 部に分けています」と出たら、`{{cli}} begin <SID>@<RUN> --part 2` …で残りも表示し、最後の部まで読んでから操作を始める（表示するだけで、探索はやり直さない）
    - 「探索は完了しました（finish 不要）」と出たら、過去の操作の再生だけで確認済み。何もせず最終返答をする
    - 「リプレイからの引き継ぎ」が出たら、ブラウザは再生済みの続きの状態。失敗した操作の代わりを探して実行し、成功したら `resume-replay` で残りを再生する
-2. ブラウザ操作は `{{cli}} goto|act|check|snapshot|probe|tab|batch|use-seed|save-seed|resume-replay <SID>@<RUN> ...` で行う（ボタンの分類は `classify`）。
+2. ブラウザ操作は `{{cli}} goto|nav|act|check|snapshot|probe|tab|batch|use-seed|save-seed|resume-replay <SID>@<RUN> ...` で行う（ボタンの分類は `classify`）。
    begin に「このシナリオの共通操作」が出たら、そのとおりに seed を使う（前提は最初に `use-seed <seed>`、手順の中のログインは `use-seed <seed> --step N`。ログイン画面を自分で操作しない）。
    seed が無い前提は自分で満たして save-seed する（begin のルール参照）。`--intent` は書かなくてよい（操作の内容から自動で付く）。
    新しいタブ・ウィンドウは自動で切り替わる（戻るときは `tab page`）。確認ダイアログを出す操作には `--dialog accept|dismiss`（prompt は `--prompt "…"`）、iframe の中の要素には `--frame "…"` を付ける。
