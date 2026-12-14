@@ -214,7 +214,7 @@ export async function runReplay(o: { browser: Browser; scenario: Scenario; cache
   { ok: true; report: ExplorationReport } | { ok: false; reason: string }
 > {
   const started = Date.now();
-  const session = new BrowserSession(o.browser, { runDir: o.runDir, scenarioId: o.scenario.id, events: o.events, baseURL: config.baseURL });
+  const session = new BrowserSession(o.browser, { runDir: o.runDir, scenarioId: o.scenario.id, events: o.events, baseURL: config.baseURL, loginWaitMs: 10 * 60_000 });
   await session.start();
   o.events.emit("scenario_start", { title: o.scenario.title, mode: "replay" }, o.scenario.id);
   try {

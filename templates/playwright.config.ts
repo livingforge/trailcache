@@ -12,6 +12,8 @@ import { defineConfig } from "@playwright/test";
 const tcFile = path.resolve("trailcache.config.json");
 const tc = fs.existsSync(tcFile) ? JSON.parse(fs.readFileSync(tcFile, "utf8")) : {};
 const workers = String(process.env.TRAILCACHE_WORKERS ?? tc.workers ?? 1);
+// テストの終わりにログアウトする設定（logoutOnEnd）を、seed の関数（tests/seeds）が読む環境変数に写す（手で実行したときも効くように）
+if (process.env.TRAILCACHE_LOGOUT === undefined && tc.logoutOnEnd !== undefined) process.env.TRAILCACHE_LOGOUT = tc.logoutOnEnd ? "1" : "0";
 
 export default defineConfig({
   // この設定ファイルの隣の tests/（generated・pages・seeds）

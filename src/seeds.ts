@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { config } from "./config.ts";
-import { q } from "./locator.ts";
+import { q, toCode, type LocatorSpec } from "./locator.ts";
 import type { RecordedStep, ToolCall } from "./schema.ts";
 
 /**
@@ -48,6 +48,20 @@ export interface Seed {
    * テスト・探索・クロールはそのページを「最初のページ（page）」として続ける
    */
   endPage?: string;
+  /**
+   * ログアウトの操作（押すリンク・ボタン）。seed-login・save-seed が、ログイン後の画面から名前で見つけて覚える（違っていれば、人がここを書き換える）。
+   * verified: 実際に押して、ログアウトできた（ログイン画面に戻った・ウィンドウが閉じた）ことを確かめた
+   */
+  logout?: { target: LocatorSpec; verified?: boolean };
+  /**
+   * この seed でログインした処理の終わりにログアウトするか。未指定なら全体の設定（TRAILCACHE_LOGOUT=1 でログアウトする）に従う。
+   * 利用者ごとに変えたいとき（同時ログインを断るのが特定の権限だけ、など）に書く
+   */
+  logoutOnEnd?: boolean;
+  /**
+   * この seed の利用者を、同時に 1 つの処理だけが使うようにするか。未指定なら全体の設定（TRAILCACHE_EXCLUSIVE_LOGIN=1）に従う
+   */
+  exclusive?: boolean;
   createdAt: string;
   createdBy: string;
 }
@@ -58,6 +72,9 @@ export const SEED_NAME = /^[A-Za-z0-9][\w-]{0,40}$/;
 export const seedSwitchesPage = (seed: Seed | undefined): boolean => !!seed && (!!seed.endPage || seed.steps.some((s) => !!s.rebind));
 /** テストに書く seed の呼び出し（1 行） */
 export const seedCallCode = (name: string): string => `${seedSwitchesPage(getSeed(name)) ? "page = " : ""}await seeds[${q(name)}](page);`;
+
+/** この seed でログインした処理（探索・クロールなど）の終わりにログアウトするか（操作を覚えていて、設定で選ばれているとき） */
+export const seedLogsOut = (seed: Seed | undefined): boolean => !!seed?.logout && (seed.logoutOnEnd ?? config.logoutOnEnd);
 
 const seedsDir = () => path.join(config.knowledgeDir, "seeds");
 export const seedsModulePath = () => path.join(config.seedTestsDir, "index.ts");
@@ -98,7 +115,7 @@ export function deleteSeed(name: string): void {
   fs.rmSync(path.join(seedsDir(), `${name}.json`), { force: true });
   if (writeSeedsModule()) return;
   if (fs.existsSync(seedsModulePath()))
-    fs.writeFileSync(seedsModulePath(), `// 自動生成（trailcache save-seed）。seed はありません。\nimport type { Page } from '@playwright/test';\n\nexport const seeds: Record<string, (page: Page) => Promise<Page>> = {};\n`);
+    fs.writeFileSync(seedsModulePath(), `// 自動生成（trailcache save-seed）。seed はありません。\nimport type { Page } from '@playwright/test';\n\nexport const seeds: Record<string, (page: Page) => Promise<Page>> = {};\n\nexport async function logoutAll(): Promise<void> {}\n`);
 }
 
 /**
@@ -118,6 +135,13 @@ export function writeSeedsModule(): string | undefined {
     `// テストごとに前提（ログイン済みなど）を検証済みの操作で満たします。ログイン状態を共有しないので、`,
     `// あるテストがログアウトしても、ほかのテストには影響しません。`,
     `import { ${usesExpect ? "expect, " : ""}type Page } from '@playwright/test';`,
+    ``,
+    `// テストの終わりのログアウト（生成テストの afterEach が logoutAll() を呼ぶ）。ログアウトの操作を覚えている seed だけが対象で、`,
+    `// するかどうかは TRAILCACHE_LOGOUT=1（seed ごとの logoutOnEnd があればそちら）で決まる。既定はログアウトしない`,
+    `const pending: (() => Promise<void>)[] = [];`,
+    `export async function logoutAll(): Promise<void> {`,
+    `  for (const logout of pending.splice(0).reverse()) await logout().catch(() => {});`,
+    `}`,
     ``,
     `export const seeds: Record<string, (page: Page) => Promise<Page>> = {`,
     ...seeds.flatMap((seed) => [
@@ -139,6 +163,7 @@ export function writeSeedsModule(): string | undefined {
       ...(seed.endPage ? [`    page = ${seed.endPage};`] : []),
       // 画面遷移（ログイン後のリダイレクトなど）が終わるのを待つ
       ...(seed.endPath ? [`    await page.waitForURL((u) => u.pathname === ${q(seed.endPath)});`] : []),
+      ...logoutLines(seed),
       `    return page;`,
       `  },`,
     ]),
@@ -147,6 +172,22 @@ export function writeSeedsModule(): string | undefined {
   ];
   fs.writeFileSync(file, out.join("\n"));
   return file;
+}
+
+/** seed の関数の終わり: テストの終わりにログアウトする操作を予約する（確認ダイアログは OK。すでにログアウト済み・ウィンドウが閉じていれば何もしない） */
+function logoutLines(seed: Seed): string[] {
+  if (!seed.logout || seed.logoutOnEnd === false) return [];
+  const when = seed.logoutOnEnd === true ? "" : `if (process.env.TRAILCACHE_LOGOUT === '1') `;
+  return [
+    `    ${when}pending.push(async () => {`,
+    `      if (page.isClosed()) return;`,
+    `      page.once('dialog', (d) => void d.accept().catch(() => {}));`,
+    // ログアウトが今の画面に無ければ（メニューの画面にだけある、など）、seed の終わりの画面を開いてから押す
+    ...(seed.endPath ? [`      if ((await ${toCode(seed.logout.target)}.count()) === 0) await page.goto(${q(seed.endPath)});`] : []),
+    `      await ${toCode(seed.logout.target)}.click({ timeout: 5000 });`,
+    `      await page.waitForLoadState().catch(() => {});`,
+    `    });`,
+  ];
 }
 
 /** その操作の後に操作対象になっているページの変数名（付け替えた後は page） */
@@ -163,13 +204,19 @@ function removeLegacySetupFiles(): void {
 }
 
 /** begin / API モードの初期メッセージに載せる一覧 */
+/** 前提に一致しない seed を説明付きで並べる数。これを超えた分は名前だけ（seed が増えても begin の出力が長くなりすぎないように） */
+const SEEDS_DETAILED = 10;
+
 export function renderSeeds(preconditions: string[]): string {
   const seeds = listSeeds();
   if (!seeds.length) return "";
-  const lines = seeds.map((s) => {
-    const match = s.covers.some((c) => preconditions.some((p) => similar(p, c)));
-    return `- ${s.name}${match ? "（このシナリオの前提に一致しそう）" : ""}: ${s.covers.join("、")}（${s.steps.length} 操作${s.base ? `、${s.base} の上に構築` : ""}）`;
-  });
+  const line = (s: Seed, match: boolean) =>
+    `- ${s.name}${match ? "（このシナリオの前提に一致しそう）" : ""}: ${s.covers.join("、")}（${s.steps.length} 操作${s.base ? `、${s.base} の上に構築` : ""}）`;
+  const matched = seeds.filter((s) => s.covers.some((c) => preconditions.some((p) => similar(p, c))));
+  const others = seeds.filter((s) => !matched.includes(s));
+  const lines = [...matched.map((s) => line(s, true)), ...others.slice(0, SEEDS_DETAILED).map((s) => line(s, false))];
+  const rest = others.slice(SEEDS_DETAILED);
+  if (rest.length) lines.push(`- ほか ${rest.length} 件（名前のみ）: ${rest.map((s) => s.name).join("、")}`);
   return lines.join("\n");
 }
 

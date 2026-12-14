@@ -63,11 +63,14 @@ function loadConfig() {
     model: "TRAILCACHE_MODEL",
     workers: "TRAILCACHE_WORKERS",
     dashboardPort: "DASHBOARD_PORT",
+    logoutOnEnd: "TRAILCACHE_LOGOUT",
+    exclusiveLogin: "TRAILCACHE_EXCLUSIVE_LOGIN",
   };
   for (const [key, env] of Object.entries(map)) {
     const v = c[key];
     if (v === undefined || v === null || v === "" || process.env[env] !== undefined) continue;
-    process.env[env] = Array.isArray(v) ? v.join(",") : String(v);
+    // true / false の設定は、環境変数では 1 / 0
+    process.env[env] = Array.isArray(v) ? v.join(",") : typeof v === "boolean" ? (v ? "1" : "0") : String(v);
   }
   return c;
 }
@@ -101,6 +104,7 @@ const VALUE_FLAGS = new Set([
   "run",
   "summary",
   "users",
+  "part",
 ]);
 /** 何度でも付けられるオプション（finish の手順ごと・期待結果ごとの結果など）。値は配列になる */
 const REPEAT_FLAGS = new Set(["step-result", "expected-result", "question", "assume"]);
@@ -419,6 +423,9 @@ const envKey = () => {
     path.resolve(root, process.env.TRAILCACHE_KNOWLEDGE_DIR ?? path.join(out, "knowledge")),
     path.resolve(root, out),
     process.env.TRAILCACHE_ALLOWED_ORIGINS ?? "",
+    // 終わりにログアウトするか・同じ利用者を同時に 1 つに絞るか（サーバーが起動時に読むので、変えたら再起動する）
+    process.env.TRAILCACHE_LOGOUT === "1",
+    process.env.TRAILCACHE_EXCLUSIVE_LOGIN === "1",
   ]);
 };
 
@@ -657,7 +664,8 @@ async function main() {
       result = await send(cmd, { run_id: positional[0] });
       break;
     case "begin":
-      result = await send("begin", { ...parseTarget(positional[0]), ...(flags["no-replay"] ? { no_replay: true } : {}) });
+      // 出力が長いと分けて返る。--part N はその続きを表示するだけ（探索はやり直さない）
+      result = await send("begin", { ...parseTarget(positional[0]), ...(flags["no-replay"] ? { no_replay: true } : {}), ...(flags.part ? { part: num(flags.part) } : {}) });
       break;
     case "gen-input":
       result = await send(cmd, { ...parseTarget(positional[0]), ...(flags.full ? { full: true } : {}) });

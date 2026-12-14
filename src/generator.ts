@@ -30,7 +30,11 @@ export function draftTest(report: ExplorationReport, opts: { pom?: PomModel; res
   const usesSeeds = !!report.seed || codes.some((c) => c.includes("await seeds["));
   const out: string[] = [`import { test, expect } from '@playwright/test';`];
   if (pageClasses.length) out.push(`import { ${pageClasses.map((c) => c.className).join(", ")} } from ${q(pomImportPath())};`);
+  // テストの終わりのログアウト: 使う seed がログアウトの操作を覚えているときだけ（するかどうかは実行時に TRAILCACHE_LOGOUT / seed の logoutOnEnd で決まる）
+  const seedNames = new Set([...(report.seed ? [report.seed] : []), ...codes.flatMap((c) => [...c.matchAll(/await seeds\['([^']+)'\]/g)].map((m) => m[1]))]);
+  const logsOut = !blocked && [...seedNames].some((n) => { const sd = getSeed(n); return !!sd?.logout && sd.logoutOnEnd !== false; });
   if (usesSeeds) out.push(`import { seeds } from ${q(seedsImportPath())};`);
+  if (logsOut) out.push(`import { logoutAll } from ${q(seedsImportPath())};`);
   out.push(``);
   out.push(`// 探索結果: ${report.feasibility} — ${report.summary}`);
   for (const a of report.assumptions) out.push(`// 前提(仮定): ${a}`);
@@ -42,6 +46,14 @@ export function draftTest(report: ExplorationReport, opts: { pom?: PomModel; res
       `test.beforeEach(async ({ page }) => {`,
       `  // データを初期状態に戻す（仕様の共通事項）。ほかのテストの後に実行しても同じ結果になるようにする`,
       `  await page.request.${opts.reset.method.toLowerCase()}(${q(opts.reset.url)});`,
+      `});`,
+      ``,
+    );
+  if (logsOut)
+    out.push(
+      `test.afterEach(async () => {`,
+      `  // seed でログインした利用者をログアウトする（TRAILCACHE_LOGOUT=1 のとき。失敗したテストの後も、ログインしたまま残さない）`,
+      `  await logoutAll();`,
       `});`,
       ``,
     );

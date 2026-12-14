@@ -9,7 +9,7 @@ import path from "node:path";
 import { chromium, type Browser } from "@playwright/test";
 import { z } from "zod";
 import { ensureApp } from "./app.ts";
-import { explorerBriefing, writeSourceHints } from "./briefing.ts";
+import { briefingSections, writeSourceHints } from "./briefing.ts";
 import { BrowserSession, browserToolSpecs, emitMapUpdate, executeLogged, undeclaredText, undeclaredUses } from "./browser-tools.ts";
 import { fileURLToPath } from "node:url";
 import { CLI, config } from "./config.ts";
@@ -33,6 +33,7 @@ import { renderMarkdown } from "./report.ts";
 import { DECISION_LABEL, DECISIONS, generationBlockedReason, readReview, writeReview, type Decision, type ReviewEntry } from "./review.ts";
 import { FinishShape, ScenarioSchema, type ExplorationReport, type FinishInput, type Scenario } from "./schema.ts";
 import { deleteSeed, getSeed, listSeeds, saveSeed, SEED_NAME, seedCallCode, type Seed } from "./seeds.ts";
+import { loginKey } from "./login-lock.ts";
 import { parseSpecDetailed, readSpecText, specPreamble } from "./spec-parser.ts";
 import { readTestIndex, recordTest } from "./test-index.ts";
 
@@ -107,7 +108,7 @@ const schemas: Record<string, z.ZodType> = {
   plan: z.object({ run_id: z.string(), users: z.array(UserZ).optional() }),
   prepare: z.object({ run_id: z.string() }),
   "auto-gen": z.object({ run_id: z.string(), only: z.array(z.string()).optional(), all: z.boolean().optional() }),
-  begin: z.object({ ...Ids, no_replay: z.boolean().optional() }),
+  begin: z.object({ ...Ids, no_replay: z.boolean().optional(), part: z.number().int().positive().optional() }),
   finish: z.object({ ...Ids, ...FinishShape }),
   report: z.object({ run_id: z.string() }),
   status: z.object({ run_id: z.string() }),
@@ -177,6 +178,8 @@ export class TrailcacheService {
   /** ドラフトをそのまま実行して落ちたときの出力（生成担当がそこだけ直す。key: `${runId}/${scenarioId}`） */
   private draftFailures = new Map<string, { output: string; errorContext?: string }>();
   private browser?: Promise<Browser>;
+  /** 長くて分けた begin の出力（key: `${runId}/${scenarioId}`）。begin --part N で 2 部目以降を返す */
+  private beginPages = new Map<string, string[]>();
   /** 時間のかかるコマンドの実行（key: コマンド + 引数）。CLI への応答は待ち時間で区切り、同じコマンドの再実行で続きを待つ */
   private jobs = new Map<string, Job>();
   /** 実行中の工程（run ごと。区切って返すときに進み具合として見せる） */
@@ -236,7 +239,8 @@ export class TrailcacheService {
         case "auto-gen":
           return await this.autoGen(args.run_id, args.only, args.all);
         case "begin":
-          return await this.begin(args.run_id, args.scenario_id, args.no_replay);
+          if (args.part) return this.beginPart(args.run_id, args.scenario_id, args.part);
+          return this.paged(await this.begin(args.run_id, args.scenario_id, args.no_replay), args.run_id, args.scenario_id);
         case "finish":
           return await this.finish(args);
         case "report":
@@ -407,7 +411,34 @@ export class TrailcacheService {
       );
     const seeds = listSeeds();
     // 前提の seed がすでにあるなら、作る役のシナリオを待たなくてよい
-    const waves = wavesOf(need, plan, (sid, dep) => plan.scenarios[sid]?.prefix?.donor === dep || !seedForScenario(plan, sid, seeds));
+    const byDeps = wavesOf(need, plan, (sid, dep) => plan.scenarios[sid]?.prefix?.donor === dep || !seedForScenario(plan, sid, seeds));
+    // 同じ ID で同時にログインしない設定: 同じ利用者を使うシナリオを、同じ段（並列）に置かない。
+    // 使う利用者 = 前提の seed と、手順の中のログイン。分からないシナリオ（探索の中でログインする）は、1 件だけの段にする
+    const usersOf = (sid: string): Set<string> => {
+      const keys = new Set<string>();
+      const pre = seedForScenario(plan, sid, seeds);
+      if (pre) keys.add(loginKey(pre));
+      for (const l of plan.scenarios[sid]?.logins ?? []) {
+        const u = plan.users.find((x) => x.name === l.user);
+        const sd = getSeed(l.user);
+        keys.add(sd ? loginKey(sd) : `id:${u?.user ?? l.user}`);
+      }
+      return keys;
+    };
+    const waves = !config.exclusiveLogin
+      ? byDeps
+      : byDeps.flatMap((wave) => {
+          const bins: { ids: string[]; keys: Set<string>; alone: boolean }[] = [];
+          for (const sid of wave) {
+            const keys = usersOf(sid);
+            const bin = keys.size ? bins.find((b) => !b.alone && ![...keys].some((k) => b.keys.has(k))) : undefined;
+            if (bin) {
+              bin.ids.push(sid);
+              for (const k of keys) bin.keys.add(k);
+            } else bins.push({ ids: [sid], keys, alone: !keys.size });
+          }
+          return bins.map((b) => b.ids);
+        });
     const why = (sid: string) => {
       const sp = plan.scenarios[sid];
       const notes = [
@@ -419,7 +450,11 @@ export class TrailcacheService {
     return (
       `## 探索の順番（trailcache-explorer を段ごとに並列で起動。同時に最大3つ。${prompt}）\n` +
       waves.map((w, i) => `${i + 1} 段目${i ? "（前の段が終わってから）" : ""}: ${w.map(why).join(", ")}`).join("\n") +
-      (waves.length > 1 ? `\n（後の段のシナリオは、前の段が作った seed・検証済みの操作を LLM なしで再生してから始まる）` : "")
+      (waves.length > 1 ? `\n（後の段のシナリオは、前の段が作った seed・検証済みの操作を LLM なしで再生してから始まる）` : "") +
+      (config.exclusiveLogin
+        ? `\n（同じ ID で同時にログインしない設定（TRAILCACHE_EXCLUSIVE_LOGIN）: 同じ利用者を使うシナリオは別の段に分けてある。段の順を守り、前の段が finish してから次を起動する。` +
+          `use-seed が「いま … が使っています」を返したら、その処理が終わるのを待ってやり直す）`
+        : "")
     );
   }
 
@@ -659,18 +694,63 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
       }
     }
     this.live.set(key, { session, scenario, started, toolCalls: 0 });
-    if (handoffText)
+    // 並びは「このシナリオに固有で欠かせないもの → ルール・コマンド → 参考情報」。
+    // 出力が長いとエージェントのツールが後ろを切ってファイルに回す（探索担当はそれを読めない）ので、切れて困るものほど前に置く
+    if (handoffText) {
       // 引き継ぎ: 失敗した操作を直すのに要るものだけ（短いルール・使うコマンド・シナリオ・引き継ぎ本文）でトークンを減らす
+      const b = briefingSections({ runDir: run.dir, scenario, context: run.context, handoff: true });
       return ok(
-        `${HANDOFF_RULES}\n\n## コマンド（${sid}@${runId} を毎回指定）\n${referenceSection("引き継ぎ").replace(/^## 引き継ぎ\n+/, "")}\n\n` +
-          `${explorerBriefing({ runDir: run.dir, scenario, context: run.context, handoff: true })}\n\n## シナリオ\n${JSON.stringify(scenario)}\n\n${handoffText}`,
+        [
+          BEGIN_PREFACE,
+          `## シナリオ\n${JSON.stringify(scenario)}`,
+          handoffText,
+          b.review,
+          b.context,
+          b.origins,
+          HANDOFF_RULES,
+          `## コマンド（${sid}@${runId} を毎回指定）\n${referenceSection("引き継ぎ").replace(/^## 引き継ぎ\n+/, "")}`,
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
       );
+    }
     const commons = renderScenarioPlan(this.planOf(run), scenario, { prefixReplayed: !!prefixText });
+    const b = briefingSections({ runDir: run.dir, scenario, context: run.context, commons });
     return ok(
-      `${EXPLORER_RULES}\n\n## このモードのコマンド（${sid}@${runId} を毎回指定）\n${referenceSection("探索")}\n\n` +
-        `${explorerBriefing({ runDir: run.dir, scenario, context: run.context, commons })}\n\n## シナリオ\n${JSON.stringify(scenario, null, 2)}` +
-        (prefixText ? `\n\n${prefixText}` : ""),
+      [
+        BEGIN_PREFACE,
+        `## シナリオ\n${JSON.stringify(scenario, null, 2)}`,
+        prefixText,
+        b.commons,
+        b.review,
+        b.context,
+        b.origins,
+        b.seeds,
+        EXPLORER_RULES,
+        `## このモードのコマンド（${sid}@${runId} を毎回指定）\n${referenceSection("探索")}`,
+        b.source,
+        b.map,
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
     );
+  }
+
+  /** begin の出力が長ければ分けて 1 部目だけ返す（残りは begin --part N）。短ければそのまま */
+  private paged(r: CmdResult, runId: string, sid: string): CmdResult {
+    const key = `${runId}/${sid}`;
+    this.beginPages.delete(key);
+    if (r.isError) return r;
+    const pages = splitPages(r.text, `${sid}@${runId}`);
+    if (pages.length > 1) this.beginPages.set(key, pages);
+    return ok(pages[0]);
+  }
+
+  private beginPart(runId: string, sid: string, part: number): CmdResult {
+    const pages = this.beginPages.get(`${runId}/${sid}`);
+    if (!pages) return fail(`${sid}@${runId} の begin の続きはありません（--part は、begin の出力が分かれたときに続きを表示するだけ。先に begin ${sid}@${runId} を実行する）`);
+    if (part > pages.length) return fail(`begin ${sid}@${runId} の出力は全 ${pages.length} 部です（--part は 1〜${pages.length}）`);
+    return ok(pages[part - 1]);
   }
 
   // ---- ログインの seed（推定でできなければ探索担当に任せる） --------------------------------
@@ -728,6 +808,14 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
       fillGuard: (v) => v === t.user || v === t.password || run.context.includes(v),
     });
     await session.start();
+    // 同じ ID で同時にログインしない設定: この利用者を使う番を取る（ほかの処理が使っていれば、終わってからやり直してもらう）
+    if (config.exclusiveLogin) {
+      const busy = await session.holdLogin(`id:${t.user}`);
+      if (busy) {
+        await session.stop();
+        return fail(busy);
+      }
+    }
     const scenario: Scenario = {
       id: sid,
       title: `ログインの seed を作る（${t.name}）`,
@@ -785,7 +873,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
   /** seed を新しいブラウザコンテキストで再生し、アプリに戻っていてログイン画面のままでないことを確かめる */
   private async verifySeed(name: string): Promise<{ ok: boolean; reason?: string }> {
     const dir = path.resolve(".trailcache", "seed-verify");
-    const s = new BrowserSession(await this.getBrowser(), { runDir: dir, scenarioId: `verify-${name}`, events: new EventLog(dir, true), baseURL: config.baseURL });
+    const s = new BrowserSession(await this.getBrowser(), { runDir: dir, scenarioId: `verify-${name}`, events: new EventLog(dir, true), baseURL: config.baseURL, loginWaitMs: 10 * 60_000 });
     await s.start();
     try {
       const r = await s.execute("use-seed", { name, intent: "保存した seed でログインできるか確かめる" });
@@ -794,6 +882,8 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
       if (await isLoginScreen(s.page)) return { ok: false, reason: `再生後の画面 ${new URL(s.page.url()).pathname} がログイン画面のまま` };
       // 確認コードを打った記録は、次の再生では通らない（コードが毎回変わる）。その手前の入力画面で止まる seed も同じ
       const extra = await extraAuthStep(s.page);
+      // ログアウトの操作をまだ確かめていなければ、ここで押して確かめる（このセッションはどのみち閉じる）
+      if (!extra && getSeed(name)?.logout && getSeed(name)?.logout?.verified === undefined) await s.verifyLogout().catch(() => {});
       if (extra) return { ok: false, reason: `再生後の画面 ${new URL(s.page.url()).pathname} が二段階認証の入力（${extra}）。確認コードは毎回変わるので seed にできない` };
       return { ok: true };
     } finally {
@@ -1489,6 +1579,51 @@ function modeNote(r: ExplorationReport): string {
   if (r.mode === "replay") return "（リプレイ）";
   if (r.replayed !== undefined) return `（リプレイ ${r.replayed} 件 + 探索 ${r.steps.length - r.replayed} 件）`;
   return "";
+}
+
+/** begin の冒頭。シナリオを先に、ルールを後ろに並べているので、全部読んでから始めるよう念を押す */
+const BEGIN_PREFACE = "探索の開始です。シナリオと今の状況を先に、探索のルール・コマンドを後ろに載せています。最後まで読み、ルールに従って操作してください。";
+
+/**
+ * begin の 1 部あたりの上限（文字数）。エージェントのツールは長い出力の後ろを切ってファイルに回し
+ * （Claude Code の Bash は既定で 30,000 字）、探索担当（シェルは trailcache のコマンドだけ）はそれを読めない。余裕を見てこれ以下で分ける
+ */
+export const BEGIN_PAGE_CHARS = 11_500;
+
+/**
+ * 長いテキストを「## 」の節の境目で分ける（1 節が長すぎれば行の境目、1 行が長すぎればその途中で）。
+ * 2 部以上になったら、1 部目の先頭に全体の部数と続きの出し方を、各部の末尾に次の部の出し方を書く
+ */
+export function splitPages(text: string, ref: string, max = BEGIN_PAGE_CHARS): string[] {
+  if (text.length <= max) return [text];
+  const budget = max - 400; // 見出し・案内の分
+  const pieces: string[] = [];
+  for (const block of text.split(/\n(?=## )/)) {
+    if (block.length <= budget) {
+      pieces.push(block);
+      continue;
+    }
+    for (const line of block.split("\n")) for (let i = 0; i < Math.max(line.length, 1); i += budget) pieces.push(line.slice(i, i + budget));
+  }
+  const bodies: string[] = [];
+  let cur = "";
+  for (const p of pieces) {
+    if (cur && cur.length + 1 + p.length > budget) {
+      bodies.push(cur);
+      cur = p;
+    } else cur = cur ? `${cur}\n${p}` : p;
+  }
+  if (cur) bodies.push(cur);
+  const n = bodies.length;
+  const cmd = (k: number) => `${CLI} begin ${ref} --part ${k}`;
+  return bodies.map((body, i) => {
+    const head =
+      i === 0
+        ? `（この出力は長いので全 ${n} 部に分けています。これは 1 部目。続きは \`${cmd(2)}\` 〜 \`--part ${n}\` で表示し、全部読んでから操作を始めること。--part は表示するだけで、ブラウザの状態は変わらない）\n\n`
+        : `（begin ${ref} の ${i + 1} / ${n} 部）\n\n`;
+    const tail = i < n - 1 ? `\n\n→ 続き: \`${cmd(i + 2)}\`` : `\n\n（begin ${ref} の出力はここまで）`;
+    return head + body + tail;
+  });
 }
 
 function rel(p: string): string {

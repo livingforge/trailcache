@@ -8,8 +8,11 @@ import { config } from "./config.ts";
 import { LocatorZ, q, toCli, toCode, toLocator, type LocatorSpec } from "./locator.ts";
 import type { EventLog } from "./events.ts";
 import type { DialogRecord, RecordedStep, ToolCall } from "./schema.ts";
-import { isScreenUrl, recordSteps, urlPattern, type MapDiff } from "./screen-map.ts";
-import { getSeed, listSeeds, saveSeed, SEED_NAME, seedCallCode, type Seed } from "./seeds.ts";
+import { isScreenUrl, loadScreenMap, recordSteps, urlPattern, type MapDiff } from "./screen-map.ts";
+import { getSeed, listSeeds, saveSeed, SEED_NAME, seedCallCode, seedLogsOut, type Seed } from "./seeds.ts";
+import { findLogout, pressLogout } from "./logout.ts";
+import { isLoginScreen } from "./auth-gate.ts";
+import { acquireLogin, loginKey, loginLabel, releaseLogin, seedIsExclusive } from "./login-lock.ts";
 
 /**
  * 探索用のブラウザツール群。公式 MCP との違い（トークン節約・精度のための工夫）:
@@ -293,6 +296,11 @@ export class BrowserSession {
        * false を返した値の fill / type は実行しない
        */
       fillGuard?: (value: string) => boolean;
+      /**
+       * 同じ利用者をほかの処理が使っているとき（TRAILCACHE_EXCLUSIVE_LOGIN=1）、空くのを待つ時間。既定 90 秒
+       * （探索担当のコマンドは長く待てないので、待ち切れなければ「使用中」を返してやり直させる）。機械の処理（クロールなど）は長く待つ
+       */
+      loginWaitMs?: number;
     },
   ) {
     this.tracePath = path.join(opts.runDir, "traces", `${opts.scenarioId}.zip`);
@@ -334,7 +342,81 @@ export class BrowserSession {
     });
   }
 
+  /** このセッションで最後にログインに使った seed（終わりにログアウトするかを決める） */
+  private loginSeed?: string;
+
+  /**
+   * 設定（TRAILCACHE_LOGOUT=1 / seed の logoutOnEnd）で選ばれていれば、seed が覚えているログアウトの操作をする（記録には入れない）。
+   * 手順の中ですでにログアウトしている・ウィンドウが閉じている・操作が見つからないときは何もしない。戻り値は行った内容（しなければ undefined）
+   */
+  async logout(o: { force?: boolean } = {}): Promise<string | undefined> {
+    const seed = this.loginSeed ? getSeed(this.loginSeed) : undefined;
+    this.loginSeed = undefined;
+    if (!seed?.logout || !(o.force || seedLogsOut(seed)) || !this.context) return undefined;
+    // ログアウトは業務の画面（seed が終わったウィンドウ）にある。操作中のページ → ほかの開いているページの順に探す
+    const pages = [this.page, ...this.openPages().filter((p) => p !== this.page)].filter((p) => p && !p.isClosed());
+    const saved = this.dialogPolicy;
+    this.dialogPolicy = { response: "accept" };
+    try {
+      for (const p of pages) if (await pressLogout(p, seed.logout.target)) return `seed '${seed.name}' のログアウトの操作をしました`;
+      // どのページにもログアウトが無い（ログアウトはメニューの画面にだけある、など）: 操作を見つけた画面（seed の終わりの画面）を開いてから押す
+      const main = pages[0];
+      if (main && seed.endPath && !(await isLoginScreen(main).catch(() => false))) {
+        await main.goto(seed.endPath, { timeout: 10_000 }).catch(() => {});
+        if (await pressLogout(main, seed.logout.target)) return `seed '${seed.name}' のログアウトの操作をしました（${seed.endPath} を開いてから）`;
+      }
+    } finally {
+      this.dialogPolicy = saved;
+    }
+    return undefined;
+  }
+
+  /**
+   * seed が覚えたログアウトの操作を実際に押して、ログアウトできるか確かめ、結果を seed に残す（seed を作った直後・確かめた直後の、
+   * どのみち閉じるセッションで行う）。終わりにログアウトする設定のときだけ押す（既定の動きは変えない）。
+   * 戻り値: 確かめた結果の説明（操作を覚えていなければ undefined）
+   */
+  async verifyLogout(): Promise<string | undefined> {
+    const name = this.loginSeed;
+    const seed = name ? getSeed(name) : undefined;
+    if (!seed?.logout) return undefined;
+    if (!seedLogsOut(seed)) return `ログアウトの操作: ${toCli(seed.logout.target)}（見つけただけ。終わりにログアウトするには TRAILCACHE_LOGOUT=1）`;
+    const pathOf = (u: string) => {
+      try {
+        return urlPattern(new URL(u).pathname);
+      } catch {
+        return u;
+      }
+    };
+    const page = this.page;
+    const before = page.url();
+    const pressed = await this.logout({ force: true }).catch(() => undefined);
+    const now = this.page;
+    const out = !!pressed && (page.isClosed() || (await isLoginScreen(now).catch(() => false)) || pathOf(now.url()) !== pathOf(before));
+    const fresh = getSeed(seed.name);
+    if (fresh?.logout) {
+      fresh.logout.verified = out;
+      saveSeed(fresh);
+    }
+    const label = toCli(seed.logout.target);
+    return out ? `ログアウトの操作: ${label}（押して確かめた）` : `ログアウトの操作: ${label}（押してもログアウトを確かめられなかった。違っていれば seed の logout を書き換える）`;
+  }
+
+  /**
+   * 利用者を使う番を取る（同じ ID の同時ログインを避ける設定のとき。src/login-lock.ts）。ほかの処理が使っていれば空くまで待ち、
+   * 待ち切れなければ断る文を返す。番は stop() で返す
+   */
+  async holdLogin(key: string): Promise<string | undefined> {
+    const got = await acquireLogin(key, this, this.opts.scenarioId, this.opts.loginWaitMs ?? 90_000);
+    return got.ok
+      ? undefined
+      : `利用者 ${loginLabel(key)} は、いま ${got.holder} が使っています（同じ ID で同時にログインしない設定: TRAILCACHE_EXCLUSIVE_LOGIN）。` +
+          `${got.holder} が終わる（finish する）のを待ってから、同じコマンドをもう一度実行してください`;
+  }
+
   async stop(): Promise<void> {
+    if (this.loginSeed) await this.logout().catch(() => {});
+    releaseLogin(this);
     await this.context.tracing.stop({ path: this.tracePath }).catch(() => {});
     await this.context.close().catch(() => {});
   }
@@ -1043,6 +1125,16 @@ export class BrowserSession {
    * （ボタンを押した直後は画面遷移がまだ始まっておらず、settle の domcontentloaded はすぐ満たされる）
    */
   private async replaySeedSteps(seed: Seed): Promise<ToolOutcome> {
+    // 手順の途中で別の利用者に切り替える: 設定で選ばれていれば、前の利用者をログアウトしてから（ログインしたまま残さない）
+    const switching = !!this.loginSeed && this.loginSeed !== seed.name;
+    if (switching) await this.logout().catch(() => {});
+    // 同じ ID で同時にログインしない設定: この利用者を使う番を取る（前の利用者の番は返す）
+    if (switching) releaseLogin(this);
+    if (seedIsExclusive(seed)) {
+      const busy = await this.holdLogin(loginKey(seed));
+      if (busy) return { ok: false, text: busy };
+    }
+    this.loginSeed = seed.name;
     // seed の操作はシナリオの記録に含めない（テストでは seeds['<name>'](page) を呼ぶ）。再生の前からあった記録は残す
     const base = this.steps.length;
     const drop = () => {
@@ -1140,6 +1232,10 @@ export class BrowserSession {
     // seed の関数はそのページを返すので、そのページを開いた操作が記録に入っている必要がある
     this.claimLatePages();
     const endPage = this.pageVar !== "page" ? this.pageVar : undefined;
+    // 作り直しても、人が決めたこと（終わりにログアウトするか・書き換えたログアウトの操作）は引き継ぐ
+    const previous = getSeed(input.name);
+    const found = await findLogout(this.page).catch(() => undefined);
+    const logout: Seed["logout"] = previous?.logout ?? (found ? { target: found } : base?.logout);
     const undeclared = undeclaredUses(this.steps);
     if (undeclared.length) return { ok: false, text: `save-seed できません: ${undeclaredText(undeclared)}` };
     if (endPage && !this.steps.some((s) => s.opens?.includes(endPage)))
@@ -1158,10 +1254,16 @@ export class BrowserSession {
       ],
       endPath: new URL(this.page.url()).pathname,
       ...(endPage ? { endPage } : {}),
+      // ログアウトの操作: この画面から名前で見つける（無ければ base のもの）。押して確かめるのは seed-login・seed の確認のとき
+      ...(logout ? { logout } : {}),
+      ...(previous?.logoutOnEnd !== undefined ? { logoutOnEnd: previous.logoutOnEnd } : {}),
       createdAt: new Date().toISOString(),
       createdBy: `${path.basename(this.opts.runDir)}/${this.opts.scenarioId}`,
     };
     saveSeed(seed);
+    this.loginSeed = seed.name;
+    // 手でログインして作った seed: 以後この利用者を使っている扱いにする（すでにログイン済みなので待たない。取れなくてもそのまま）
+    if (seedIsExclusive(seed)) await acquireLogin(loginKey(seed), this, this.opts.scenarioId, 0);
     // 前提の操作は seed に移し、このシナリオも seed から始める扱いにする（生成テストは seeds['<name>'](page) + 開始画面への goto）
     const diff = recordSteps(own, this.titles, `${this.opts.scenarioId}@${path.basename(this.opts.runDir)}`, this.opts.runDir);
     emitMapUpdate(this.opts.events, diff, { actor: this.opts.scenarioId, scenarioId: this.opts.scenarioId, by: "explore" });
@@ -1171,16 +1273,19 @@ export class BrowserSession {
     // テストは seed の関数が返したページ（いま操作しているページ）を page として続ける
     this.rebindPrimary();
     const start = this.urlPath();
-    this.record(
-      { specStep: 0, intent: `seed '${seed.name}' の状態で開始画面を開く`, kind: "goto", code: `await page.goto(${q(start)});` },
-      { name: "goto", input: { path: start, step: 0, intent: `seed '${seed.name}' の状態で開始画面を開く` } },
-    );
+    // URL を直接開くとログインが切れるアプリ（画面マップの leaveGuard）では、開き直さない（seed の関数が開始画面で終わる）
+    const reopen = !loadScreenMap().leaveGuard;
+    if (reopen)
+      this.record(
+        { specStep: 0, intent: `seed '${seed.name}' の状態で開始画面を開く`, kind: "goto", code: `await page.goto(${q(start)});` },
+        { name: "goto", input: { path: start, step: 0, intent: `seed '${seed.name}' の状態で開始画面を開く` } },
+      );
     return {
       ok: true,
       text:
         `seed '${seed.name}' を保存しました（${seed.steps.length} 操作。満たす前提: ${seed.covers.join("、")}）。後続のシナリオは use-seed ${seed.name} で始められます。\n` +
         (endPage ? `seed は別ウィンドウ（${endPage}）で終わります。以降はこのウィンドウが最初のページ（page）です（テストも page として受け取ります）。\n` : "") +
-        `このシナリオの前提の操作も seed に移しました（テストは seed の状態から ${start} を開いて始まります）。このまま手順を続けてください。`,
+        `このシナリオの前提の操作も seed に移しました（テストは seed の状態から ${reopen ? `${start} を開いて` : `そのまま（${start}）`}始まります）。このまま手順を続けてください。`,
     };
   }
 

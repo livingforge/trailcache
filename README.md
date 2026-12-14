@@ -104,6 +104,8 @@ trailcache/                       ← コミットする
 | `workers` | 生成テストの並列数（既定 1） | `TRAILCACHE_WORKERS` |
 | `model` | Claude API 直結のときのモデル（既定 `claude-opus-5-5`） | `TRAILCACHE_MODEL` |
 | `dashboardPort` | ダッシュボードのポート（既定 4300） | `DASHBOARD_PORT` |
+| `logoutOnEnd` | `true` で、seed でログインした処理（探索・クロール・seed の確認）と生成テストの終わりに、ログアウトしてから閉じる（既定はログアウトしない）。seed ごとに seed の JSON の `logoutOnEnd` で上書き | `TRAILCACHE_LOGOUT=1` |
+| `exclusiveLogin` | `true` で、同じ利用者（ログイン ID）を同時に 1 つの処理だけが使う（既定は制限なし）。同じ ID の同時ログインを断るアプリでは `logoutOnEnd` と一緒に使う。seed ごとに `exclusive` で上書き | `TRAILCACHE_EXCLUSIVE_LOGIN=1` |
 
 環境変数があればそちらが優先です。そのほかの環境変数: `TRAILCACHE_EXPLORER_EFFORT`（既定 `medium`）, `TRAILCACHE_GENERATOR_EFFORT`（既定 `high`）, `TRAILCACHE_MAX_TURNS`（既定 40）, `TRAILCACHE_CONCURRENCY`（既定 2）, `TRAILCACHE_IDLE_MIN`（サーバーが自動終了するまでの分。既定 30）, `TRAILCACHE_CMD_WAIT_SEC`（時間のかかるコマンドの応答を区切る秒数。既定 90、0 で最後まで待つ）, `TRAILCACHE_CRAWL_CONCURRENCY`（既定 3）, `TRAILCACHE_TRIAGE_ACTION_TIMEOUT`（既定 5000 ミリ秒）, `TRAILCACHE_POM=0`（Page Object を使わない）, `HEADED=1`（ブラウザを表示）。
 

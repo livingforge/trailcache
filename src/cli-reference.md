@@ -7,9 +7,10 @@
 ## 探索
 
 ```
-trailcache begin    <SID>@<RUN> [--no-replay]                       # 最初に1回。探索ルールとシナリオ内容を表示
+trailcache begin    <SID>@<RUN> [--no-replay] [--part N]            # 最初に1回。探索ルールとシナリオ内容を表示
              # 過去に成功した操作があれば先に再生する。全部通れば「探索は完了しました」（finish 不要）、
              # 途中で失敗したら「リプレイからの引き継ぎ」が出る（失敗した操作を直し、resume-replay で残りを再生する）
+             # 出力が長いと全 N 部に分けて 1 部目だけ出す。続きは begin <SID>@<RUN> --part 2 …（表示だけで、探索はやり直さない）。全部読んでから始める
              # --intent "..."（いま何をしようとしているか）はどのコマンドでも省略できる。省略すると操作の内容から自動で付く
 trailcache goto     <SID>@<RUN> <path> --step N
 trailcache act      <SID>@<RUN> <action> <locator> [--value V] [--within "<locator>"] [--frame "<locator>"] [--dialog accept|dismiss] [--prompt "入力"] --step N
@@ -156,6 +157,18 @@ trailcache replay <RUN> [--only S1,S3]        # LLM なし: 過去に成功し�
                                        # 仕分けで kept / fixme のもの、この run で探索済みのものは飛ばす（--only で指定すれば再生する）
                                        # 失敗したシナリオは begin が失敗した操作の手前まで再生し、失敗した操作の修復だけを探索担当に任せる
 trailcache seed-login <name> --user <id> --password <pw> [--covers "佐藤でログイン済み"] [--path /] [--run <RUN>]
+                                       # 終わりのログアウト: 既定では、探索・クロール・seed の確認・生成テストはログアウトせずにブラウザを閉じる。
+                                       #   同じ ID の同時ログインを断るアプリでは TRAILCACHE_LOGOUT=1 にすると、seed でログインした処理の終わり（と、ログインし直す前・
+                                       #   手順の途中で利用者を切り替える前）にログアウトしてから閉じる。生成テストは afterEach でログアウトする（失敗した後も）。
+                                       #   ログアウトの操作（「ログアウト」などの名前のリンク・ボタン）は seed-login・save-seed がログイン後の画面から見つけて seed に覚え、
+                                       #   seed-login は押して確かめる。見つからない・違うときは trailcache/knowledge/seeds/<name>.json の logout.target を書く（メニューの中にある場合など）。
+                                       #   seed ごとに変えるときは同じファイルに "logoutOnEnd": true / false（全体の設定より優先）。
+                                       #   この仕組みが入る前に生成したテストには afterEach が無い（draft で作り直すと入る）
+                                       # 同じ ID の同時ログイン: 既定では、並列の探索・クロールが同じ ID で同時にログインする。断るアプリ・前のログインを切るアプリでは
+                                       #   TRAILCACHE_EXCLUSIVE_LOGIN=1 にすると、同じ利用者（同じ ID でログインする seed）を同時に 1 つの処理だけが使う:
+                                       #   探索の順番（plan）は同じ利用者のシナリオを別の段に分け、use-seed・crawl・seed の確認は前の処理が終わる（finish する）まで待つ
+                                       #   （探索担当の use-seed は 90 秒待って空かなければ「使用中」を返す）。seed ごとに変えるときは "exclusive": true / false。
+                                       #   ふつうは TRAILCACHE_LOGOUT=1 と一緒に使う。生成テストの実行（test・test-all）は別プロセスなので、探索と同時に走らせない
                                        # LLM なし: ログイン画面の利用者名・パスワード欄とログインボタンを推定して操作し、ログイン済みの seed を作る
                                        # ログイン画面は --path（既定は baseURL のパス。http://host/app/ なら /app/）を開いて飛ばされた先。別ドメインの IdP なら TRAILCACHE_ALLOWED_ORIGINS に足す
                                        # 推定できないときは、--run があればその run にログインの仕事 LOGIN-<name> を用意する
@@ -164,6 +177,9 @@ trailcache seed-login <name> --user <id> --password <pw> [--covers "佐藤でロ
                                        #   （ログインできなければ seed を残さない）。--run が無ければ失敗を返す
 trailcache crawl  [--run <RUN>] [--seed sato,suzuki] [--start /products] [--max 20] [--no-probe] [--no-access]
                                        # 開始位置（--start）の既定は baseURL のパス（http://host/app/ なら /app/。サーバーの直下 / ではない）
+                                       # ログイン後の画面を URL で直接開くとログインが切れる・ウィンドウが閉じるアプリ（画面を離れるとセッションを切る処理がある）では、
+                                       #   気付いた時点でログインし直し、seed の再生が終わった画面からリンク・ボタンを押してたどる（LLM なし。画面マップの leaveGuard に覚え、
+                                       #   次からは最初からそうする。押して行けない画面はたどれない。--start と、ほかの利用者の画面を開けるかの確認は使えない）
                                        # LLM なし: リンクをたどって画面マップ（trailcache/knowledge/screen-map.json）に画面・要素を追加
                                        # ボタンは trailcache/knowledge/buttons.json の判断で safe のものだけ押し（1画面 8 個まで）、画面遷移・新しいタブ・
                                        # 押して出た要素とリンクも足す。データが変わりそうな名前（送信・削除・ログアウトなど）は機械で押さないと決める

@@ -108,6 +108,11 @@ export interface ScreenMap {
   params?: ParamSegment[];
   /** ログイン画面の場所（未ログインで入口を開いたときに飛ばされた先。src/auth-gate.ts が覚えて、ログイン画面の判定に使う） */
   authGate?: AuthGate;
+  /**
+   * ログイン後の画面を URL で直接開く（page.goto・再読み込み）と、ログインが切れる・ウィンドウが閉じるアプリ
+   * （画面を離れるときにセッションを切る処理がある）。クローラーが気付いて覚え、以後はリンク・ボタンを押してたどる
+   */
+  leaveGuard?: { at: string; reason: string };
 }
 
 /**

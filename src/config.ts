@@ -48,6 +48,18 @@ export const config = {
   concurrency: Number(process.env.TRAILCACHE_CONCURRENCY ?? 2),
   /** 時間のかかるコマンド（prepare・auto-gen・triage・replay・crawl・test-all）の応答を区切る秒数。0 で最後まで待つ */
   cmdWaitSec: Number(process.env.TRAILCACHE_CMD_WAIT_SEC ?? 90),
+  /**
+   * seed でログインした処理（探索・クロール・seed の確認・リプレイ・生成テスト）の終わりに、ログアウトしてから閉じる（TRAILCACHE_LOGOUT=1）。
+   * 既定はログアウトしない（ブラウザを閉じるだけ）。同じ ID の同時ログインを断るアプリ・ログイン中の数に上限があるアプリ向け。
+   * seed ごとに knowledge/seeds/<name>.json の logoutOnEnd（true / false）で上書きできる。ログアウトの操作は seed の logout に覚える
+   */
+  logoutOnEnd: process.env.TRAILCACHE_LOGOUT === "1",
+  /**
+   * 同じ利用者（ログイン ID）を、同時に 1 つの処理だけが使う（TRAILCACHE_EXCLUSIVE_LOGIN=1）。既定は制限なし。
+   * 同じ ID の同時ログインを断るアプリ・後からのログインが前のログインを切るアプリ向け（src/login-lock.ts）。
+   * seed ごとに knowledge/seeds/<name>.json の exclusive（true / false）で上書きできる
+   */
+  exclusiveLogin: process.env.TRAILCACHE_EXCLUSIVE_LOGIN === "1",
   /** crawl で同時にたどる利用者（seed）の数 */
   crawlConcurrency: Math.max(1, Number(process.env.TRAILCACHE_CRAWL_CONCURRENCY ?? 3)),
   /** 仕分け（triage）で既存のテストを実行するときの、操作 1 つの待ち時間（ミリ秒）。0 で制限なし */
@@ -110,7 +122,7 @@ function allowedOrigins(): string[] {
  * サーバーと CLI で知識・生成物の置き場所・許可オリジンが一致しているかの判定に使う（食い違えばサーバーを再起動する）。
  * bin/trailcache.mjs の envKey() と同じ計算
  */
-export const envKey = () => JSON.stringify([path.resolve(knowledgeRoot()), path.resolve(outRoot()), process.env.TRAILCACHE_ALLOWED_ORIGINS ?? ""]);
+export const envKey = () => JSON.stringify([path.resolve(knowledgeRoot()), path.resolve(outRoot()), process.env.TRAILCACHE_ALLOWED_ORIGINS ?? "", config.logoutOnEnd, config.exclusiveLogin]);
 
 /** 拒否時にサーバ側で既定のフォールバックモデルに切り替える（Claude API のベータ機能） */
 export const FALLBACK_BETA = "server-side-fallback-2026-07-01";
