@@ -11,7 +11,7 @@ const AGENTS = {
     name: "trailcache-explorer",
     description: "E2Eテスト仕様の1シナリオについて、実アプリをブラウザで操作して実現可能性を確認する探索担当。<SID>@<RUN> を渡して起動する。trailcache スキルから使う。",
     claudeTools: "Bash",
-    copilotTools: ["execute"],
+    copilotTools: ["execute", "read"],
   },
   generator: {
     name: "trailcache-generator",

@@ -8,7 +8,7 @@ import { config } from "./config.ts";
 import { LocatorZ, q, toCli, toCode, toLocator, type LocatorSpec } from "./locator.ts";
 import type { EventLog } from "./events.ts";
 import type { DialogRecord, RecordedStep, ToolCall } from "./schema.ts";
-import { isScreenUrl, loadScreenMap, recordSteps, urlPattern, type MapDiff } from "./screen-map.ts";
+import { ID_SEGMENT, isScreenUrl, loadScreenMap, recordSteps, urlPattern, type MapDiff } from "./screen-map.ts";
 import { getSeed, listSeeds, saveSeed, SEED_NAME, seedCallCode, seedLogsOut, type Seed } from "./seeds.ts";
 import { findLogout, pressLogout } from "./logout.ts";
 import { isLoginScreen } from "./auth-gate.ts";
@@ -64,6 +64,7 @@ export const SnapshotInput = z.object({
 export const ProbeInput = z.object({ target: LocatorZ, intent: Intent });
 export const NavInput = z.object({
   to: z.enum(["back", "forward", "reload"]).describe("back = ブラウザの「戻る」、forward = 「進む」、reload = 再読み込み"),
+  arrive: z.string().optional().describe("（指定しない。記録したときに着いた画面で、リプレイが同じ画面に着いたかを確かめるのに使う）"),
   dialog: DialogResponse,
   prompt_text: PromptText,
   step: Step,
@@ -162,7 +163,8 @@ export const browserToolSpecs = [
     schema: NavInput,
     description:
       "ブラウザの「戻る」「進む」「再読み込み」。結果は URL の変化と画面差分。テストコード（goBack / goForward / reload）として記録される。" +
-      "仕様が「ブラウザの戻るボタン」「再読み込み」と書いているときに使う（画面の中の「戻る」ボタンは act click）。",
+      "仕様が「ブラウザの戻るボタン」「再読み込み」と書いているときに使う（画面の中の「戻る」ボタンは act click）。" +
+      "戻る・進むでは着いた画面の URL を確かめるコードも記録する。undo で記録から外した操作で開いた画面に着いたら、テストではその画面を通らないので実行しない。",
   },
   {
     name: "snapshot",
@@ -258,6 +260,8 @@ interface CodeParts {
   fx: OpEffects;
   /** ダイアログの文言を取っておく変数名（check dialog_message が使う） */
   capture?: string;
+  /** 操作が終わった後に確かめるコード（戻る・進むで着いた画面の URL） */
+  after?: string;
 }
 
 export class BrowserSession {
@@ -278,6 +282,11 @@ export class BrowserSession {
   readonly healed: Healed[] = [];
   /** 引き継ぎ中の残りの操作の再生（src/replay.ts が設定する）。残りが無くなったら undefined */
   resume?: { remaining(): number; run(skip: number): Promise<ToolOutcome> };
+  /**
+   * ページの変数名 → undo で記録から外した操作でだけ開いた画面（URL パターン）。外した画面移動はブラウザの履歴に残るが、
+   * テストとリプレイは記録した操作だけを行うので、その画面を通らない。戻る・進むでここに着いたら、テストでは戻り先が変わる
+   */
+  private readonly undoneScreens = new Map<string, Set<string>>();
   private currentCall?: ToolCall;
   private seq = 0;
   private shotSeq = 0;
@@ -774,15 +783,39 @@ export class BrowserSession {
       this.failedAttempts++;
       return { ok: false, text: `not executed: ${label}で移る先がありません（最初に開いた画面です）。url: ${this.urlPath()}` };
     }
-    const after = await this.ariaPage();
-    const to = this.urlPath();
+    let after = await this.ariaPage();
+    let to = this.urlPath();
     // 履歴が無いと goBack / goForward は何もしない（エラーにもならない）。何も起きなかった操作をテストに残さない
     if (input.to !== "reload" && to === from && after === before && !fx.dialogs.length) {
       this.failedAttempts++;
       return { ok: false, text: `not executed: ${label}で移る先がありません（履歴がありません）。url: ${to}` };
     }
+    let arrived: string | undefined;
+    if (input.to !== "reload") {
+      // リプレイ: 記録したときと同じ画面に着くか（遅れて描き変わる画面は少し待つ）
+      if (input.arrive && urlPattern(this.page.url()) !== input.arrive)
+        await this.page.waitForURL((u) => urlPattern(u.href) === input.arrive, { timeout: 5_000 }).catch(() => {});
+      arrived = urlPattern(this.page.url());
+      to = this.urlPath();
+      after = await this.ariaPage();
+      const undo = async (why: string) => {
+        await (input.to === "back" ? this.page.goForward() : this.page.goBack()).catch(() => {});
+        await this.settle();
+        this.failedAttempts++;
+        return { ok: false, text: `not executed: ${label}で ${to} に着きましたが、${why}\n元の画面に戻しました。url: ${this.urlPath()}` };
+      };
+      // 探索: undo で記録から外した操作で開いた画面。テストとリプレイはその画面を通らないので、戻り先が変わる
+      if (this.undoneScreens.get(pv)?.has(arrived))
+        return undo(
+          `この画面は undo で記録から外した操作で開いた画面です（ブラウザの履歴には残っていますが、テストではこの画面を通らないので、${label}の行き先が変わります）。` +
+            `${label}を使うなら、記録に残る操作（act・goto）でこの画面を開き直してから行ってください。`,
+        );
+      if (input.arrive && arrived !== input.arrive)
+        return undo(`記録したときは ${input.arrive} に着きました（ブラウザの履歴が記録したときと違います）。`);
+      if (this.currentCall) this.currentCall = { ...this.currentCall, input: { ...this.currentCall.input, arrive: arrived } };
+    }
     const method = input.to === "back" ? "goBack" : input.to === "forward" ? "goForward" : "reload";
-    const parts = this.codeFor(pv, `await ${pv}.${method}();`, fx);
+    const parts = { ...this.codeFor(pv, `await ${pv}.${method}();`, fx), ...(input.to !== "reload" ? { after: `await expect(${pv}).toHaveURL(${urlRegex(this.page.url(), this.opts.baseURL)});` } : {}) };
     const code = composeCode(parts);
     const shot = await this.shot(input.to);
     this.record({ specStep: input.step, intent: input.intent, kind: "goto", code, screenshot: shot, from, ...stepMeta(pv, fx) }, undefined, parts);
@@ -1258,10 +1291,22 @@ export class BrowserSession {
       if (lp && !lp.isClosed()) this.undeclared.add(n);
     }
     const stillUsed = undeclaredUses(this.steps).map((u) => u.name);
+    // 外した操作で開いた画面はブラウザの履歴に残る（テストは通らない）。同じページの中の画面移動だけを数える
+    const moved: string[] = [];
+    for (const s of removed) {
+      const pv = s.page ?? "page";
+      if (s.kind === "assert" || s.kind === "page" || s.call?.name === "nav" || (s.pageAfter ?? "page") !== pv || !s.from || s.from === s.url) continue;
+      const set = this.undoneScreens.get(pv) ?? new Set<string>();
+      this.undoneScreens.set(pv, set.add(urlPattern(s.url)));
+      moved.push(s.url);
+    }
     return {
       ok: true,
       text:
         `記録から外した ${removed.length} 件（ブラウザの状態は戻っていません）:\n${removed.map((s) => `- ${s.code.replace(/\n/g, " ")}`).join("\n")}\n残り ${this.steps.length} 件` +
+        (moved.length
+          ? `\n注意: 外した操作で開いた画面（${[...new Set(moved)].join("、")}）はブラウザの履歴に残っています。テストではこの画面を通らないので、nav back / forward でここに着く操作は実行しません`
+          : "") +
         (lostPages.length ? `\n注意: 外した操作で開いた ${lostPages.join(", ")} はテストでは開きません（${UNDECLARED_HOW(lostPages[0])}）` : "") +
         (stillUsed.length ? `\n注意: 残っている記録が ${stillUsed.join(", ")} を使っています。その操作も undo で外してください（このままでは finish できません）` : ""),
     };
@@ -1556,6 +1601,7 @@ export class BrowserSession {
 
   private record(s: Omit<RecordedStep, "seq" | "url" | "call">, call: ToolCall | undefined = this.currentCall, parts?: CodeParts): void {
     const seq = ++this.seq;
+    this.undoneScreens.get(this.pageVar)?.delete(urlPattern(this.page.url()));
     this.steps.push({ seq, url: this.urlPath(), ...s, ...(this.pageVar !== "page" ? { pageAfter: this.pageVar } : {}), ...(call ? { call } : {}) });
     if (parts) this.codeParts.set(seq, parts);
   }
@@ -2017,7 +2063,7 @@ export function composeCode(p: CodeParts): string {
     pre.push(`const ${list}: string[] = [];`, `${target}.on('dialog', (dialog) => {`, `  ${list}.push(dialog.message());`, `  return ${chain};`, `});`);
     post.unshift(`${target}.removeAllListeners('dialog');`);
   }
-  return [...pre, p.action, ...post].join("\n");
+  return [...pre, p.action, ...post, ...(p.after ? [p.after] : [])].join("\n");
 }
 
 function fail(e: unknown, actual: string): never {
@@ -2032,6 +2078,29 @@ const CHECK_TIMEOUT = Number(process.env.TRAILCACHE_CHECK_TIMEOUT ?? 5_000);
 const ACT_APPEAR_TIMEOUT = 3_000;
 
 const NAV_LABEL = { back: "ブラウザの「戻る」", forward: "ブラウザの「進む」", reload: "再読み込み" } as const;
+
+/**
+ * 戻る・進むで着いた画面を確かめる正規表現（テストの toHaveURL）。アプリの画面はパスだけで比べ（BASE_URL を変えても通る）、
+ * 別オリジンの画面はホストも比べる。ID のような部分（/orders/123）は実行ごとに変わり得るので何でも通す。クエリ・ハッシュは見ない
+ */
+export function urlRegex(href: string, baseURL: string): string {
+  let u: URL;
+  try {
+    u = new URL(href);
+  } catch {
+    return `/${escapeRegex(href).replace(/\//g, "\\/")}/`;
+  }
+  const esc = (t: string) => escapeRegex(t).replace(/\//g, "\\/");
+  const path = u.pathname
+    .replace(/;[^/]*/g, "")
+    .split("/")
+    .map((seg) => (ID_SEGMENT.some((re) => re.test(seg)) ? "[^/;?#]+" : esc(seg)))
+    .join("\\/");
+  const host = u.origin === new URL(baseURL).origin ? "[^/]+" : esc(u.host);
+  return `/^https?:\\/\\/${host}${path}(?:[;?#].*)?$/`;
+}
+
+const escapeRegex = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const SNAP_FAILED = "（画面全体の取得が 3 秒で終わらなかった。要素がとても多い画面です。snapshot に範囲（例: role=dialog、form、特定の行）を指定するか、probe で探す）";
 const SNAP_MAIN_ONLY = "（画面全体の取得が 3 秒で終わらなかったので、main だけを載せる。ヘッダー・メニューは省略）";

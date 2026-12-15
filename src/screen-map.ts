@@ -385,7 +385,7 @@ export function saveScreenMap(map: ScreenMap): Map<string, ScreenArea> {
 /**
  * 数字だけ・UUID など・英字の接頭辞＋数字（EX-1016, TR_3002, ORD12345）・英字の接頭辞＋数字の組（SO-2612-00042, IN-2612-0007）の区切りは ID とみなす
  */
-const ID_SEGMENT = [/^\d+$/, /^[0-9a-f-]{16,}$/i, /^[A-Za-z]{1,6}[-_]?\d{3,}$/, /^[A-Za-z]{1,6}(?:[-_]\d{2,}){2,3}$/];
+export const ID_SEGMENT = [/^\d+$/, /^[0-9a-f-]{16,}$/i, /^[A-Za-z]{1,6}[-_]?\d{3,}$/, /^[A-Za-z]{1,6}(?:[-_]\d{2,}){2,3}$/];
 
 /** /products/12?x=1 → /products/:id、/trips/TR-1101/settle → /trips/:id/settle。覚えた区切り（params）も置き換える */
 export function urlPattern(u: string): string {

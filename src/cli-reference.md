@@ -7,42 +7,31 @@
 ## 探索
 
 ```
-trailcache begin    <SID>@<RUN> [--no-replay] [--part N]            # 最初に1回。探索ルールとシナリオ内容を表示
-             # 過去に成功した操作があれば先に再生する。全部通れば「探索は完了しました」（finish 不要）、
-             # 途中で失敗したら「リプレイからの引き継ぎ」が出る（失敗した操作を直し、resume-replay で残りを再生する）
-             # 出力が長いと全 N 部に分けて 1 部目だけ出す。続きは begin <SID>@<RUN> --part 2 …（表示だけで、探索はやり直さない）。全部読んでから始める
-             # --intent "..."（いま何をしようとしているか）はどのコマンドでも省略できる。省略すると操作の内容から自動で付く
+trailcache begin    <SID>@<RUN> [--no-replay] [--part N]            # 最初に1回。過去に成功した操作があれば先に再生する（全部通れば finish 不要）
 trailcache goto     <SID>@<RUN> <path> --step N
 trailcache nav      <SID>@<RUN> back|forward|reload --step N       # ブラウザの戻る・進む・再読み込み（画面の中の「戻る」ボタンは act click）
 trailcache act      <SID>@<RUN> <action> <locator> [--value V] [--within "<locator>"] [--frame "<locator>"] [--dialog accept|dismiss] [--prompt "入力"] --step N
              # action: click | dblclick | fill | type | press | select | check | uncheck | hover | upload | drag | seek（画面マップの canvas の穴に使い方）
-             #   press:  locator を省略すると、フォーカスのある所にキーを送る（Escape でモーダルを閉じるなど）
-             #   upload: --value にファイル（プロジェクト直下からの相対パス。複数はカンマ区切り）。ファイル入力でもボタンでもよい
-             #   drag:   --to "<locator>" にドロップ先
+             #   press は locator を省略するとフォーカスのある所にキーを送る。upload の --value は複数ならカンマ区切り。drag は --to "<locator>"
 trailcache check    <SID>@<RUN> <kind> [<locator>] [--value V] [--within "<locator>"] [--frame "<locator>"] --step N [--expected K]
              # kind: visible | hidden | contains_text | has_text | has_value | count | url_contains | title_contains
              #       dialog_message（--value: 直前のダイアログの文言に含まれる文字列） | page_closed（--value: 閉じたはずのページ名 page1 など）
              #       download_name / download_contains（--value: 直前のダウンロードのファイル名 / 中身に含まれる文字列）
-             # --not: 否定（含まれない・一致しない）。contains_text / has_text / has_value / url_contains / title_contains / download_* で使える
+             # --not: 否定。contains_text / has_text / has_value / url_contains / title_contains / download_* で使える
 trailcache snapshot <SID>@<RUN> [<locator>] [--frame "<locator>"]   # locator で範囲を絞る（省略時 body。iframe の中も載る）
 trailcache probe    <SID>@<RUN> <locator> [--frame "<locator>"]     # 一致件数と候補を見る（操作しない。全フレームを横断して探す）
-trailcache tab      <SID>@<RUN> [<page>] [--close]                 # ページ（タブ・ウィンドウ）の一覧 / <page> に切り替え / --close で閉じる
-trailcache undo     <SID>@<RUN> [N]                                # 直近 N 件（既定1）の記録を外す。誤操作をテストに残さない
-trailcache resume-replay <SID>@<RUN> [SKIP]                        # リプレイの引き継ぎ中: 失敗した操作の代わりが成功したら、前回の残りの操作を LLM なしで再生
-                                                             # （SKIP: 代わりの操作で残りの先頭も済ませた件数）。また失敗したらそこで止まる
-trailcache use-seed  <SID>@<RUN> <name>                            # seed の検証済み操作を LLM なしで再生し、前提を満たした状態から始める（最初に1回だけ）
-trailcache use-seed  <SID>@<RUN> <name> --step N                   # 手順の途中で seed を再生する（手順の中の「〜でログイン」。別の利用者でログイン中なら先に画面のログアウトを act で）
-                                                             # テストには await seeds['<name>'](page); の 1 行として記録される
-trailcache save-seed <SID>@<RUN> <name> --covers "ログイン済み"       # 前提（step 0）を満たした今の状態を後続シナリオ用に保存
+trailcache tab      <SID>@<RUN> [<page>] [--close]                 # ページの一覧 / <page> に切り替え / --close で閉じる
+trailcache undo     <SID>@<RUN> [N]                                # 直近 N 件（既定1）を記録から外す（ブラウザの状態は戻らない）
+trailcache resume-replay <SID>@<RUN> [SKIP]                        # 引き継ぎ中: 代わりの操作が成功したら、前回の残りを LLM なしで再生（SKIP: 残りの先頭を自分で済ませた件数）
+trailcache use-seed  <SID>@<RUN> <name> [--step N]                 # seed を再生する。--step N は手順の途中（テストには await seeds['<name>'](page); と記録される）
+trailcache save-seed <SID>@<RUN> <name> --covers "ログイン済み"       # 前提（step 0）を満たした今の状態を保存（covers は「、」かカンマ区切り）
 trailcache batch    <SID>@<RUN> <<'EOF'                             # 1行1コマンド（SID@RUN は省略）。最初の失敗で止まる
 act fill label=メールアドレス --value demo@example.com --step 0
 act click role=button name=ログイン --step 0
 EOF
 trailcache finish   <SID>@<RUN> <feasibility> --summary "要約（1〜2文）"   # 最後に必ず1回（標準入力は使わない）
-             # 手順ごと・期待結果ごとの結果は記録から埋まる（操作・検証の記録があれば ok、無ければ not_checked）。ok でないものだけ書く:
-             #   --step-result "3:blocked:クーポン入力欄が無い"   --expected-result "1:not_checked:手順3ができないため"   （番号:status:理由。何度でも）
+             #   --step-result "3:blocked:クーポン入力欄が無い"   --expected-result "1:not_checked:手順3ができないため"   （ok でないものだけ。番号:status:理由）
              #   --assume "置いた前提"   --question "人間に確認したいこと"   （何度でも）
-             # feasible / feasible_with_assumptions は、全手順の操作と全期待結果の check（--expected K）が記録されていないと受け付けない
 ```
 
 locator の書き方（スペースを含む値は引用符で囲む）:
@@ -52,28 +41,18 @@ role=button name=ログイン          role=link "name=カート 0" exact
 label=メールアドレス               placeholder=検索     testid=cart-count     text=合計     css=.price
 nth=0  （複数一致時の最後の手段）     title=配送日時の指定
 --within "role=article name=ワイヤレスイヤホン"     # 親要素で絞り込む
---frame "title=配送日時の指定"                       # 要素が iframe の中にあるとき、その iframe（snapshot の「iframe の中 [--frame ...]」をそのまま使う）
+--frame "title=配送日時の指定"                       # iframe の中の要素（snapshot の「iframe の中 [--frame ...]」をそのまま使う）
 --frame "css=iframe >> css=iframe[name=menu]"        # 入れ子の iframe は外側から " >> " でつなぐ（2 段まで）
 ```
 
-- `name=` / `text=` / `label=` は既定で**部分一致**（大文字小文字を区別しない）。`exact` を付けると完全一致。件数などで文言が変わる要素は部分一致のまま、値は check で確かめる
+- `name=` / `text=` / `label=` は既定で**部分一致**（大文字小文字を区別しない）。`exact` で完全一致。件数などで文言が変わる要素は部分一致のまま、値は check で確かめる
 - check の `has_text` は**ロケーターに当たった要素の文言全体**との完全一致、`contains_text` は部分一致。値を確かめるなら testid やその値だけを持つ要素を優先する
-- feasibility: feasible | feasible_with_assumptions | blocked | ambiguous
-- status: ok | blocked | ambiguous | not_checked
-- batch は手順が確実なとき（同じ画面の入力欄を続けて埋めるなど）だけ使う。途中の画面を確認したいときは1コマンドずつ。
-- PowerShell では `<<'EOF'` が使えない。日本語を含む入力は、UTF-8 のファイルに保存して渡す（`--scenarios <file>` / `--users <file>`、classify・batch は `--file <file>`）か、パイプの前に `$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` を実行する（しないと日本語が ? になる。CLI は文字化けした入力を受け付けない）
-- seed: use-seed は seed の検証済み操作を再生する（LLM なし。毎回ログインし直すので、ほかの探索・テストとログイン状態を共有しない）。生成テストも同じ seed を使う（trailcache/tests/seeds/index.ts の関数）。
-  `--covers` は「、」かカンマ区切り。save-seed の前に記録した操作はすべて step 0（前提）である必要がある。
-  ログインすると業務の画面が別ウィンドウで開くアプリでは、そのウィンドウを操作中のまま save-seed する。seed の再生の後は、そのウィンドウが最初のページ（page）になる
+- feasibility: feasible | feasible_with_assumptions | blocked | ambiguous　status: ok | blocked | ambiguous | not_checked
+- batch は手順が確実なとき（同じ画面の入力欄を続けて埋めるなど）だけ。途中の画面を確かめたいときは1コマンドずつ
+- PowerShell では `<<'EOF'` が使えない。日本語を含む入力は UTF-8 のファイルで渡す（`--scenarios <file>` / `--users <file>`、classify・batch は `--file <file>`）か、
+  先に `$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` を実行する（しないと日本語が ? になり、CLI は受け付けない）
+- ログインすると業務の画面が別ウィンドウで開くアプリでは、そのウィンドウを操作中のまま save-seed する。再生の後はそのウィンドウが最初のページ（page）になる
   （テストには page = await seeds['<name>'](page); と記録される）
-- 新しいタブ・ウィンドウ: 操作で開くと自動でそちらに切り替わる（開いた順に page1, page2 …。最初のページは page）。
-  元のページに戻るときは `tab page`。ウィンドウが閉じたら開いた元のページに戻る
-- ファイル: 添付は `act upload <ファイル入力かボタン> --value specs/files/a.png`。ダウンロードは操作で始まると自動で保存され（download1, download2 …）、
-  `check download_name --value "...csv"` / `check download_contains --value "EX-1011"` で検証する。「含まれない」は `--not` を付ける
-- ドラッグ＆ドロップ: `act drag <つかむ要素> --to "<ドロップ先>"`
-- ダイアログ（confirm / prompt / alert）: 出す操作に `--dialog accept`（OK）か `--dialog dismiss`（キャンセル）。prompt に入力するなら `--prompt "…"`（accept になる）。
-  指定しないと dismiss。文言はその操作の後に `check dialog_message --value "…"` で検証する
-
 ## 二段階認証
 
 TRAILCACHE_OTP（確認コードの取得元）が設定されていて、シナリオが確認コードを扱うときは、begin にこの使い方が出る。

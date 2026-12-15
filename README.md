@@ -206,7 +206,7 @@ trailcache act S6@<RUN> click role=button name=削除 --dialog accept --step 2 -
 trailcache check S6@<RUN> dialog_message --value 削除しますか --step 2 --expected 1 --intent "確認ダイアログの文言"
 trailcache act S9@<RUN> click role=button name=メッセージを追加 --prompt お誕生日おめでとう --step 4 --intent "prompt に入力"
 trailcache act S9@<RUN> check label=18-20時 --frame "title=配送日時の指定 exact" --step 3 --intent "iframe の中のラジオ"
-trailcache nav S3@<RUN> back --step 3                     # ブラウザの「戻る」。forward（進む）/ reload（再読み込み）。テストには page.goBack() などが残る
+trailcache nav S3@<RUN> back --step 3                     # ブラウザの「戻る」。forward（進む）/ reload（再読み込み）。テストには page.goBack() と着いた画面の URL の確認が残る
 trailcache act S3@<RUN> dblclick text=受入数 --step 2      # ダブルクリック
 trailcache act S3@<RUN> press --value Escape --step 2     # locator なしの press: フォーカスのある所にキーを送る（モーダルを閉じる、ショートカット）
 trailcache tab S7@<RUN> page --intent "元のタブに戻る"      # 新しいタブ・ウィンドウは自動で切り替わる。tab で一覧・切り替え・--close
@@ -241,7 +241,7 @@ trailcache server start|stop|status
 | ファイルの添付・ダウンロード | `act upload`（`--value` にプロジェクト直下からの相対パス）はファイル入力なら `setInputFiles`、ボタンならファイル選択ダイアログを待って渡すコードを記録。ダウンロードは操作中に始まったものを **自動で捕まえて保存**（`download1`, `download2` …）し、操作の前に `waitForEvent('download')` を置いたコードを記録。ファイル名・中身は `check download_name` / `download_contains` で検証（「含まれない」は `--not`） | `act()`, `endOp()`, `composeCode()` |
 | ドラッグ＆ドロップ | `act drag <つかむ要素> --to "<ドロップ先>"`。ドロップ先も一致が1件のときだけ実行し、`dragTo()` のコードを記録 | `act()` |
 | iframe | ariaSnapshot は iframe の中を含まないので、**iframe ごとの中身と `--frame` の指定方法をスナップショットに付ける**。ロケーターの `frame` から `contentFrame()` のコードを決定的に作る。ブロックしたオリジンの iframe は理由を返す | `frameSections()`, `src/locator.ts` |
-| ブラウザの戻る・進む・再読み込み | `nav back\|forward\|reload`。`goBack()` / `goForward()` / `reload()` のコードを記録する。移る先が無い「戻る」（最初に開いた画面・履歴なし）は実行も記録もしない | `nav()` |
+| ブラウザの戻る・進む・再読み込み | `nav back\|forward\|reload`。`goBack()` / `goForward()` / `reload()` のコードを記録する。戻る・進むは着いた画面の URL の確認（`toHaveURL`）も記録し、リプレイでも同じ画面に着いたかを確かめる。移る先が無い「戻る」（最初に開いた画面・履歴なし）と、`undo` で記録から外した操作で開いた画面に着く「戻る」（テストはその画面を通らない）は実行も記録もしない | `nav()` |
 | frameset（旧式の `<frame>`） | body が無い画面として扱い、frame ごとの中身と `--frame "css=frame[name=…]"` の指定方法をスナップショットに付ける | `ariaPage()`, `frameSections()` |
 | アクセシビリティツリーに出ないモーダル | 見えているのに `aria-hidden="true"` の部品と、`role=dialog` の無い前面の部品（div だけのモーダル）をページの中で探し、スナップショットの先頭に付ける。操作の後の差分にも出る | `scanLayers()`, `layerNotes()` |
 | 表示されていない操作（行にカーソルを合わせると出るボタン） | 0 件のときと probe の候補に、`display: none` の要素の文言と入っている行、行を 1 つに決める語での `act hover` の書き方を返す。クローラーが見つけた「合わせると出る」要素は、画面マップにその案内と一緒に載る（画面マップは、シナリオに関係の深い要素から載せる） | `candidates()`, `nearMisses()` |
