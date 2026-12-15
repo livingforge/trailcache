@@ -22,6 +22,12 @@ export type ReplayResult =
 
 type Exec = (name: string, input: Record<string, unknown>) => Promise<ToolOutcome>;
 
+/**
+ * 記録した操作を再生するときの入力。手順の途中の goto は、探索担当が使うと「画面のリンクで移る」よう断られるが、
+ * 記録済みの goto（以前の探索で記録したもの・仕様が URL を開くと書く手順）は記録どおりに再生する
+ */
+const replayInput = (name: string, input: Record<string, unknown>) => (name === "goto" ? { ...input, direct: true } : input);
+
 /** キャッシュのツール呼び出しを順に実行する。exec はイベント記録付きの実行関数（呼び出し側が用意） */
 export async function replayScenario(cache: ReplayCache, exec: Exec): Promise<ReplayResult> {
   if (cache.seed) {
@@ -82,7 +88,7 @@ export async function replayInSession(o: {
   const { session, events } = o;
   const sid = o.scenario.id;
   // 対象が見つからない操作は、探索担当に引き継ぐ前に機械で代わりを試す（置き換え表・推定）
-  const exec: Exec = healing((name, input) => executeLogged(session, events, sid, name, input), session, { runDir: o.runDir, calls: o.cache.calls });
+  const exec: Exec = healing((name, input) => executeLogged(session, events, sid, name, replayInput(name, input)), session, { runDir: o.runDir, calls: o.cache.calls });
   const result = await replayScenario(o.cache, exec);
   if (result.ok) {
     const report = buildReport({
@@ -174,7 +180,7 @@ function resumer(session: BrowserSession, cache: ReplayCache, failedAt: number, 
 export async function replayPrefix(o: { session: BrowserSession; scenario: Scenario; trail: PrefixTrail; runDir: string; events: EventLog }): Promise<{ replayed: number; text: string } | undefined> {
   const { session, trail, events } = o;
   const sid = o.scenario.id;
-  const exec: Exec = healing((name, input) => executeLogged(session, events, sid, name, input), session, { runDir: o.runDir, calls: trail.calls });
+  const exec: Exec = healing((name, input) => executeLogged(session, events, sid, name, replayInput(name, input)), session, { runDir: o.runDir, calls: trail.calls });
   const result = await replayScenario({ seed: trail.seed, calls: trail.calls, feasibility: "feasible", summary: "", stepResults: [], expectedResults: [], assumptions: [] } as unknown as ReplayCache, exec);
   if (!result.ok && result.failedAt < 0) return undefined;
   session.handedOff = true;

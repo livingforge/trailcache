@@ -8,7 +8,7 @@
 
 ```
 trailcache begin    <SID>@<RUN> [--no-replay] [--part N]            # 最初に1回。過去に成功した操作があれば先に再生する（全部通れば finish 不要）
-trailcache goto     <SID>@<RUN> <path> --step N
+trailcache goto     <SID>@<RUN> <path> [--direct] --step N             # 開始画面を開く。手順の途中は画面のリンクで移る（同じ行き先のリンクがあると断られる。仕様が URL を開くと書く手順だけ --direct）
 trailcache nav      <SID>@<RUN> back|forward|reload --step N       # ブラウザの戻る・進む・再読み込み（画面の中の「戻る」ボタンは act click）
 trailcache act      <SID>@<RUN> <action> <locator> [--value V] [--within "<locator>"] [--frame "<locator>"] [--dialog accept|dismiss] [--prompt "入力"] --step N
              # action: click | dblclick | fill | type | press | select | check | uncheck | hover | upload | drag | seek（画面マップの canvas の穴に使い方）

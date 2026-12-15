@@ -1,7 +1,7 @@
 import type { Healed } from "./heal.ts";
 import fs from "node:fs";
 import path from "node:path";
-import { expect, type Browser, type BrowserContext, type Dialog, type Download, type Frame, type Locator, type Page } from "@playwright/test";
+import { expect, type Browser, type BrowserContext, type Dialog, type Download, type Frame, type Locator, type Page, type Request } from "@playwright/test";
 import type Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
 import { config } from "./config.ts";
@@ -52,6 +52,10 @@ const PAGE_NAME = /^page\d*$/;
 
 export const GotoInput = z.object({
   path: z.string().describe("baseURL からの相対パス（例: /login）"),
+  direct: z
+    .boolean()
+    .optional()
+    .describe("仕様が URL を直接開くと書いている手順で true。手順の途中で、今の画面に同じ行き先のリンクがあると goto は断られる（リンクを act click で押す）"),
   dialog: DialogResponse,
   prompt_text: PromptText,
   step: Step,
@@ -315,6 +319,8 @@ export class BrowserSession {
   /** 保存された値を確かめるために開いたページ（記録・タブの切り替えの対象にしない） */
   private quietPage = false;
   private savedSeq = 0;
+  /** 応答待ちの fetch / XHR と、始まった時刻（操作で始まった通信が終わるのを待つため） */
+  private pendingFetches = new Map<Request, number>();
   /** 今の操作中に表示されたダイアログ */
   private dialogLog: DialogRecord[] = [];
   /** 今の操作でのダイアログへの応答（act / goto の dialog 指定） */
@@ -394,11 +400,15 @@ export class BrowserSession {
     // ダイアログはコンテキストで受ける（開いた直後のページが出すダイアログも取りこぼさない）
     this.context.on("dialog", (d) => void this.onDialog(d.page() ?? this.page, d));
     this.context.on("request", (r) => {
+      if (["fetch", "xhr"].includes(r.resourceType())) this.pendingFetches.set(r, Date.now());
       if (["GET", "HEAD", "OPTIONS"].includes(r.method())) return;
       try {
         if (new URL(r.url()).origin === origin) this.lastWriteAt = Date.now();
       } catch {}
     });
+    const done = (r: Request) => void this.pendingFetches.delete(r);
+    this.context.on("requestfinished", done);
+    this.context.on("requestfailed", done);
     this.context.on("page", (p) => {
       if (this.names.has(p) || this.quietPage) return;
       this.adopt(p, `page${++this.pageSeq}`);
@@ -751,7 +761,7 @@ export class BrowserSession {
   // ---- tools ---------------------------------------------------------------
 
   private async goto(input: z.infer<typeof GotoInput>): Promise<ToolOutcome> {
-    const refused = this.opts.gotoGuard?.(input.path);
+    const refused = this.opts.gotoGuard?.(input.path) ?? (await this.inAppLinkTo(input));
     if (refused) return { ok: false, text: `not executed: ${refused}` };
     const from = this.urlPath();
     const pv = this.pageVar;
@@ -763,6 +773,45 @@ export class BrowserSession {
     this.record({ specStep: input.step, intent: input.intent, kind: "goto", code: composeCode(parts), screenshot: shot, from, ...stepMeta(pv, fx) }, undefined, parts);
     const snap = await this.ariaPage();
     return { ok: true, text: `url: ${this.urlPath()}\ntitle: ${await this.page.title()}${effectsText(fx, this)}\npage:\n${truncate(forBudget(snap, 2500), 2500)}${await scrollNote(this.page)}` };
+  }
+
+  /**
+   * 手順の途中の goto で、今の画面に同じ行き先のリンクがあれば断る理由を返す。
+   * URL で開き直すと読み込み直しになり、画面の中の移動で起きる不具合（切り替え前の一覧が残るなど）をテストが確かめられないため。
+   * 開始画面を開く goto（手順の操作をまだ記録していない）と、仕様が URL を開くと書く手順（direct）は断らない
+   */
+  private async inAppLinkTo(input: z.infer<typeof GotoInput>): Promise<string | undefined> {
+    if (input.direct || !this.steps.some((s) => (s.specStep ?? 0) >= 1)) return undefined;
+    let target: URL;
+    try {
+      target = new URL(input.path, this.page.url());
+    } catch {
+      return undefined;
+    }
+    const key = (u: URL) => `${u.origin}${u.pathname.replace(/\/+$/, "")}${u.search}${u.hash}`;
+    const want = key(target);
+    const names = await this.page
+      .evaluate((want) => {
+        const out: string[] = [];
+        for (const a of Array.from(document.querySelectorAll("a[href]")) as HTMLAnchorElement[]) {
+          const u = new URL(a.href, location.href);
+          if (`${u.origin}${u.pathname.replace(/\/+$/, "")}${u.search}${u.hash}` !== want) continue;
+          const r = a.getBoundingClientRect();
+          if (!r.width || !r.height || getComputedStyle(a).visibility === "hidden") continue;
+          const name = (a.getAttribute("aria-label") ?? a.textContent ?? "").replace(/\s+/g, " ").trim();
+          if (name) out.push(name);
+        }
+        return out;
+      }, want)
+      .catch(() => [] as string[]);
+    if (!names.length) return undefined;
+    const name = names[0];
+    return (
+      `今の画面に ${input.path} へのリンク「${name}」があります。手順の中の画面の移動は、利用者と同じく画面のリンク・メニューで行ってください: ` +
+      `act click role=link "name=${name}" --step ${input.step ?? "N"}` +
+      `${names.length > 1 ? `（同じ名前が複数あれば --within で絞る）` : ""}。` +
+      `URL で開き直すと読み込み直しになり、画面の中の移動で起きる不具合をテストが確かめられません。仕様が URL を直接開くと書いている手順だけ goto --direct`
+    );
   }
 
   /** ブラウザの「戻る」「進む」「再読み込み」。画面の中の要素を使わない移動なので、記録の種類は goto と同じ */
@@ -892,7 +941,7 @@ export class BrowserSession {
       // 記録する呼び出し（リプレイで再生する）も完全一致にする
       if (this.currentCall) this.currentCall = { ...this.currentCall, input: { ...this.currentCall.input, target: spec } };
     }
-    const locCode = toCode(spec, pv);
+    let locCode = toCode(spec, pv);
     if (count !== 1) {
       this.failedAttempts++;
       const hint = count === 0 ? "一致する要素がありません。snapshot で確認してください（iframe の中なら frame を指定）。" : "複数一致。within / exact / name で一意に絞り込んでください。";
@@ -900,6 +949,15 @@ export class BrowserSession {
       if (/^(?:ほかのフレーム|フレームの中)の一致/m.test(near))
         return { ok: false, text: `not executed: ${locCode} は 0 件一致。この指定では当たりませんが、別のフレームに一致があります。下の一覧から選び、--frame を合わせて指定してください。\n${near}${await scrollNote(this.page)}` };
       return { ok: false, text: `not executed: ${locCode} は ${count} 件一致。${hint}\n${near}${await this.candidates(loc, count)}${count === 0 ? await scrollNote(this.page) : ""}` };
+    }
+    // 名前の無い要素（role=checkbox だけなど）は、今は1件でも、テストでは絞り込み・読み込みの途中で複数に当たる。行の名前で within を付ける
+    const anchored = await this.anchorUnnamed(spec);
+    if (anchored) {
+      spec = anchored;
+      loc = toLocator(this.page, spec);
+      locCode = toCode(spec, pv);
+      narrowedNote += `（名前の無い要素なので、入っている${ROW_WORD[anchored.within!.value] ?? "行"}「${anchored.within!.name}」で絞り込んで記録しました。画面の表示が変わる途中でも同じ要素に当たるように）`;
+      if (this.currentCall) this.currentCall = { ...this.currentCall, input: { ...this.currentCall.input, target: spec } };
     }
     const actedOn = this.page;
     this.lastActAt = Date.now();
@@ -1003,9 +1061,14 @@ export class BrowserSession {
         case "seek": {
           // 要素の無い部品（canvas のマップなど）: 矢印キーで動かし、お知らせ（aria-live）に出る位置が探す文字になるまで進める。
           // 右端まで → 下へ 1 つ → 左端まで → 下へ…の順。表示が変わらなかったキー（端で押したもの）は記録しない
-          const keys = await seekByKeys(this.page, loc, v);
+          const { keys, ready } = await seekByKeys(this.page, loc, v);
           call = "focus()";
-          actionCode = [`await ${locCode}.focus();`, ...(keys.length ? [`for (const key of [${keys.map(q).join(", ")}]) await ${locCode}.press(key);`] : [])].join("\n");
+          actionCode = [
+            `await ${locCode}.focus();`,
+            // 部品の準備（データの読み込み）が終わる前にキーを送ると、初期位置がずれて別の所に着く。初期位置の文言が出るのを待つ
+            ...(ready && keys.length ? [`await expect(${pv}.getByText(${q(ready)}, { exact: true }).first()).toBeAttached();`] : []),
+            ...(keys.length ? [`for (const key of [${keys.map(q).join(", ")}]) await ${locCode}.press(key);`] : []),
+          ].join("\n");
           seekNote = `\n（「${v}」の位置まで ${keys.length} 回キーを押した。選ぶなら act press <同じ要素> --value Enter）`;
           break;
         }
@@ -1015,8 +1078,26 @@ export class BrowserSession {
       if (!actedOn.isClosed()) throw err;
     }
     const fx = await this.endOp(openBefore);
+    // 同じ画面のまま押した要素が消えた（読み込み直し・ダイアログを閉じるなど）: 消えるのは処理が終わってから。
+    // テストは探索より速く次を操作するので、消えるのを待つ行を添える（待たないと、読み込み中の画面に入力して上書きされる）
+    let waitGone = "";
+    const clickLike = input.action === "click" || input.action === "dblclick";
+    // 押して始まった通信（読み込み直しなど）が終わるまで待ってから数える（最大 5 秒。消えないボタンは通信が終われば打ち切る）
+    if (clickLike && this.page === actedOn && !actedOn.isClosed()) await this.fetchesSince(this.lastActAt, 5_000);
+    if (
+      clickLike &&
+      !actedOn.isClosed() &&
+      this.page === actedOn &&
+      this.urlPath() === urlBefore &&
+      !fx.opened.length &&
+      !fx.closed.length &&
+      !fx.downloads.length &&
+      (await loc.count().catch(() => 1)) === 0
+    )
+      waitGone = `await expect(${locCode}).toBeHidden();`;
     const shot = await this.shot(`after-${input.action}`);
     const parts = this.codeFor(pv, actionCode ?? `await ${locCode}.${call!};`, fx);
+    if (waitGone) parts.after = waitGone;
     const code = composeCode(parts);
     this.record({ specStep: input.step, intent: input.intent, kind: "action", code, screenshot: shot, from: urlBefore, ...stepMeta(pv, fx) }, undefined, parts);
 
@@ -1579,13 +1660,19 @@ export class BrowserSession {
       }
       const pv = this.pageVar;
       const sv = `saved${++this.savedSeq}`;
+      // 保存の応答が遅いアプリでは、保存を押した直後に開き直すと保存前の値が出る。一致するまで開き直す（保存されなければ時間切れで落ちる）
       return {
         code: [
-          `// 保存された値（同じ URL を開き直した画面）でも確かめる`,
-          `const ${sv} = await ${pv}.context().newPage();`,
-          `await ${sv}.goto(${pv}.url());`,
-          `await expect(${toCode(spec, sv)}).toHaveValue(${q(value)});`,
-          `await ${sv}.close();`,
+          `// 保存された値（同じ URL を開き直した画面）でも確かめる。保存の応答が遅いことがあるので、一致するまで開き直す`,
+          `await expect(async () => {`,
+          `  const ${sv} = await ${pv}.context().newPage();`,
+          `  try {`,
+          `    await ${sv}.goto(${pv}.url());`,
+          `    await expect(${toCode(spec, sv)}).toHaveValue(${q(value)}, { timeout: 2_000 });`,
+          `  } finally {`,
+          `    await ${sv}.close();`,
+          `  }`,
+          `}).toPass({ timeout: 20_000 });`,
         ].join("\n"),
         note: `\n（同じ URL を開き直した画面でも ${JSON.stringify(truncate(value, 40))} だったので、保存された値としてテストでも確かめる）`,
       };
@@ -1609,6 +1696,15 @@ export class BrowserSession {
   /** コードの組み立て材料。1 回の操作で複数のダイアログが出たら、文言を入れる配列にテスト内で重ならない名前を付ける */
   private codeFor(pv: string, action: string, fx: OpEffects): CodeParts {
     return { pv, action, fx, ...(fx.dialogs.length > 1 ? { capture: `dialogs${++this.dialogVarSeq}` } : {}) };
+  }
+
+  /** since 以後に始まった fetch / XHR が終わるまで待つ（最大 timeout）。終わった後、画面が描き変わるまで少し待つ */
+  private async fetchesSince(since: number, timeout: number): Promise<void> {
+    const until = Date.now() + timeout;
+    const busy = () => [...this.pendingFetches.values()].some((t) => t >= since);
+    if (!busy()) return;
+    while (busy() && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
+    await this.page.waitForTimeout(150).catch(() => {});
   }
 
   /** タブの切り替え・クローズは仕様の手順番号を持たないので、直前の記録と同じ手順に入れる */
@@ -1845,6 +1941,34 @@ export class BrowserSession {
   }
 
   /** 部分一致で複数一致した指定を完全一致にしたとき、1件に絞れればその指定を返す */
+  /**
+   * 名前の無いロケーター（role だけ・css）で1件に当たる要素が、表の行・一覧の項目・記事の中にあれば、その入れ物を名前で指定した within を付けた指定を返す。
+   * 入れ物の名前は、入れ物の文言から、それだけで入れ物が1つに決まり、その中で要素が1件になる語を選ぶ（番号のような数字を含む語を先に試す）
+   */
+  private async anchorUnnamed(spec: LocatorSpec): Promise<LocatorSpec | undefined> {
+    if (spec.within || spec.nth !== undefined) return undefined;
+    if (!((spec.by === "role" && !spec.name) || spec.by === "css")) return undefined;
+    const box = await toLocator(this.page, spec)
+      .evaluate((el) => {
+        const c = el.closest("tr, [role=row], li, [role=listitem], article, [role=article]");
+        if (!c) return undefined;
+        const tags: Record<string, string> = { TR: "row", LI: "listitem", ARTICLE: "article" };
+        return { role: c.getAttribute("role") ?? tags[c.tagName], text: (c as HTMLElement).innerText ?? c.textContent ?? "" };
+      })
+      .catch(() => undefined);
+    if (!box?.role || !["row", "listitem", "article"].includes(box.role)) return undefined;
+    const words = [...new Set(box.text.split(/\s+/).map((w) => w.trim()).filter((w) => w.length >= 3 && w.length <= 40))];
+    words.sort((a, b) => Number(/\d/.test(b)) - Number(/\d/.test(a)));
+    for (const w of words.slice(0, 8)) {
+      const within: LocatorSpec = { by: "role", value: box.role, name: w };
+      const container = toLocator(this.page, { ...within, ...(spec.frame ? { frame: spec.frame } : {}) });
+      if ((await container.count().catch(() => 0)) !== 1) continue;
+      const cand: LocatorSpec = { ...spec, within };
+      if ((await toLocator(this.page, cand).count().catch(() => 0)) === 1) return cand;
+    }
+    return undefined;
+  }
+
   private async exactIfUnique(spec: LocatorSpec): Promise<LocatorSpec | undefined> {
     if (spec.exact || spec.nth !== undefined) return undefined;
     const hasText = spec.by === "role" ? !!spec.name : ["label", "text", "placeholder"].includes(spec.by);
@@ -2349,6 +2473,8 @@ async function liveSince(page: Page, t: number): Promise<string[]> {
 }
 
 /** 部品の位置を伝える文言（お知らせの領域・部品の aria-valuetext / aria-activedescendant / aria-label） */
+const ROW_WORD: Record<string, string> = { row: "行", listitem: "項目", article: "記事" };
+
 const FEEDBACK_SCRIPT = `(el) => {
   const parts = [...document.querySelectorAll("[aria-live], [role=status], [role=log], [role=alert]")].map((x) => x.textContent || "");
   const active = el.getAttribute("aria-activedescendant");
@@ -2361,8 +2487,11 @@ const FEEDBACK_SCRIPT = `(el) => {
  * 矢印キーで、位置を伝える文言が want になる所まで進める（右端まで → 下へ → 左端まで → 下へ…）。
  * 押して文言が変わったキーだけを返す（テストはこの順に押せば同じ位置に着く）。見つからなければエラー
  */
-async function seekByKeys(page: Page, loc: Locator, want: string, maxKeys = 400): Promise<string[]> {
+async function seekByKeys(page: Page, loc: Locator, want: string, maxKeys = 400): Promise<{ keys: string[]; ready?: string }> {
   if (!want) throw new Error("seek には探す文字（value / --value）が必要です");
+  // 位置を伝える要素ごとの文言。押す前の文言（初期位置）を、テストでキーを送る前に待つ目印にする
+  const liveTexts = () =>
+    page.evaluate(() => [...document.querySelectorAll("[aria-live], [role=status], [role=log], [role=alert]")].map((x) => (x.textContent || "").replace(/\s+/g, " ").trim())).catch(() => [] as string[]);
   const hit = new RegExp(`(?<![\\w-])${escapeRe(want)}(?![\\w-])`);
   const read = async () => {
     await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => r(0)))).catch(() => {});
@@ -2370,6 +2499,7 @@ async function seekByKeys(page: Page, loc: Locator, want: string, maxKeys = 400)
   };
   await loc.focus();
   let cur = await read();
+  const startTexts = await liveTexts();
   const keys: string[] = [];
   let pressed = 0;
   const step = async (key: string): Promise<boolean> => {
@@ -2381,12 +2511,18 @@ async function seekByKeys(page: Page, loc: Locator, want: string, maxKeys = 400)
     cur = now;
     return true;
   };
-  if (hit.test(cur)) return keys;
+  const done = async () => {
+    const now = await liveTexts();
+    const i = now.findIndex((t, k) => hit.test(t) && t !== startTexts[k]);
+    const ready = i >= 0 ? startTexts[i] : undefined;
+    return { keys, ready: ready && ready.length <= 80 ? ready : undefined };
+  };
+  if (hit.test(cur)) return { keys };
   let across = "ArrowRight";
   while (pressed < maxKeys) {
-    while (pressed < maxKeys && (await step(across))) if (hit.test(cur)) return keys;
+    while (pressed < maxKeys && (await step(across))) if (hit.test(cur)) return done();
     if (!(await step("ArrowDown"))) break;
-    if (hit.test(cur)) return keys;
+    if (hit.test(cur)) return done();
     across = across === "ArrowRight" ? "ArrowLeft" : "ArrowRight";
   }
   if (!keys.length) throw new Error(`seek: 矢印キーを押しても、位置を伝える文言（aria-live など）が変わらない。この部品はキーボードで探せない（今の文言: ${JSON.stringify(truncate(cur, 120))}）`);

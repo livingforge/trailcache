@@ -113,7 +113,7 @@ const VALUE_FLAGS = new Set([
 ]);
 /** 何度でも付けられるオプション（finish の手順ごと・期待結果ごとの結果など）。値は配列になる */
 const REPEAT_FLAGS = new Set(["step-result", "expected-result", "question", "assume"]);
-const BOOL_FLAGS = new Set(["fresh", "no-crawl", "no-replay", "no-probe", "no-access", "rename", "close", "all", "nav", "not", "full"]);
+const BOOL_FLAGS = new Set(["fresh", "no-crawl", "no-replay", "no-probe", "no-access", "rename", "close", "all", "nav", "not", "full", "direct"]);
 const LOCATOR_KEYS = new Set(["role", "label", "text", "placeholder", "testid", "title", "css"]);
 
 // ---- 引数の解釈 ---------------------------------------------------------------
@@ -262,6 +262,7 @@ function browserArgs(cmd, rest, flags) {
         ...common,
         ...dialog,
         path: rest[0] && !/^[a-z]+:/i.test(rest[0]) && !rest[0].startsWith("/") ? "/" + rest[0] : rest[0],
+        ...(flags.direct ? { direct: true } : {}),
         step: num(flags.step),
       };
     case "nav":
