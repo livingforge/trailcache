@@ -1,18 +1,21 @@
 import path from "node:path";
-import type { Browser, Frame, Page, Response } from "@playwright/test";
+import type { Browser, BrowserContext, Dialog, Frame, Page, Request, Response, Route } from "@playwright/test";
 import { BrowserSession, emitMapUpdate, emitPosition } from "./browser-tools.ts";
 import { basePath, config, entryPath } from "./config.ts";
 import { EventLog } from "./events.ts";
-import { noteButtons, recordProbe, safeButtonsOn, type ProbeEffect } from "./buttons.ts";
+import { buttonLabel, dataKey, isProbeTarget, noteButtons, probeCandidatesOn, recordProbe, type ButtonEntry, type ProbeEffect } from "./buttons.ts";
 import { toCode, toLocator, type LocatorSpec } from "./locator.ts";
-import { cleanHeading, loadScreenMap, saveScreenMap, NO_SEED, recordAccess, recordCrawl, stableParts, stripData, thumbsDir, urlPattern, type AccessState, type CrawlRecord, type ScreenAccess } from "./screen-map.ts";
+import { cleanHeading, learnQueryKeys, loadScreenMap, saveScreenMap, NO_SEED, recordAccess, recordCrawl, stableParts, stripData, thumbsDir, urlPattern, type AccessState, type CrawlRecord, type GapKind, type ScreenAccess } from "./screen-map.ts";
 import { getSeed, saveSeed } from "./seeds.ts";
+import { describeOtp, otpSource } from "./otp.ts";
 import { blockedNote, gotoSettled, notAllowedOrigin, hasPasswordField, isAppUrl, isLoginScreen, loadAuthGate, recordAuthGate, screenKey, stableUrl, watchSettle } from "./auth-gate.ts";
 
 /**
  * クローラー（LLM なし）: 対象アプリのリンクを幅優先でたどり、画面と操作できそうな要素を画面マップに「見えただけ（未検証）」として追加する。
- *   - たどるのはリンクだけ（ボタンは押さない。副作用のある操作をしない）
+ *   - リンクは本文のものを先に、共通ナビのものを後にたどる（ナビのリンクで上限を使い切らない）
+ *   - ボタンは書き込みの要求（GET 以外）を止めた状態でだけ押す。送ろうとしたら side_effect と覚える（src/buttons.ts）
  *   - ログアウト・削除などに見えるリンクは除外
+ *   - 機械で読めなかった所（読み取りが終わらない画面・canvas だけの画面・中身の無い画面）は、画面マップに穴（gaps）として残す
  *   - seed を指定すると、その状態（ログイン済みなど）から始める
  * 実現可能性の判断まではしない。探索担当の初期知識を増やすためのもの。
  */
@@ -121,6 +124,252 @@ const samePattern = (a: string, b: string) => urlPattern(a).replace(/(.)\/$/, "$
 /** サムネイル用のスクリーンショット（表示範囲だけ。撮れなければ無し） */
 const thumbOf = (page: Page): Promise<Buffer | undefined> => page.screenshot({ type: "jpeg", quality: 55, timeout: 5_000 }).catch(() => undefined);
 
+// ---- 画面の読み取り（行の多い一覧・前面のお知らせ・機械で読めない所） ----
+
+/** 画面全体の行（表・リストの項目）がこれより多ければ、一覧ごとに先頭 ROW_LIMIT 行だけを読む（数千行の表は ariaSnapshot が終わらない） */
+const TRIM_FROM = 300;
+const ROW_LIMIT = 30;
+const ROWS = "tr, [role=row], li, [role=listitem], [role=option]";
+/** 多すぎる行を一時的に見えなくする（元の display を印の属性に残す）。戻り値は隠した行の数。ナビ・メニューの中は隠さない */
+const TRIM_SCRIPT = `((from, limit) => {
+  const all = document.querySelectorAll(${JSON.stringify(ROWS)});
+  if (all.length <= from) return 0;
+  const groups = new Set();
+  for (const r of all) if (r.parentElement && !r.parentElement.closest("nav, header, [role=navigation], [role=banner], [role=menu], [role=menubar]")) groups.add(r.parentElement);
+  let n = 0;
+  for (const g of groups) {
+    const rows = [...g.children].filter((c) => c.matches(${JSON.stringify(ROWS)}));
+    for (const r of rows.slice(limit)) {
+      r.setAttribute("data-trailcache-trim", r.style.display || "");
+      r.style.setProperty("display", "none", "important");
+      n++;
+    }
+  }
+  return n;
+})`;
+const RESTORE_SCRIPT = `(() => {
+  for (const r of document.querySelectorAll("[data-trailcache-trim]")) {
+    const prev = r.getAttribute("data-trailcache-trim");
+    r.style.removeProperty("display");
+    if (prev) r.style.display = prev;
+    r.removeAttribute("data-trailcache-trim");
+  }
+})()`;
+
+/**
+ * 画面を ariaSnapshot で読む。行の多い一覧は先頭だけにしてから読み、それでも 5 秒で終わらなければ本文（main）だけを長めに待って読む。
+ * note: 読み方を変えた・読めなかったときの説明（画面マップの穴として残す）。空の snap を「要素 0 の画面」と取り違えないために使う
+ */
+async function readSnapshot(p: Page | Frame): Promise<{ snap: string; note?: string }> {
+  const trimmed = await p.evaluate<number>(`${TRIM_SCRIPT}(${TRIM_FROM}, ${ROW_LIMIT})`).catch(() => 0);
+  const trimNote = trimmed ? `行の多い一覧があるので、一覧ごとに先頭 ${ROW_LIMIT} 行だけを読みました（${trimmed} 行を省略）` : "";
+  try {
+    let timedOut = false;
+    const snap = await p
+      .locator("body")
+      .ariaSnapshot({ timeout: 5_000 })
+      .catch(() => {
+        timedOut = true;
+        return "";
+      });
+    if (snap.trim() || !timedOut) return { snap, ...(trimNote ? { note: trimNote } : {}) };
+    const main = p.locator("main, [role=main]").first();
+    if (await main.count().catch(() => 0)) {
+      const m = await main.ariaSnapshot({ timeout: 15_000 }).catch(() => "");
+      if (m.trim()) return { snap: m, note: [trimNote, "画面全体の読み取りが 5 秒で終わらないので、本文（main）だけを読みました（ナビ・ヘッダーの要素は無し）"].filter(Boolean).join("。") };
+    }
+    return { snap: "", note: [trimNote, "画面の読み取りが終わりません（要素がとても多いか、描き終わらない画面）。要素は記録していません"].filter(Boolean).join("。") };
+  } finally {
+    if (trimmed) await p.evaluate(RESTORE_SCRIPT).catch(() => {});
+  }
+}
+
+/**
+ * 画面の形（LLM なし）:
+ *   fp: 中身の指紋（本文の見出しの文字と、操作できる要素の種類の並び。数字は除く）。同じ指紋の画面は中身が同じ（「準備中」の画面が並ぶなど）
+ *   canvas: 本文の大きな部分が canvas（要素が無いので、座標の操作でしか触れない）
+ *   clickables: role の無い押せる要素（cursor: pointer の div のタブなど）の文字。ariaSnapshot には出ない
+ */
+const SHAPE_SCRIPT = `(() => {
+  const outside = "nav, header, [role=navigation], [role=banner], dialog, [role=dialog], [role=alertdialog]";
+  const scope = document.querySelector("main, [role=main]") || document.body;
+  const visible = (el) => el.offsetWidth > 0 || el.offsetHeight > 0;
+  const norm = (s) => (s || "").replace(/\\d+/g, "#").replace(/\\s+/g, " ").trim().slice(0, 40);
+  const parts = [];
+  let headings = 0;
+  for (const el of scope.querySelectorAll("h1, h2, h3, a[href], button, input:not([type=hidden]), select, textarea, table, form, canvas, iframe")) {
+    if (parts.length >= 300) break;
+    if (!visible(el) || el.closest(outside)) continue;
+    const t = el.tagName.toLowerCase();
+    if (/^h\\d$/.test(t)) headings++;
+    parts.push(/^h\\d$/.test(t) ? t + ":" + norm(el.textContent) : t);
+  }
+  const area = innerWidth * innerHeight;
+  const canvas = [...scope.querySelectorAll("canvas")].some((c) => !c.closest(outside) && c.getBoundingClientRect().width * c.getBoundingClientRect().height >= area * 0.15);
+  const semantic = "a, button, input, select, textarea, label, summary, option, [role], [contenteditable], [onclick] a";
+  const clickables = [];
+  const walker = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT);
+  let checked = 0;
+  for (let el = walker.nextNode(); el && checked < 5000 && clickables.length < 20; el = walker.nextNode()) {
+    checked++;
+    if (el.closest(semantic) || el.closest(outside) || !visible(el)) continue;
+    if (getComputedStyle(el).cursor !== "pointer") continue;
+    // cursor は子に引き継がれるので、押せる要素のいちばん外側だけを数える
+    const parent = el.parentElement;
+    if (parent && getComputedStyle(parent).cursor === "pointer") continue;
+    const text = (el.textContent || "").replace(/\\s+/g, " ").trim();
+    if (text && text.length <= 20 && !clickables.includes(text)) clickables.push(text);
+  }
+  return { fp: headings ? parts.join("|") : "", canvas, clickables };
+})()`;
+
+interface Shape {
+  fp: string;
+  canvas: boolean;
+  clickables: string[];
+}
+const readShape = (p: Page): Promise<Shape> => p.evaluate<Shape>(SHAPE_SCRIPT).catch(() => ({ fp: "", canvas: false, clickables: [] }));
+
+/** role の無い押せる要素を、文字で 1 つに決まるものだけ要素にする（押してみる対象にもなる） */
+async function clickableElements(page: Page, texts: string[], have: { target: LocatorSpec }[]): Promise<ReturnType<typeof parseAria>["elements"]> {
+  const named = new Set(have.map((e) => e.target.name ?? ""));
+  const out: ReturnType<typeof parseAria>["elements"] = [];
+  for (const text of texts) {
+    if (named.has(text) || DANGEROUS.test(text)) continue;
+    const target: LocatorSpec = { by: "text", value: text, exact: true };
+    if ((await toLocator(page, target).count().catch(() => 0)) === 1) out.push({ target, repeat: 1 });
+  }
+  return out;
+}
+
+/** 行（表・リスト）のうち、カーソルを合わせるまで中のボタン・リンクが隠れている（display: none / visibility: hidden）ものに印を付ける。一覧ごとに 1 行、3 つの一覧まで */
+const HOVER_SCRIPT = `(() => {
+  const outside = "nav, header, [role=navigation], [role=banner], dialog, [role=dialog]";
+  const scope = document.querySelector("main, [role=main]") || document.body;
+  const hiddenIn = (el, row) => {
+    for (let x = el; x && x !== row; x = x.parentElement) {
+      const cs = getComputedStyle(x);
+      if (cs.display === "none" || cs.visibility === "hidden") return true;
+    }
+    return false;
+  };
+  const groups = new Set();
+  for (const r of scope.querySelectorAll("tbody > tr, [role=row], li, [role=listitem]")) if (!r.closest(outside) && r.parentElement) groups.add(r.parentElement);
+  let n = 0;
+  for (const g of groups) {
+    if (n >= 3) break;
+    for (const row of g.children) {
+      if (!(row.offsetWidth > 0 || row.offsetHeight > 0)) continue;
+      const controls = [...row.querySelectorAll("button, a[href], [role=button], [role=link]")];
+      if (!controls.length) continue;
+      if (controls.some((el) => hiddenIn(el, row))) row.setAttribute("data-trailcache-hover", String(n++));
+      break;
+    }
+  }
+  return n;
+})()`;
+
+/**
+ * カーソルを合わせると出る操作（行の「調整」「移動」など）: 印を付けた行ごとに、合わせる前と後の要素を比べる。
+ * row: 合わせる行のロケーター（行の名前のうち、その行だけに当たる部分）。行を名前で 1 つに決められないものは飛ばす
+ */
+async function hoverActions(page: Page): Promise<{ row: LocatorSpec; elements: ReturnType<typeof parseAria>["elements"]; links: ReturnType<typeof parseAria>["links"] }[]> {
+  const n = await page.evaluate<number>(HOVER_SCRIPT).catch(() => 0);
+  const out: { row: LocatorSpec; elements: ReturnType<typeof parseAria>["elements"]; links: ReturnType<typeof parseAria>["links"] }[] = [];
+  try {
+    for (let i = 0; i < n; i++) {
+      const loc = page.locator(`[data-trailcache-hover="${i}"]`);
+      const before = await loc.ariaSnapshot({ timeout: 3_000 }).catch(() => "");
+      const head = before.split("\n")[0].match(/^- (row|listitem)(?: "((?:[^"\\]|\\.)*)")?/);
+      if (!head?.[2]) continue;
+      const name = head[2].replace(/\\"/g, '"');
+      // 行の名前のうち、その行だけに当たるいちばん短い部分（ID・ロケーションなど）。無ければ名前全体
+      const parts = [...new Set(name.split(/\s+/).filter((w) => w.length >= 2 && !/^[\d,.]+$/.test(w)))].sort((a, b) => a.length - b.length);
+      let row: LocatorSpec | undefined;
+      for (const cand of [...parts, name]) {
+        const spec: LocatorSpec = { by: "role", value: head[1], name: cand };
+        if ((await toLocator(page, spec).count().catch(() => 0)) === 1) {
+          row = spec;
+          break;
+        }
+      }
+      if (!row) continue;
+      const had = new Set(parseAria(before).elements.map((e) => `${e.target.value}|${e.target.name}`));
+      await loc.hover({ timeout: 3_000 }).catch(() => {});
+      await page.waitForTimeout(200);
+      const after = parseAria(await loc.ariaSnapshot({ timeout: 3_000 }).catch(() => ""));
+      await page.mouse.move(0, 0).catch(() => {});
+      const fresh = after.elements.filter((e) => !had.has(`${e.target.value}|${e.target.name}`) && e.target.by === "role" && ["button", "link", "menuitem"].includes(String(e.target.value)));
+      // 行の中で 1 つでも、ページ全体ではほかの行の同じボタンも当たるので、行で絞らない（隠れている行のボタンは getByRole に当たらない）
+      const elements = fresh.map((e) => {
+        const { within: _, ...target } = e.target;
+        return { ...e, target };
+      });
+      const links = after.links.filter((l) => elements.some((e) => e.target.name === l.target.name && e.target.value === "link")).map((l) => ({ ...l, target: (({ within: _, ...t }) => t)(l.target) }));
+      if (elements.length) out.push({ row, elements, links });
+    }
+  } finally {
+    await page.evaluate(`document.querySelectorAll("[data-trailcache-hover]").forEach((r) => r.removeAttribute("data-trailcache-hover"))`).catch(() => {});
+  }
+  return out;
+}
+
+/**
+ * 押している間だけ、書き込みの要求（GET・HEAD・OPTIONS 以外。GraphQL の query は読み取りなので通す）を止めて記録する。
+ * 止めた要求は送られないので、押してもデータは変わらない。送ろうとしたこと自体が「押すとデータが変わる」の証拠になる
+ */
+const readOnlyPost = (r: Request) => {
+  const body = r.postData() ?? "";
+  return /"query"\s*:\s*"\s*(?:query\b|\{)/.test(body) && !/"query"\s*:\s*"\s*mutation\b/.test(body);
+};
+async function guardWrites(ctx: BrowserContext): Promise<{ writes: string[]; dispose(): Promise<void> }> {
+  const writes: string[] = [];
+  const handler = (route: Route) => {
+    const r = route.request();
+    if (/^(?:GET|HEAD|OPTIONS)$/i.test(r.method()) || readOnlyPost(r)) return route.fallback();
+    let where = r.url();
+    try {
+      const u = new URL(where);
+      where = isAppUrl(where) ? u.pathname : u.host + u.pathname;
+    } catch {}
+    writes.push(`${r.method()} ${where}`);
+    return route.abort("blockedbyclient");
+  };
+  // 後から足した route が先に呼ばれる。通すものは fallback で、別ドメインを止める route（BrowserSession）に回す
+  await ctx.route("**/*", handler);
+  return { writes, dispose: () => ctx.unroute("**/*", handler).catch(() => {}) };
+}
+
+/** 前面のお知らせを閉じるボタンの名前 */
+const CLOSE_NAME = /^(?:閉じる|とじる|OK|了解|確認しました|わかりました|あとで|後で|close|dismiss|got it|×|✕|✖)$/i;
+
+/**
+ * 画面を読む前に、前面に出ているお知らせ（ログイン後のお知らせなど、入力欄の無いダイアログ）を閉じる。
+ * 閉じないと、どの画面にも同じお知らせの要素が残り、下の画面の要素を押せない。書き込みは止めて押す。戻り値は閉じたお知らせの名前
+ */
+async function dismissNotice(page: Page): Promise<string | undefined> {
+  const dialogs = page.locator("[role=dialog], [role=alertdialog], dialog[open]").filter({ visible: true });
+  const n = Math.min(await dialogs.count().catch(() => 0), 3);
+  for (let i = 0; i < n; i++) {
+    const d = dialogs.nth(i);
+    if (await d.locator("input:not([type=checkbox]):not([type=radio]):not([type=hidden]), textarea, select").filter({ visible: true }).count().catch(() => 1)) continue;
+    const close = d.getByRole("button", { name: CLOSE_NAME });
+    if ((await close.count().catch(() => 0)) !== 1) continue;
+    const name = ((await d.getAttribute("aria-label").catch(() => null)) || (await d.locator("h1, h2, h3, [role=heading]").first().textContent({ timeout: 500 }).catch(() => null)) || "").trim();
+    const g = await guardWrites(page.context());
+    try {
+      await close.click({ timeout: 2_000 });
+      await d.waitFor({ state: "hidden", timeout: 2_000 }).catch(() => {});
+    } catch {
+      continue;
+    } finally {
+      await g.dispose();
+    }
+    return name || "（名前なし）";
+  }
+  return undefined;
+}
+
 /**
  * 開いたままのページ（ボタンで開いた別ウィンドウ）を、その場で画面として読み取る。
  * 別ウィンドウの URL を後から開き直しても、同じ画面にならないことがある（開いた元のウィンドウや POST の値に頼る画面）。
@@ -129,7 +378,7 @@ const thumbOf = (page: Page): Promise<Buffer | undefined> => page.screenshot({ t
 async function captureScreen(p: Page): Promise<CrawlRecord | undefined> {
   try {
     await p.waitForLoadState("load", { timeout: 3_000 }).catch(() => {});
-    const snap = await p.locator("body").ariaSnapshot({ timeout: 5_000 }).catch(() => "");
+    const { snap } = await readSnapshot(p);
     const heading = await headingOf(p);
     return { url: screenKey(p.url()), title: await p.title().catch(() => ""), ...(heading ? { heading } : {}), elements: parseAria(snap).elements, links: [], shot: await thumbOf(p) };
   } catch {
@@ -161,7 +410,7 @@ async function innerScreens(page: Page): Promise<{ url: string; name: string; ta
 /** iframe の中の画面を、その場で画面として読み取る（URL を直接開けないアプリで、中の画面を単独で開く代わり） */
 async function captureFrame(f: Frame): Promise<CrawlRecord | undefined> {
   try {
-    const snap = await f.locator("body").ariaSnapshot({ timeout: 5_000 }).catch(() => "");
+    const { snap } = await readSnapshot(f);
     const heading = await headingOf(f);
     const shot = await f
       .frameElement()
@@ -178,6 +427,8 @@ interface Edge {
   to: string;
   target: LocatorSpec;
   pre?: LocatorSpec;
+  /** pre は押さずにカーソルを合わせる（行に合わせると出る操作） */
+  preHover?: boolean;
 }
 
 interface Node {
@@ -189,11 +440,12 @@ interface Node {
 
 /** ariaSnapshot（YAML 風）→ 要素とリンク先 */
 export function parseAria(snapshot: string): {
-  elements: { target: LocatorSpec; repeat: number; full?: string }[];
+  /** nav: 共通ナビ（navigation / banner）の中の要素 */
+  elements: { target: LocatorSpec; repeat: number; full?: string; nav?: boolean; pre?: LocatorSpec; preHover?: boolean; hint?: string }[];
   links: { target: LocatorSpec; url: string; nav: boolean }[];
 } {
   const stack: Node[] = [];
-  const found: { target: LocatorSpec; key: string; full?: string }[] = [];
+  const found: { target: LocatorSpec; key: string; full?: string; nav: boolean }[] = [];
   const links: { target: LocatorSpec; url: string; nav: boolean }[] = [];
   const norm = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
   // ロールごとの、画面にあるすべての名前（入れ物の行・リストの項目も含む）。名前を短くするときに、ほかに当たらないかを確かめる
@@ -222,10 +474,11 @@ export function parseAria(snapshot: string): {
     if (node.role === "link") lastLink = undefined;
     if (!want) continue;
     const base: LocatorSpec = { by: "role", value: node.role, name: node.name };
-    found.push({ target: container ? { ...base, within: { by: "role", value: container.role, name: container.name } } : base, key: `${node.role}|${node.name}` });
+    const nav = stack.some((n) => n.role === "navigation" || n.role === "banner");
+    found.push({ target: container ? { ...base, within: { by: "role", value: container.role, name: container.name } } : base, key: `${node.role}|${node.name}`, nav });
     if (node.role === "link") {
       lastLink = found.at(-1)!.target;
-      lastLinkNav = stack.some((n) => n.role === "navigation" || n.role === "banner");
+      lastLinkNav = nav;
     }
   }
   // getByRole の name は部分一致（大文字小文字・空白の違いを無視）。同じ role のほかの名前に含まれない部分なら、その部分だけで1つに当たる。
@@ -283,7 +536,7 @@ export function parseAria(snapshot: string): {
   const elements = found.flatMap((f) => {
     if (seen.has(f.key)) return [];
     seen.add(f.key);
-    return [{ target: final.get(f.target) ?? f.target, repeat: counts.get(f.key)!, ...(f.full ? { full: f.full } : {}) }];
+    return [{ target: final.get(f.target) ?? f.target, repeat: counts.get(f.key)!, ...(f.full ? { full: f.full } : {}), ...(f.nav ? { nav: true } : {}) }];
   });
   return { elements, links: links.map((l) => ({ ...l, target: final.get(l.target) ?? l.target })) };
 }
@@ -327,6 +580,27 @@ async function hrefLinks(page: Page, elements: ReturnType<typeof parseAria>["ele
 }
 
 
+/**
+ * たどった画面のパターンの集合。crawl の途中で URL の区切り（:scope・:slug）や画面を決めるクエリを覚えると、
+ * 同じ画面のパターンが変わる（/t/acme-trading/orders → /t/:scope/orders）。入れたときのパターンを、調べるたびに今の覚え方で付け直して比べる
+ */
+class PatternSet {
+  private items = new Set<string>();
+  has(p: string): boolean {
+    if (this.items.has(p)) return true;
+    const now = urlPattern(p);
+    for (const x of this.items) if (urlPattern(x) === now) return true;
+    return false;
+  }
+  add(p: string): void {
+    this.items.add(p);
+  }
+  delete(p: string): void {
+    const now = urlPattern(p);
+    for (const x of [...this.items]) if (x === p || urlPattern(x) === now) this.items.delete(x);
+  }
+}
+
 /** 通った URL の並び（毎回変わる値を外す）: / → idp.example.com/authorize → idp.example.com/login */
 function chainText(nav: string[]): string {
   const out: string[] = [];
@@ -346,19 +620,39 @@ export interface ProbeStats {
   navigated: number;
   opened: number;
   revealed: number;
+  /** 押すと書き込みの要求を送ろうとした（止めたので送っていない）ボタン */
+  writes: number;
 }
 
 /**
- * safe と判断されたボタンを1つ押して、何が起きたかを見る（LLM なし）。dirty なら先に url を開き直して、前のボタンの影響を消す。
- * ダイアログはセッションが dismiss する。新しいタブは URL だけ見て閉じる
+ * ボタンを1つ押して、何が起きたかを見る（LLM なし）。dirty なら先に url を開き直して、前のボタンの影響を消す。
+ * 押している間は書き込みの要求を止める（guardWrites）。送ろうとした・確認のダイアログ（confirm / prompt）が出たら write
+ * （ダイアログはセッションが dismiss する）。新しいタブは URL だけ見て閉じる
  */
 async function probeButton(
   page: Page,
   url: string,
   target: LocatorSpec,
-  o: { dirty: boolean; seeded: boolean },
+  o: { dirty: boolean; seeded: boolean; pre?: LocatorSpec; preHover?: boolean },
 ): Promise<{ effect: ProbeEffect; to?: string; note?: string; snapshot?: ReturnType<typeof parseAria>; hrefsBefore?: Set<string>; popup?: CrawlRecord }> {
-  if (o.dirty) await gotoSettled(page, url);
+  if (o.dirty) {
+    await gotoSettled(page, url);
+    // 開き直すと、閉じたお知らせがまた出ることがある（押すボタンを覆う）
+    await dismissNotice(page);
+  }
+  // 先に押すもの（メニューを開くボタン）。書き込みは止めて押す
+  if (o.pre) {
+    const g = await guardWrites(page.context());
+    try {
+      const pre = toLocator(page, o.pre).first();
+      await (o.preHover ? pre.hover({ timeout: 3_000 }) : pre.click({ timeout: 3_000 }));
+      await page.waitForTimeout(300);
+    } catch (err) {
+      return { effect: "error", note: `先に${o.preHover ? "カーソルを合わせる" : "押す"}「${buttonLabel(o.pre)}」に${o.preHover ? "合わせられない" : "押せない"}（${String((err as Error).message).split("\n")[0]}）` };
+    } finally {
+      await g.dispose();
+    }
+  }
   const loc = toLocator(page, target);
   if ((await loc.count().catch(() => 0)) === 0) return { effect: "error", note: "ボタンが見つからない" };
   // 無効なボタン（1ページ目の「前のページへ」など）は押せない。待たずに飛ばす
@@ -375,6 +669,12 @@ async function probeButton(
   );
   // 押した後の移動（ログアウト → IdP のように何度か移るものも）が終わるまで待つ
   const w = watchSettle(page);
+  const guard = await guardWrites(ctx);
+  const confirms: string[] = [];
+  const onDialog = (d: Dialog) => {
+    if (d.type() === "confirm" || d.type() === "prompt") confirms.push(d.message().replace(/\s+/g, " ").slice(0, 40));
+  };
+  ctx.on("dialog", onDialog);
   try {
     await loc.first().click({ timeout: 3_000 });
     await w.settle({ max: 6_000 });
@@ -382,9 +682,16 @@ async function probeButton(
     return { effect: "error", note: String((err as Error).message).split("\n")[0] };
   } finally {
     w.dispose();
+    ctx.off("dialog", onDialog);
+    await guard.dispose();
   }
   const appOrigin = new URL(config.baseURL).origin;
   const opened = ctx.pages().filter((p) => !before.has(p));
+  if (guard.writes.length || confirms.length) {
+    for (const p of opened) await p.close().catch(() => {});
+    const note = [...new Set(guard.writes)].slice(0, 2).join(", ") || `確認のダイアログ「${confirms[0]}」`;
+    return { effect: "write", note };
+  }
   if (opened.length) {
     await opened[0].waitForLoadState("domcontentloaded").catch(() => {});
     const u = new URL(opened[0].url());
@@ -398,8 +705,9 @@ async function probeButton(
   const u = new URL(page.url());
   if (page.url() !== urlBefore && o.seeded && (await isLoginScreen(page))) return { effect: "logged_out", to: screenKey(u.href) };
   if (u.origin !== appOrigin) return { effect: "navigated", note: `アプリの外に移る（${u.origin}）` };
-  if (urlPattern(u.pathname) !== urlPattern(new URL(urlBefore).pathname)) return { effect: "navigated", to: u.pathname + u.search };
-  const snap = await page.locator("body").ariaSnapshot({ timeout: 5_000 }).catch(() => "");
+  const b4 = new URL(urlBefore);
+  if (urlPattern(u.pathname + u.search) !== urlPattern(b4.pathname + b4.search)) return { effect: "navigated", to: u.pathname + u.search };
+  const { snap } = await readSnapshot(page);
   return { effect: "no_change", snapshot: parseAria(snap), hrefsBefore };
 }
 
@@ -520,7 +828,7 @@ async function crawlOne(
       page.on("response", onResponse);
       let failed = false;
       try {
-        if (e.pre) await toLocator(page, e.pre).first().click({ timeout: 3_000 });
+        if (e.pre) await (e.preHover ? toLocator(page, e.pre).first().hover({ timeout: 3_000 }) : toLocator(page, e.pre).first().click({ timeout: 3_000 }));
         const loc = toLocator(page, e.target);
         if ((await loc.count()) === 0) failed = true;
         else {
@@ -577,7 +885,7 @@ async function crawlOne(
   /** この crawl で見たフレームの名前（リンクの target がこれなら、新しいタブではなく隣のフレームに開く） */
   const frameNames = new Set<string>();
   const notes: string[] = [];
-  const probes: ProbeStats = { pressed: 0, navigated: 0, opened: 0, revealed: 0 };
+  const probes: ProbeStats = { pressed: 0, navigated: 0, opened: 0, revealed: 0, writes: 0 };
   /** ログインが失われてログインし直した回数と、そのきっかけになった画面（同じ画面でまた失われたら飛ばす） */
   let reseeds = 0;
   /** 直前にログインし直したときの、たどり終えた画面の数 */
@@ -588,15 +896,25 @@ async function crawlOne(
     // from: そのリンクを見つけた画面（ダッシュボードで、どこから来たかを描く）
     // 開始位置の既定は baseURL のパス（/app/ の下で動くアプリで、サーバーの直下 / をたどらない）
     const entry = opts.start ?? entryPath();
+    // 本文のリンク・押して見つけた画面（queue）を、共通ナビのリンク（navQueue）より先にたどる。
+    // 共通ナビは数十本あることが多く、先にたどると上限をナビの画面だけで使い切る（一覧から開く詳細画面に届かない）
     const queue: { path: string; from?: string }[] = [{ path: entry }];
+    const navQueue: { path: string; from?: string }[] = [];
+    /** 中身の指紋 → 最初に見た画面。同じ中身の画面（「準備中」が並ぶなど）は上限に数えず、ボタンも押さない */
+    const contents = new Map<string, string>();
+    /** 上限に数える画面（中身が新しい画面）の数 */
+    let counted = 0;
+    /** この crawl で押した共通ナビのボタン（dataKey）。どの画面にもあるので、1 回押せば足りる */
+    const navProbed = new Set<string>();
+    let noticeClosed = false;
     // 最初の 1 件は seed の再生が終わった画面に読み替えるので、入口はその次に並べる（同じ画面なら飛ばされる）
     if (startHere && !byClick) queue.push({ path: entry });
     // ログインなしの crawl: 設定したログインの場所（TRAILCACHE_LOGIN_PATH）も起点にする（入口からリンクで行けないログイン画面を画面マップに入れる）
     if (!opts.seed && !opts.start && config.loginPath && urlPattern(config.loginPath) !== urlPattern(entry)) queue.push({ path: config.loginPath });
-    const visited = new Set<string>();
+    const visited = new PatternSet();
     let previous: string | undefined;
-    while (queue.length && pages.length < opts.max) {
-      let { path: target, from } = queue.shift()!;
+    while ((queue.length || navQueue.length) && counted < opts.max && pages.length < opts.max * 3) {
+      let { path: target, from } = (queue.shift() ?? navQueue.shift())!;
       // リンクを押してたどるときの最初の画面: 開き直さず、今開いている画面（seed の再生が終わった画面）から始める
       if (startHere) {
         if (byClick && opts.start) notes.push(`--start ${opts.start} は使えません（URL を直接開くとログインが切れるアプリ）。seed の再生が終わった画面から始めます`);
@@ -723,17 +1041,43 @@ async function crawlOne(
         if (visited.has(urlPattern(landed))) continue;
         visited.add(urlPattern(landed));
       }
-      const snap = await page.locator("body").ariaSnapshot({ timeout: 5_000 }).catch(() => "");
-      const parsed = parseAria(snap);
+      // 前面のお知らせ（ログイン後のお知らせなど）を閉じてから読む
+      if (!gate) {
+        const closed = await dismissNotice(page);
+        if (closed && !noticeClosed) {
+          noticeClosed = true;
+          notes.push(`${urlPattern(landed)}: 前面のお知らせ「${closed}」を閉じてから読みました（以後の画面でも同じ）`);
+        }
+      }
+      const read = await readSnapshot(page);
+      const parsed = parseAria(read.snap);
+      // 同じパスでクエリだけが違うリンク・フレーム（report.cgi?page=menu と ?page=top）から、画面を切り替えるクエリのキーを覚える
+      // （覚える前は同じ画面とみなして、中のフレームもリンクもたどらない）
+      learnQueryKeys([landedHref, ...parsed.links.map((l) => new URL(l.url, page.url()).href), ...page.frames().map((f) => f.url())].filter((u) => /^https?:/i.test(u)));
+      const shape = await readShape(page);
       const title = await page.title();
+      const pattern = urlPattern(landed);
+      const first = shape.fp && !gate ? contents.get(shape.fp) : undefined;
+      const sameAs = first ? urlPattern(first) : undefined;
+      if (shape.fp && !sameAs && !gate) contents.set(shape.fp, pattern);
+      if (!sameAs) counted++;
+      // 機械で読めなかった所（画面マップの穴）。LLM に任せるときの手掛かりになる
+      const gaps: { kind: GapKind; note: string }[] = [];
+      if (read.note) gaps.push({ kind: "snapshot", note: read.note });
+      if (shape.canvas)
+        gaps.push({
+          kind: "canvas",
+          note: "本文の大きな部分が canvas（中に要素が無い）。矢印キーで動かせて、位置がお知らせ（aria-live）に出るなら act seek <canvas の locator> --value <探す文字> で探し、act press <同じ locator> --value Enter で選ぶ",
+        });
       // 見出しとサムネイルは、ボタンを押してみる前（開いたままの状態）で取る
       const heading = await headingOf(page);
       const shot = await thumbOf(page);
-      const access = await readAccess(page, status, apiErrors);
+      // ログイン画面では、ログインを確かめる API（/api/me など）の 401 は当然なので、開けるかの判断に使わない
+      const access = await readAccess(page, status, gate ? [] : apiErrors);
       const links: CrawledPage["links"] = [];
       // before: その要素を出すのに先に要る操作（メニューを開くボタンを押すなど）
       // blank: 新しいタブで開くリンク（target="_blank" など）の行き先。遷移の操作に印を付ける（探索の記録と同じ遷移になる）
-      const collectLinks = (found: ReturnType<typeof parseAria>["links"], blank: Set<string>, before = "", pre?: LocatorSpec) => {
+      const collectLinks = (found: ReturnType<typeof parseAria>["links"], blank: Set<string>, before = "", pre?: LocatorSpec, preHover = false) => {
         for (const l of found) {
           let to: URL;
           try {
@@ -748,9 +1092,9 @@ async function crawlOne(
           if (links.some((x) => x.to === p && x.code === code)) continue;
           links.push({ code, to: p, target: l.target, nav: l.nav });
           // 新しいタブで開くリンクは、押してたどる道にしない（リンクを押してたどるときは、行き先としても並べない）
-          if (!blank.has(to.href)) addEdge(urlPattern(landed), { to: urlPattern(p), target: l.target, ...(pre ? { pre } : {}) });
+          if (!blank.has(to.href)) addEdge(urlPattern(landed), { to: urlPattern(p), target: l.target, ...(pre ? { pre, ...(preHover ? { preHover } : {}) } : {}) });
           else if (byClick) continue;
-          if (!visited.has(urlPattern(p))) queue.push({ path: p, from: landed });
+          if (!visited.has(urlPattern(p))) (l.nav ? navQueue : queue).push({ path: p, from: landed });
         }
       };
       // フレームの名前を先に覚える（この画面のリンクが、中のフレームを target にしていることもある）
@@ -774,22 +1118,43 @@ async function crawlOne(
         if (!visited.has(urlPattern(fr.url))) queue.push({ path: fr.url, from: landed });
       }
       const elements = [...parsed.elements];
-      // ボタンを記録し、safe と判断済みのもの（タブ・LLM が分類したもの）を押して、リンク以外の遷移と隠れた要素を見つける
-      const pattern = urlPattern(landed);
+      // role の無い押せる要素（div のタブなど）も、文字で 1 つに決まるものは要素にする（押してみる対象にもなる）
+      if (!sameAs) elements.push(...(await clickableElements(page, shape.clickables, elements)));
+      // 本文の操作できる要素（見出しは数えない）
+      const content = elements.filter((e) => !e.nav && e.target.value !== "heading");
+      if (!read.note && !sameAs && !gate && !shape.canvas && !content.length && !inners.length)
+        gaps.push({ kind: "empty", note: "本文に操作できる要素がありません（準備中の画面・データが無くて何も出ない画面・読み込みが終わらない画面）" });
+      // ボタンを記録し、未分類と safe のものを書き込みを止めて押して、リンク以外の遷移と隠れた要素を見つける。
+      // 中身がほかの画面と同じ画面では押さない（同じボタンを押すだけ）
+      // カーソルを合わせると出る操作（行の「調整」など）: 合わせてから押す要素として足す。リンクはそのままたどる
+      if (!sameAs && !gate) {
+        for (const h of await hoverActions(page)) {
+          const hint = `行（${h.row.name}）にカーソルを合わせると出る（先に ${toCode(h.row)}.hover()）`;
+          for (const e of h.elements) if (!elements.some((x) => toCode(x.target) === toCode(e.target))) elements.push({ ...e, pre: h.row, preHover: true, hint });
+          collectLinks(h.links, await newTabHrefs(page, frameNames), `await ${toCode(h.row)}.hover(); `, h.row, true);
+        }
+      }
       noteButtons(pattern, { url: landed, title, elements });
-      if (opts.probe) {
+      if (opts.probe && !sameAs) {
         let dirty = false;
-        for (const [key, b] of safeButtonsOn(pattern).slice(0, MAX_PROBES_PER_PAGE)) {
-          const code = `await ${toCode(b.target)}.click();`;
+        const navKeys = new Set(elements.filter((e) => e.nav).map((e) => dataKey(e.target)));
+        const todo: [string, ButtonEntry][] = probeCandidatesOn(pattern)
+          .filter(([, b]) => !navProbed.has(dataKey(b.target)))
+          .slice(0, MAX_PROBES_PER_PAGE);
+        for (let i = 0; i < todo.length; i++) {
+          const [key, b] = todo[i];
+          if (navKeys.has(dataKey(b.target)) || b.pre) navProbed.add(dataKey(b.target));
+          const code = `${b.pre ? `await ${toCode(b.pre)}.${b.preHover ? "hover" : "click"}(); ` : ""}await ${toCode(b.target)}.click();`;
           const other = await opts.shared?.get(key);
           if (other && (other.effect === "navigated" || other.effect === "opened_tab" || other.effect === "logged_out")) {
             if (other.to && other.effect !== "logged_out") {
               links.push({ code: other.effect === "opened_tab" ? `${code} // 新しいページで開く` : code, to: other.to, target: b.target });
-              if (other.effect === "navigated") addEdge(pattern, { to: urlPattern(other.to), target: b.target });
+              if (other.effect === "navigated") addEdge(pattern, { to: urlPattern(other.to), target: b.target, ...(b.pre ? { pre: b.pre, ...(b.preHover ? { preHover: true } : {}) } : {}) });
               if (!visited.has(urlPattern(other.to)) && !(byClick && other.effect === "opened_tab")) queue.push({ path: other.to, from: landed });
             }
             continue;
           }
+          if (other?.effect === "write") continue;
           // リンクを押してたどるとき: 前のボタンで別の画面に移っていたら、押してこの画面に戻る（URL では開き直せない）
           if (byClick && herePattern() !== pattern) {
             const back = await walkTo(landed);
@@ -802,7 +1167,7 @@ async function crawlOne(
           if (opts.shared && !other) opts.shared.set(key, new Promise((res) => (publish = res)));
           let r: Awaited<ReturnType<typeof probeButton>>;
           try {
-            r = await probeButton(session.page, landed, b.target, { dirty: dirty && !byClick, seeded: !!opts.seed });
+            r = await probeButton(session.page, landed, b.target, { dirty: dirty && !byClick, seeded: !!opts.seed, pre: b.pre, preHover: b.preHover });
           } catch (err) {
             r = { effect: "error", note: String((err as Error).message).split("\n")[0] };
           }
@@ -811,18 +1176,18 @@ async function crawlOne(
           probes.pressed++;
           let effect = r.effect;
           if (r.effect === "logged_out") {
-            notes.push(`${pattern} の「${b.target.name}」を押すとログイン画面に移ったので、以後押しません（ログインし直します）`);
+            notes.push(`${pattern} の「${buttonLabel(b.target)}」を押すとログイン画面に移ったので、以後押しません（ログインし直します）`);
             await relogin();
           } else if ((r.effect === "navigated" || r.effect === "opened_tab") && r.to) {
             r.effect === "navigated" ? probes.navigated++ : probes.opened++;
             links.push({ code: r.effect === "opened_tab" ? `${code} // 新しいページで開く` : code, to: r.to, target: b.target });
-            if (r.effect === "navigated") addEdge(pattern, { to: urlPattern(r.to), target: b.target });
+            if (r.effect === "navigated") addEdge(pattern, { to: urlPattern(r.to), target: b.target, ...(b.pre ? { pre: b.pre, ...(b.preHover ? { preHover: true } : {}) } : {}) });
             // 別ウィンドウは下でその場の内容を記録する。リンクを押してたどるときは、URL で開き直さない
             if (!visited.has(urlPattern(r.to)) && !(byClick && r.effect === "opened_tab")) queue.push({ path: r.to, from: landed });
             // 開いた別ウィンドウは、その場で読み取った内容（見た目・要素）を先に記録しておく
             if (r.popup) {
               const popupDiff = recordCrawl([r.popup], { seed: opts.seed, since: opts.since });
-              if (opts.events) emitMapUpdate(opts.events, popupDiff, { actor, by: "crawl", note: `${pattern} の「${b.target.name}」で開いた別ウィンドウを記録` });
+              if (opts.events) emitMapUpdate(opts.events, popupDiff, { actor, by: "crawl", note: `${pattern} の「${buttonLabel(b.target)}」で開いた別ウィンドウを記録` });
             }
           } else if (r.snapshot) {
             // 同じ画面のまま: メニュー・ダイアログ・タブの中身など、押して初めて出た要素とリンクを足す
@@ -843,12 +1208,22 @@ async function crawlOne(
               const freshLinks = r.snapshot.links.filter((l) => !have.has(`${l.target.value}|${l.target.name}`) && !r.hrefsBefore?.has(abs(l.url)));
               const freshHref = (await hrefLinks(session.page, fresh)).filter((l) => !r.hrefsBefore?.has(abs(l.url)));
               collectLinks([...freshLinks, ...freshHref], await newTabHrefs(session.page, frameNames), `${code} `, b.target);
+              // （カーソルを合わせてから押したボタンの中身は、合わせる操作が先に要るので、さらに押す対象にはしない）
+              // 押して初めて出たボタン（メニューの項目・タブの中のボタン）も、このボタンを先に押してから押してみる（1 段だけ）
+              const inner = fresh.filter((e) => isProbeTarget(e.target));
+              if (!b.pre && !b.preHover && inner.length) {
+                noteButtons(pattern, { url: landed, title, elements: inner.map((e) => ({ ...e, pre: b.target })) });
+                const keys = new Set(inner.map((e) => dataKey(e.target)));
+                for (const c of probeCandidatesOn(pattern))
+                  if (keys.has(dataKey(c[1].target)) && c[1].pre && !todo.some(([k]) => k === c[0]) && todo.length < MAX_PROBES_PER_PAGE * 2) todo.push(c);
+              }
             }
-          } else if (r.note) notes.push(`${pattern} の「${b.target.name}」: ${r.note}`);
+          } else if (r.effect === "write") probes.writes++;
+          else if (r.note) notes.push(`${pattern} の「${buttonLabel(b.target)}」: ${r.note}`);
           recordProbe(key, { at: new Date().toISOString(), effect, ...(r.to ? { to: r.to } : {}), ...(r.note ? { note: r.note } : {}) });
         }
       }
-      const crawled: CrawledPage = { url: landed, title, ...(heading ? { heading } : {}), ...(gate ? { login: true } : {}), access, elements, links };
+      const crawled: CrawledPage = { url: landed, title, ...(heading ? { heading } : {}), ...(gate ? { login: true } : {}), access, elements, links, gaps, ...(sameAs ? { sameAs } : {}) };
       pages.push(crawled);
       // スクリーンショットは画面マップに渡すだけで、結果（pages）には持たない
       const diff = recordCrawl([{ ...crawled, shot }], { seed: opts.seed, since: opts.since });
@@ -935,6 +1310,8 @@ async function checkAccess(
   return { results, notes };
 }
 
+export const GAP_LABEL: Record<GapKind, string> = { snapshot: "読み取り", empty: "中身なし", canvas: "canvas" };
+
 export const ACCESS_LABEL: Record<AccessState, string> = { ok: "開ける", limited: "開けるが制限あり", denied: "開けない", notfound: "存在しない", redirect: "別の画面に移る", error: "エラー" };
 
 /**
@@ -990,9 +1367,13 @@ export async function crawl(
     const known = new Set(all.slice(0, all.length - pages.length).map((p) => urlPattern(p.url)));
     lines.push(
       `crawled ${pages.length} 画面${seed ? `（seed: ${seed}）` : ""}`,
-      ...pages.map((p) => `- ${urlPattern(p.url)}${known.has(urlPattern(p.url)) ? "" : " *"} ${p.heading ?? p.title}（要素 ${p.elements.length}・リンク ${p.links.length}）`),
+      ...pages.map(
+        (p) =>
+          `- ${urlPattern(p.url)}${known.has(urlPattern(p.url)) ? "" : " *"} ${p.heading ?? p.title}（${p.sameAs ? `中身は ${p.sameAs} と同じ` : `要素 ${p.elements.length}・リンク ${p.links.length}`}）` +
+          (p.gaps ?? []).map((g) => `\n    穴（${GAP_LABEL[g.kind]}）: ${g.note}`).join(""),
+      ),
       ...(probes.pressed
-        ? [`  押したボタン ${probes.pressed}（画面遷移 ${probes.navigated}・新しいタブ ${probes.opened}・要素が出た ${probes.revealed}）`]
+        ? [`  押したボタン ${probes.pressed}（画面遷移 ${probes.navigated}・新しいタブ ${probes.opened}・要素が出た ${probes.revealed}・書き込みを送ろうとした ${probes.writes}。書き込みは止めて押しています）`]
         : []),
       ...notes.map((n) => `  note: ${n}`),
     );
@@ -1073,6 +1454,30 @@ export async function extraAuthStep(page: Page): Promise<string> {
   const snap = await page.locator("body").ariaSnapshot({ timeout: 5_000 }).catch(() => "");
   const hit = snap.split("\n").find((l) => /^\s*- (heading|textbox|spinbutton)\b/.test(l) && EXTRA_AUTH_TEXT.test(l));
   return hit ? `画面に「${hit.trim().replace(/^- /, "").slice(0, 40)}」` : "";
+}
+
+/** 確認コードの画面で送るボタン（再送・戻るは除く） */
+const OTP_SUBMIT = /確認|認証|ログイン|送信|次へ|続行|verify|submit|continue|sign\s*in|log\s*in/i;
+const OTP_NOT_SUBMIT = /再送|もう一度|resend|戻る|back|cancel|キャンセル|別の方法/i;
+const OTP_FIELD = /コード|code|桁|digit|otp|pin|ワンタイム|認証/i;
+
+/**
+ * 確認コードの画面の入力欄（1 つ、または桁ごとの欄）と送るボタン。欄の名前が無い（ラベルの無い 1 桁ずつの欄）ときは、
+ * 1 文字だけ入る欄（maxlength=1）を順に使う
+ */
+export async function otpFormOf(page: Page): Promise<{ boxes: LocatorSpec[]; submit?: LocatorSpec }> {
+  const { snap } = await readSnapshot(page);
+  const { elements } = parseAria(snap);
+  const roleIs = (e: AriaElement, ...roles: string[]) => e.target.by === "role" && roles.includes(String(e.target.value));
+  const fields = elements.filter((e) => roleIs(e, "textbox", "spinbutton"));
+  let boxes = fields.filter((e) => OTP_FIELD.test(nameOf(e))).map((e) => e.target);
+  if (!boxes.length && fields.length === 1) boxes = [fields[0].target];
+  if (!boxes.length) {
+    const n = await page.locator("input[maxlength='1']").filter({ visible: true }).count().catch(() => 0);
+    if (n >= 4) boxes = Array.from({ length: n }, (_, i) => ({ by: "css" as const, value: "input[maxlength='1']", nth: i }));
+  }
+  const submit = shortest(elements.filter((e) => roleIs(e, "button") && OTP_SUBMIT.test(nameOf(e)) && !OTP_NOT_SUBMIT.test(nameOf(e))));
+  return { boxes, ...(submit ? { submit: submit.target } : {}) };
 }
 
 /** 利用者名を先に入れる二段階のログインで、パスワードの画面に進むボタン */
@@ -1234,18 +1639,23 @@ export async function seedLogin(
     // ログイン画面に最初からお知らせ（role=alert）があるなら、エラー表示での打ち切りは使わない
     const alerts = () => session.page.getByRole("alert").filter({ hasText: /\S/ });
     const alertBefore = (await alerts().count()) > 0;
+    // 二段階認証の確認コードを受信箱から取る設定: ログインボタンを押す前の受信箱の中身を覚える（押した後に届いたコードを見分ける）。
+    // seed にも記録するので、再生のたびに覚え直す。確認コードの画面が出なければ、記録から外す
+    const otp = otpSource();
+    const marked = otp?.kind === "url";
+    if (marked) await step("otp", { phase: "mark", user: opts.user, intent: "確認コードの受信箱の今の中身を覚える" });
+    // 3. ログインが済んだ = アプリのドメインに戻り、ログイン画面でなくなった（パスワード欄が無く、ログイン画面の場所から離れたか入力欄が消えた）。
+    // URL が変わったかだけで決めると、IdP の中で画面が進んだだけ（ID → パスワード → 同意）でも済んだとみなしてしまう
+    const loggedIn = async () => {
+      const href = session.page.url();
+      if (!isAppUrl(href) || (await hasPasswordField(session.page))) return false;
+      if (!loginPatterns.has(urlPattern(screenKey(href)))) return true;
+      return !(await toLocator(session.page, user.target).first().isVisible().catch(() => false));
+    };
     const w = watchSettle(session.page);
     let done = false;
     try {
       await step("act", { target: button.target, action: "click", intent: `${nameOf(button)}を押す` });
-      // 3. ログインが済んだ = アプリのドメインに戻り、ログイン画面でなくなった（パスワード欄が無く、ログイン画面の場所から離れたか入力欄が消えた）。
-      // URL が変わったかだけで決めると、IdP の中で画面が進んだだけ（ID → パスワード → 同意）でも済んだとみなしてしまう
-      const loggedIn = async () => {
-        const href = session.page.url();
-        if (!isAppUrl(href) || (await hasPasswordField(session.page))) return false;
-        if (!loginPatterns.has(urlPattern(screenKey(href)))) return true;
-        return !(await toLocator(session.page, user.target).first().isVisible().catch(() => false));
-      };
       // 応答の遅いアプリ向けに長め。エラー表示（role=alert）が出たら、少しだけ様子を見て打ち切る（表示と遷移が同時に起きることもある）
       const deadline = Date.now() + 15_000;
       let alertAt = 0;
@@ -1272,9 +1682,42 @@ export async function seedLogin(
       return fail(`ログインボタンを押しても ${stay}${alert ? `（画面の表示: ${alert.trim()}）` : ""}`);
     }
     // 二段階認証（メールの確認コードなど）の画面に移っただけなら、ログインは済んでいない。
-    // 確認コードは毎回変わるので、記録した操作の再生（seed）では通れない
-    const extra = await extraAuthStep(session.page);
-    if (extra) return fail(`パスワードの後に追加の認証を求められた（${new URL(session.page.url()).pathname}。${extra}）。確認コードは毎回変わるので、seed の再生ではログインできない`);
+    // 確認コードは毎回変わるので、記録した操作の再生（seed）では通れない。取得元（TRAILCACHE_OTP）があれば、新しいコードを取って入れる
+    let extra = await extraAuthStep(session.page);
+    if (extra && otp) {
+      const at = new URL(session.page.url()).pathname;
+      const f = await otpFormOf(session.page);
+      if (!f.boxes.length) return fail(`${at} で確認コードの入力欄が見つからない（${extra}）`);
+      const w2 = watchSettle(session.page);
+      try {
+        await step("otp", { phase: "fill", user: opts.user, targets: f.boxes, ...(f.submit ? { submit: f.submit } : {}), intent: "確認コードを入れて送る" });
+        const deadline = Date.now() + 15_000;
+        while (Date.now() < deadline && !session.page.isClosed()) {
+          await session.followLatePages();
+          if ((await loggedIn()) && !(await extraAuthStep(session.page))) {
+            extra = "";
+            break;
+          }
+          await sleep(200);
+        }
+        if (!extra) await w2.settle();
+        nav = [...nav, ...w2.nav];
+      } catch (err) {
+        return fail(`確認コード（${describeOtp(otp)}）を入れられない: ${String((err as Error).message).split("\n")[0]}`);
+      } finally {
+        w2.dispose();
+      }
+      if (extra) return fail(`確認コード（${describeOtp(otp)}）を入れて送っても ${where()} のまま（${extra}）`);
+    } else if (marked) {
+      // 確認コードの画面が出なかった（この利用者は二段階認証なし）: 受信箱を覚える操作は seed に要らない
+      const i = session.steps.findIndex((s) => s.call?.name === "otp");
+      if (i >= 0) session.steps.splice(i, 1);
+    }
+    if (extra)
+      return fail(
+        `パスワードの後に追加の認証を求められた（${new URL(session.page.url()).pathname}。${extra}）。確認コードは毎回変わるので、seed の再生ではログインできない` +
+          `（TRAILCACHE_OTP=url:<確認コードが届く受信箱の URL。{user} は利用者名> または totp:<秘密鍵> を設定すると、機械で確認コードを入れます）`,
+      );
     const r = await session.execute("save-seed", { name: opts.name, covers: [opts.covers ?? `${opts.name}でログイン済み`], intent: "ログイン済みの状態を seed にする" });
     if (!r.ok) return fail(r.text);
     const saved = getSeed(opts.name);

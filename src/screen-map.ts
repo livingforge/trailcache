@@ -43,8 +43,23 @@ export interface Screen {
   access?: Record<string, ScreenAccess>;
   /** 業務の分類（ダッシュボードで画面をまとめて描く単位） */
   area?: ScreenArea;
+  /** クローラーが機械で読めなかった所（利用者ごと）。探索担当（LLM）に任せるときの手掛かり */
+  gaps?: ScreenGap[];
   elements: Record<string, ElementEntry>;
   lastSeen: string;
+}
+
+/**
+ * 画面マップの穴（クローラーが機械で読めなかった所）:
+ *   snapshot: 画面の読み取りが終わらない・一部だけ読んだ（要素がとても多い）/ empty: 本文に操作できる要素が無い /
+ *   canvas: 本文の大きな部分が canvas（要素が無い）
+ */
+export type GapKind = "snapshot" | "empty" | "canvas";
+export interface ScreenGap {
+  kind: GapKind;
+  note: string;
+  seed?: string;
+  at: string;
 }
 
 /**
@@ -106,6 +121,11 @@ export interface ScreenMap {
    * 誤ってまとめたときは、人がその項目に "off": true を書く（消すと次に保存するときにまた見つける）か、fixed に区切りを足す
    */
   params?: ParamSegment[];
+  /**
+   * クエリの値で画面が変わるパス（path はパターン）。/legacy/report.cgi?page=menu と ?page=top のように、
+   * 1 つのプログラムがクエリで画面を切り替えるアプリ（CGI・Struts の action=…）。クローラーが同じパスの別の値を見つけて覚える
+   */
+  queryKeys?: QueryKey[];
   /** ログイン画面の場所（未ログインで入口を開いたときに飛ばされた先。src/auth-gate.ts が覚えて、ログイン画面の判定に使う） */
   authGate?: AuthGate;
   /**
@@ -138,6 +158,12 @@ export interface AuthGate {
  *   :slug:  一覧の中身から開く詳細画面の、読める名前の区切り（/items/ballpoint-pen-05-black）
  * fixed: 置き換えない区切り（メニューから開く画面など）
  */
+export interface QueryKey {
+  path: string;
+  keys: string[];
+  at: string;
+}
+
 export interface ParamSegment {
   parent: string;
   name: ":scope" | ":slug";
@@ -367,10 +393,12 @@ export function urlPattern(u: string): string {
   // 対象アプリと別のオリジン（SSO の IdP のポップアップ、決済画面など）はホストを残す（localhost:4176/idp/authorize）。
   // パスだけにすると、アプリの画面と見分けがつかない
   let host = "";
+  let search = "";
   try {
     const url = new URL(u, "http://x");
     // ;jsessionid=… のような区切りの中のパラメーター（毎回変わる）は画面の区別に使わない
     p = url.pathname.replace(/;[^/]*/g, "");
+    search = url.search;
     if (/^https?:\/\//i.test(u) && url.origin !== appOrigin()) host = url.host;
   } catch {}
   const pattern =
@@ -378,7 +406,75 @@ export function urlPattern(u: string): string {
       .split("/")
       .map((seg) => (ID_SEGMENT.some((re) => re.test(seg)) ? ":id" : seg))
       .join("/") || "/";
-  return host ? host + pattern : applyParams(pattern, learnedParams());
+  if (host) return host + pattern;
+  const learned = learnedParams();
+  const base = applyParams(pattern, learned.params);
+  return base + screenQuery(base, search, learned.queryKeys);
+}
+
+/** 画面を決めるクエリの値（覚えたキーだけ。数字・ID の値は画面の区別にしない）。無ければ空文字 */
+function screenQuery(base: string, search: string, keys: QueryKey[]): string {
+  const q = keys.find((x) => x.path === base);
+  if (!q || !search) return "";
+  const sp = new URLSearchParams(search);
+  const parts = q.keys.flatMap((k) => {
+    const v = sp.get(k);
+    return v && screenValue(v) ? [`${k}=${v}`] : [];
+  });
+  return parts.length ? `?${parts.join("&")}` : "";
+}
+const screenValue = (v: string) => !/^\d+$/.test(v) && !ID_SEGMENT.some((re) => re.test(v)) && v.length <= 40;
+/** 画面を切り替えるクエリのキーによくある名前（q・id・sort・page=2 のような絞り込み・ページ送りは除く） */
+const SCREEN_KEY = /^(?:page|action|cmd|command|screen|scr|view|mode|func|function|menu|op|method|event|disp|display|pg|form|tab|p)$/i;
+
+/**
+ * 同じパスでクエリの値だけが違う URL から、画面を切り替えるキーを覚える（覚えたら true）。
+ * キーの名前がよくある形（page・action・view…）で、値が数字・ID でなく 2 種類以上あるとき。
+ * 覚えたら、それまでパスだけで記録していた画面と遷移を、画面の例の URL で付け直す
+ */
+export function learnQueryKeys(urls: string[]): boolean {
+  const byPath = new Map<string, Map<string, Set<string>>>();
+  for (const u of urls) {
+    let url: URL;
+    try {
+      url = new URL(u, config.baseURL);
+    } catch {
+      continue;
+    }
+    if (url.origin !== appOrigin() || !url.search) continue;
+    const base = urlPattern(url.pathname);
+    for (const [k, v] of url.searchParams) {
+      if (!SCREEN_KEY.test(k) || !v || !screenValue(v)) continue;
+      const keys = byPath.get(base) ?? byPath.set(base, new Map()).get(base)!;
+      (keys.get(k) ?? keys.set(k, new Set()).get(k)!).add(v);
+    }
+  }
+  const map = loadScreenMap();
+  const learned: string[] = [];
+  for (const [base, keys] of byPath)
+    for (const [k, vals] of keys) {
+      if (vals.size < 2) continue;
+      const q = (map.queryKeys ??= []).find((x) => x.path === base);
+      if (q?.keys.includes(k)) continue;
+      if (q) q.keys.push(k);
+      else map.queryKeys.push({ path: base, keys: [k], at: new Date().toISOString() });
+      learned.push(base);
+    }
+  if (!learned.length) return false;
+  for (const base of new Set(learned)) {
+    const sc = map.screens[base];
+    if (!sc?.example) continue;
+    const to = base + screenQuery(base, new URL(sc.example, config.baseURL).search, map.queryKeys!);
+    if (to === base) continue;
+    delete map.screens[base];
+    if (!map.screens[to]) map.screens[to] = { ...sc, pattern: to };
+    for (const t of map.transitions) {
+      if (t.from === base) t.from = to;
+      if (t.to === base) t.to = to;
+    }
+  }
+  saveScreenMap(map);
+  return true;
 }
 
 /** 作成・編集など、詳細画面の名前の区切りと並んでいても画面そのものを表す区切り */
@@ -394,6 +490,9 @@ const PAGE_FILE = /\.(?:jspx?|jsf|faces|do|action|html?|xhtml|php\d?|aspx?|ashx|
 
 export function applyParams(pattern: string, params: ParamSegment[]): string {
   if (!params.length || !pattern.startsWith("/")) return pattern;
+  // 画面を決めるクエリ（?page=menu）は区切りの置き換えに含めない
+  const q = pattern.indexOf("?");
+  if (q >= 0) return applyParams(pattern.slice(0, q), params) + pattern.slice(q);
   const segs = pattern.split("/");
   for (let i = 1; i < segs.length; i++) {
     if (!segs[i] || segs[i].startsWith(":")) continue;
@@ -405,26 +504,28 @@ export function applyParams(pattern: string, params: ParamSegment[]): string {
 }
 
 /** 覚えた区切りの読み込み（urlPattern は何度も呼ばれるので、ファイルが変わったときだけ読み直す） */
-let paramCache: { file: string; mtime: number; checked: number; params: ParamSegment[] } | undefined;
-function learnedParams(): ParamSegment[] {
+let paramCache: { file: string; mtime: number; checked: number; params: ParamSegment[]; queryKeys: QueryKey[] } | undefined;
+function learnedParams(): { params: ParamSegment[]; queryKeys: QueryKey[] } {
   const f = file();
   const now = Date.now();
-  if (paramCache?.file === f && now - paramCache.checked < 1_000) return paramCache.params;
+  if (paramCache?.file === f && now - paramCache.checked < 1_000) return paramCache;
   let mtime = -1;
   try {
     mtime = fs.statSync(f).mtimeMs;
   } catch {}
   if (paramCache?.file === f && paramCache.mtime === mtime) {
     paramCache.checked = now;
-    return paramCache.params;
+    return paramCache;
   }
   let params: ParamSegment[] = [];
+  let queryKeys: QueryKey[] = [];
   try {
     const raw = JSON.parse(fs.readFileSync(f, "utf8")) as ScreenMap;
     if (Array.isArray(raw.params)) params = raw.params.filter((x) => x && typeof x.parent === "string" && (x.name === ":scope" || x.name === ":slug"));
+    if (Array.isArray(raw.queryKeys)) queryKeys = raw.queryKeys.filter((x) => x && typeof x.path === "string" && Array.isArray(x.keys));
   } catch {}
-  paramCache = { file: f, mtime, checked: now, params };
-  return params;
+  paramCache = { file: f, mtime, checked: now, params, queryKeys };
+  return paramCache;
 }
 
 /** アプリ内の画面のパターン（画面と遷移の両端） */
@@ -451,7 +552,7 @@ function learnParams(map: ScreenMap): boolean {
   // 親 → 直下の区切り → その下の残りのパス
   const tree = new Map<string, Map<string, Set<string>>>();
   for (const p of internalPatterns(map)) {
-    const segs = p.split("/").filter(Boolean);
+    const segs = p.split("?")[0].split("/").filter(Boolean);
     for (let i = 0; i < segs.length; i++) {
       if (segs[i].startsWith(":")) continue;
       const parent = "/" + segs.slice(0, i).join("/");
@@ -547,6 +648,7 @@ function mergeScreen(into: Screen, from: Screen): void {
   into.example ||= from.example;
   if (from.login) into.login = true;
   if (from.thumb && (!into.thumb || from.thumb.score > into.thumb.score)) into.thumb = from.thumb;
+  for (const g of from.gaps ?? []) if (!into.gaps?.some((x) => x.kind === g.kind && x.seed === g.seed)) (into.gaps ??= []).push(g);
   for (const [seed, a] of Object.entries(from.access ?? {})) {
     const cur = into.access?.[seed];
     if (!cur || (cur.state !== "ok" && a.state === "ok")) (into.access ??= {})[seed] = a;
@@ -788,8 +890,13 @@ export interface CrawlRecord {
   heading?: string;
   /** 画面のスクリーンショット（JPEG）。残すかどうかは recordCrawl が決める */
   shot?: Buffer;
-  /** full: データで変わる部分を除いて名前を短くした要素の、元の名前 */
-  elements: { target: LocatorSpec; repeat: number; full?: string }[];
+  /** full: データで変わる部分を除いて名前を短くした要素の、元の名前 / nav: 共通ナビの中の要素 */
+  /** hint: 使い方の注意（カーソルを合わせると出る、など。begin の画面マップに出る） */
+  elements: { target: LocatorSpec; repeat: number; full?: string; nav?: boolean; hint?: string }[];
+  /** 機械で読めなかった所。渡したときは、この利用者の前の記録を置き換える（空なら消す） */
+  gaps?: { kind: GapKind; note: string }[];
+  /** 中身がこの画面（パターン）と同じ（crawl の結果の表示用） */
+  sameAs?: string;
   /** label: 遷移図に出す名前（操作する要素の無い遷移。iframe の中に表示する画面など） */
   links: { code: string; to: string; target?: LocatorSpec; nav?: boolean; label?: string }[];
 }
@@ -829,12 +936,19 @@ export function recordCrawl(pages: CrawlRecord[], o: { seed?: string; since?: st
     // 見出しはサムネイルと同じ利用者の見え方にそろえる（サムネイルが無ければ、まだ無いときだけ入れる）
     const kept = pg.shot ? keepThumb(sc, pg.shot, { score: pg.elements.length, seed: o.seed, since: o.since }) : false;
     if (heading && (kept || !sc.heading)) sc.heading = heading;
+    if (pg.gaps) {
+      const seed = o.seed ?? NO_SEED;
+      const at = new Date().toISOString();
+      sc.gaps = [...(sc.gaps ?? []).filter((g) => (g.seed ?? NO_SEED) !== seed), ...pg.gaps.map((g) => ({ ...g, seed, at }))];
+      if (!sc.gaps.length) delete sc.gaps;
+    }
     const current = new Set(pg.elements.map((e) => toCode(e.target)));
     for (const e of pg.elements) {
       const code = toCode(e.target);
       const el = (sc.elements[code] ??= { code, target: e.target, uses: [], intents: [], verified: false, lastSeen: today() });
       el.lastSeen = today();
       if (e.repeat > 1) el.repeat = e.repeat;
+      if (e.hint && !el.intents.includes(e.hint)) el.intents.unshift(e.hint);
       // 前の crawl で記録した、同じ要素の古い書き方（あいまいな部分一致・件数入りの名前・行の全文で絞り込んだもの）の未検証の要素を消す
       for (const [k, old] of Object.entries(sc.elements))
         if (!current.has(k) && !old.verified && sameElement(old.target, e.target, e.full)) delete sc.elements[k];
@@ -1047,11 +1161,24 @@ export function renderScreenMap(scenarioText: string, max = 3500): string {
   const ranked = screens.map((sc) => ({ sc, s: score(sc) })).sort((a, b) => b.s - a.s);
   const out: string[] = [];
   let size = 0;
+  // 要素は、シナリオに関係の深いもの（ひらがな・記号だけの 2 文字は数えない）から。同じなら検証済みを先に
+  const keyWant = new Set([...want].filter((x) => /[\p{sc=Han}\p{sc=Katakana}ーA-Za-z0-9]/u.test(x)));
+  const relevance = (e: Screen["elements"][string]) => {
+    let n = 0;
+    for (const x of bigrams([labelFromCode(e.code) ?? "", ...e.intents].join(" "))) if (keyWant.has(x)) n++;
+    return n;
+  };
   for (const { sc } of ranked) {
-    const els = Object.values(sc.elements).sort((a, b) => Number(b.verified) - Number(a.verified)).slice(0, 14);
+    const els = Object.values(sc.elements)
+      .map((e) => ({ e, r: relevance(e) }))
+      .sort((a, b) => b.r - a.r || Number(b.e.verified) - Number(a.e.verified))
+      .slice(0, 10)
+      .map((x) => x.e);
     const lines = [`### ${sc.pattern}${sc.heading ? ` — ${sc.heading}` : sc.title ? ` — ${sc.title}` : ""}`];
     const access = accessLine(sc);
     if (access) lines.push(access);
+    // 穴は利用者が違っても同じことが多いので、種類ごとに 1 行
+    for (const g of [...new Map((sc.gaps ?? []).map((x) => [x.kind, x])).values()]) lines.push(`# 機械で読めない所: ${g.note}`);
     for (const e of els) {
       const how = e.verified ? `✓ ${e.uses.join("/")}` : "・";
       const note = [e.intents[0], e.repeat ? `${e.repeat}件あり within で絞る` : ""].filter(Boolean).join(" / ");
@@ -1059,8 +1186,16 @@ export function renderScreenMap(scenarioText: string, max = 3500): string {
     }
     const trans = map.transitions.filter((t) => t.from === sc.pattern).slice(0, 6);
     for (const t of trans) lines.push(`→ ${t.to}: ${t.via.replace(/^await /, "")}`);
-    const block = lines.join("\n");
+    let block = lines.join("\n");
     if (size + block.length > max) {
+      // 入りきらない画面も、見出しと関係の深い行だけは載せる（関係の深い 2 番目の画面がまるごと落ちないように）
+      const room = max - size;
+      const kept: string[] = [];
+      for (const l of lines) {
+        if (kept.join("\n").length + l.length + 1 > room) break;
+        kept.push(l);
+      }
+      if (kept.length >= 2) out.push(`${kept.join("\n")}\n…（この画面の残りは省略）`);
       out.push(`…ほか ${ranked.length - out.length} 画面（省略）`);
       break;
     }

@@ -152,7 +152,17 @@ function loginPath(): string | undefined {
  * サーバーと CLI で知識・生成物の置き場所・許可オリジンが一致しているかの判定に使う（食い違えばサーバーを再起動する）。
  * bin/trailcache.mjs の envKey() と同じ計算
  */
-export const envKey = () => JSON.stringify([path.resolve(knowledgeRoot()), path.resolve(outRoot()), process.env.TRAILCACHE_ALLOWED_ORIGINS ?? "", config.logoutOnEnd, config.exclusiveLogin, process.env.TRAILCACHE_LOGIN_PATH ?? ""]);
+export const envKey = () =>
+  JSON.stringify([
+    path.resolve(knowledgeRoot()),
+    path.resolve(outRoot()),
+    process.env.TRAILCACHE_ALLOWED_ORIGINS ?? "",
+    config.logoutOnEnd,
+    config.exclusiveLogin,
+    process.env.TRAILCACHE_LOGIN_PATH ?? "",
+    process.env.TRAILCACHE_OTP ?? "",
+    process.env.TRAILCACHE_OTP_PATTERN ?? "",
+  ]);
 
 /** 拒否時にサーバ側で既定のフォールバックモデルに切り替える（Claude API のベータ機能） */
 export const FALLBACK_BETA = "server-side-fallback-2026-07-01";

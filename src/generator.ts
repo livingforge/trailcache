@@ -7,7 +7,7 @@ import { client, common, zodHelpers } from "./llm.ts";
 import { q } from "./locator.ts";
 import { GENERATOR_RULES } from "./prompts.ts";
 import { GeneratedTestSchema, type ExplorationReport } from "./schema.ts";
-import { getSeed, seedCallCode, seedsImportPath } from "./seeds.ts";
+import { getSeed, seedCallCode, seedsImportPath, USES_OTP } from "./seeds.ts";
 import { parseReset, type Plan } from "./plan.ts";
 import { pomImportPath, pomRewrite, type PageClass, type PomModel } from "./pom.ts";
 import { recordTest } from "./test-index.ts";
@@ -35,6 +35,8 @@ export function draftTest(report: ExplorationReport, opts: { pom?: PomModel; res
   const logsOut = !blocked && [...seedNames].some((n) => { const sd = getSeed(n); return !!sd?.logout && sd.logoutOnEnd !== false; });
   if (usesSeeds) out.push(`import { seeds } from ${q(seedsImportPath())};`);
   if (logsOut) out.push(`import { logoutAll } from ${q(seedsImportPath())};`);
+  // 手順の中の確認コード（探索担当の otp）。取る関数は seed の関数と一緒に書き出してある
+  if (codes.some((c) => USES_OTP.test(c))) out.push(`import { otp } from ${q(seedsImportPath())};`);
   out.push(``);
   out.push(`// 探索結果: ${report.feasibility} — ${report.summary}`);
   for (const a of report.assumptions) out.push(`// 前提(仮定): ${a}`);

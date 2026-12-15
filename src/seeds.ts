@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { config } from "./config.ts";
 import { q, toCode, type LocatorSpec } from "./locator.ts";
+import { OTP_HELPER, otpSource } from "./otp.ts";
 import type { RecordedStep, ToolCall } from "./schema.ts";
 
 /**
@@ -123,6 +124,9 @@ export function deleteSeed(name: string): void {
  * 生成テストは最初に await seeds['<name>'](page) を呼び、テストごとに前提を満たし直す（ログイン状態を共有しない）。
  * 関数は、前提を満たし終えた時点で操作していたページを返す（ふつうは渡した page。ログイン後の画面が別ウィンドウで開くアプリでは、そのウィンドウ）。
  */
+/** 確認コードの関数（tests/seeds/index.ts の otp）を使うコード */
+export const USES_OTP = /\botp\.(?:codes|fill)\(/;
+
 export function writeSeedsModule(): string | undefined {
   removeLegacySetupFiles();
   const seeds = listSeeds().sort((a, b) => a.name.localeCompare(b.name));
@@ -130,11 +134,15 @@ export function writeSeedsModule(): string | undefined {
   const file = seedsModulePath();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const usesExpect = seeds.some((s) => s.steps.some((st) => st.code.includes("expect(")));
+  // 二段階認証の確認コードを入れる seed があるか、取得元（TRAILCACHE_OTP）が設定されていれば、コードを取る関数も書き出す（src/otp.ts）。
+  // 生成テストの手順の中の確認コード（探索担当の otp）も、ここの otp を import して使う
+  const usesOtp = !!otpSource() || seeds.some((s) => s.steps.some((st) => USES_OTP.test(st.code)));
   const out = [
     `// 自動生成（trailcache save-seed）。${relCwd(seedsDir())}/*.json から作られます。直接編集しないでください。`,
     `// テストごとに前提（ログイン済みなど）を検証済みの操作で満たします。ログイン状態を共有しないので、`,
     `// あるテストがログアウトしても、ほかのテストには影響しません。`,
     `import { ${usesExpect ? "expect, " : ""}type Page } from '@playwright/test';`,
+    ...(usesOtp ? [`import { createHmac } from 'node:crypto';`, ``, OTP_HELPER] : []),
     ``,
     `// テストの終わりのログアウト（生成テストの afterEach が logoutAll() を呼ぶ）。ログアウトの操作を覚えている seed だけが対象で、`,
     `// するかどうかは TRAILCACHE_LOGOUT=1（seed ごとの logoutOnEnd があればそちら）で決まる。既定はログアウトしない`,

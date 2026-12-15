@@ -42,7 +42,22 @@ function commonTerm(a: string, b: string): string {
     while (j < a.length && WORD_CHAR.test(a[j]) && b.includes(a.slice(i, j + 1))) j++;
     if (j - i > best.length) best = a.slice(i, j);
   }
-  return best.length >= 2 && !GENERIC.has(best) ? best : "";
+  return best.length >= 2 && !GENERIC.has(best) && !insideKatakanaWord(best, b) ? best : "";
+}
+
+const KATAKANA = /[\p{sc=Katakana}ー]/u;
+/**
+ * カタカナの語が、手順の中では長いカタカナの語の一部でしかないか（「操作ログ」の「ログ」と、手順の「ログインする」）。
+ * 漢字は語の切れ目が分からない（「商品」と「商品一覧」）ので見ない
+ */
+function insideKatakanaWord(term: string, text: string): boolean {
+  if (![...term].every((c) => KATAKANA.test(c))) return false;
+  for (let i = text.indexOf(term); i >= 0; i = text.indexOf(term, i + 1)) {
+    const before = text[i - 1] ?? "";
+    const after = text[i + term.length] ?? "";
+    if (!KATAKANA.test(before) && !KATAKANA.test(after)) return false;
+  }
+  return true;
 }
 
 export function destinationChoices(scenario: Scenario, map: ScreenMap = loadScreenMap()): DestinationChoice[] {

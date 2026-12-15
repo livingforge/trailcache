@@ -57,6 +57,9 @@ function loadConfig() {
   const map = {
     baseURL: "BASE_URL",
     loginPath: "TRAILCACHE_LOGIN_PATH",
+    // 二段階認証の確認コードの取得元（url:<受信箱の URL>）。totp:<秘密鍵> は設定ファイルに書かず環境変数で渡す
+    otp: "TRAILCACHE_OTP",
+    otpPattern: "TRAILCACHE_OTP_PATTERN",
     allowedOrigins: "TRAILCACHE_ALLOWED_ORIGINS",
     source: "TRAILCACHE_SOURCE",
     knowledgeDir: "TRAILCACHE_KNOWLEDGE_DIR",
@@ -76,7 +79,7 @@ function loadConfig() {
   return c;
 }
 
-const BROWSER_CMDS = new Set(["goto", "nav", "act", "check", "snapshot", "probe", "tab", "undo", "use-seed", "save-seed", "resume-replay"]);
+const BROWSER_CMDS = new Set(["goto", "nav", "act", "check", "snapshot", "probe", "tab", "undo", "use-seed", "save-seed", "resume-replay", "otp"]);
 const VALUE_FLAGS = new Set([
   "wait",
   "value",
@@ -106,6 +109,7 @@ const VALUE_FLAGS = new Set([
   "summary",
   "users",
   "part",
+  "submit",
 ]);
 /** 何度でも付けられるオプション（finish の手順ごと・期待結果ごとの結果など）。値は配列になる */
 const REPEAT_FLAGS = new Set(["step-result", "expected-result", "question", "assume"]);
@@ -300,6 +304,18 @@ function browserArgs(cmd, rest, flags) {
       return { ...common, name: rest[0], covers: list(flags.covers) };
     case "resume-replay":
       return { ...common, skip: rest[0] === undefined ? 0 : Number(rest[0]) };
+    case "otp": {
+      // otp mark <利用者> / otp fill <利用者> [<入力欄の locator>] [--submit "<locator>"]（省略すると画面から見つける）
+      const field = rest.length > 2 ? withWithin(parseLocator(rest.slice(2))) : undefined;
+      return {
+        ...common,
+        phase: rest[0],
+        user: rest[1],
+        ...(field ? { targets: [field] } : {}),
+        ...(flags.submit ? { submit: { ...parseLocator(tokenize(flags.submit)), ...(frame ? { frame } : {}) } } : {}),
+        step: num(flags.step),
+      };
+    }
   }
 }
 
@@ -431,6 +447,8 @@ const envKey = () => {
     process.env.TRAILCACHE_LOGOUT === "1",
     process.env.TRAILCACHE_EXCLUSIVE_LOGIN === "1",
     process.env.TRAILCACHE_LOGIN_PATH ?? "",
+    process.env.TRAILCACHE_OTP ?? "",
+    process.env.TRAILCACHE_OTP_PATTERN ?? "",
   ]);
 };
 

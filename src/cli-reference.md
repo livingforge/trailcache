@@ -15,7 +15,7 @@ trailcache begin    <SID>@<RUN> [--no-replay] [--part N]            # 最初に1
 trailcache goto     <SID>@<RUN> <path> --step N
 trailcache nav      <SID>@<RUN> back|forward|reload --step N       # ブラウザの戻る・進む・再読み込み（画面の中の「戻る」ボタンは act click）
 trailcache act      <SID>@<RUN> <action> <locator> [--value V] [--within "<locator>"] [--frame "<locator>"] [--dialog accept|dismiss] [--prompt "入力"] --step N
-             # action: click | dblclick | fill | type | press | select | check | uncheck | hover | upload | drag
+             # action: click | dblclick | fill | type | press | select | check | uncheck | hover | upload | drag | seek（画面マップの canvas の穴に使い方）
              #   press:  locator を省略すると、フォーカスのある所にキーを送る（Escape でモーダルを閉じるなど）
              #   upload: --value にファイル（プロジェクト直下からの相対パス。複数はカンマ区切り）。ファイル入力でもボタンでもよい
              #   drag:   --to "<locator>" にドロップ先
@@ -73,6 +73,18 @@ nth=0  （複数一致時の最後の手段）     title=配送日時の指定
 - ドラッグ＆ドロップ: `act drag <つかむ要素> --to "<ドロップ先>"`
 - ダイアログ（confirm / prompt / alert）: 出す操作に `--dialog accept`（OK）か `--dialog dismiss`（キャンセル）。prompt に入力するなら `--prompt "…"`（accept になる）。
   指定しないと dismiss。文言はその操作の後に `check dialog_message --value "…"` で検証する
+
+## 二段階認証
+
+TRAILCACHE_OTP（確認コードの取得元）が設定されていて、シナリオが確認コードを扱うときは、begin にこの使い方が出る。
+
+```
+trailcache otp <SID>@<RUN> mark <宛先> --step N    # ログインボタンを押す前に、受信箱の今の中身を覚える（TOTP では要らない）
+trailcache otp <SID>@<RUN> fill <宛先> --step N    # 押した後の確認コードの画面で、新しく届いたコードを入れて送る（入力欄・送るボタンは画面から見つける。
+                                                 # 見つからなければ fill <宛先> <入力欄の locator> --submit "<locator>"）
+```
+
+受信箱を開いてコードを読む操作は記録しない。テストには otp.codes / otp.fill（tests/seeds/index.ts）として残り、実行のたびに新しいコードを取る。
 
 ## 引き継ぎ
 

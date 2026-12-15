@@ -12,7 +12,7 @@ import { ensureApp } from "./app.ts";
 import { briefingSections, writeSourceHints } from "./briefing.ts";
 import { BrowserSession, browserToolSpecs, emitMapUpdate, executeLogged, undeclaredText, undeclaredUses } from "./browser-tools.ts";
 import { fileURLToPath } from "node:url";
-import { CLI, config } from "./config.ts";
+import { CLI, config, entryPath, loginEntry } from "./config.ts";
 import { crawl, extraAuthStep, seedLogin } from "./crawler.ts";
 import { isAppUrl, isLoginScreen, stableUrl } from "./auth-gate.ts";
 import { EventLog, makeRunId } from "./events.ts";
@@ -80,6 +80,21 @@ interface LoginTask {
   note?: string;
 }
 const loginSid = (name: string) => `LOGIN-${name}`;
+
+/** 2 つの場所（パスか完全な URL）が同じ画面を指すか。末尾の / と #… は区別しない */
+function samePlace(a: string, b: string): boolean {
+  const norm = (x: string) => {
+    try {
+      const u = new URL(x, config.baseURL);
+      const p = u.pathname.length > 1 ? u.pathname.replace(/\/+$/, "") : u.pathname;
+      return `${u.origin}${p}${u.search}`;
+    } catch {
+      return x;
+    }
+  };
+  return norm(a) === norm(b);
+}
+
 /** ボタンを分類する仕事（begin MAP@<RUN> → classify MAP@<RUN>） */
 const MAP_SID = "MAP";
 /** 1 回の仕事で分類させるボタンの上限（残りは次の crawl の後に） */
@@ -843,6 +858,16 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
       baseURL: config.baseURL,
       // この仕事で入力してよいのは、渡された利用者名・パスワードと、仕様の共通情報にある値（会社コードなど）だけ
       fillGuard: (v) => v === t.user || v === t.password || run.context.includes(v),
+      // goto で開けるのは、ログインの入口とアプリの入口だけ。ログイン画面の URL を推測して開き続けない（ほかへは画面のリンク・ボタンで移る）
+      gotoGuard: (p) => {
+        const allowed = [t.path ?? loginEntry(), entryPath()];
+        if (allowed.some((a) => samePlace(a, p))) return undefined;
+        return (
+          `この仕事で goto で開けるのは ${[...new Set(allowed)].join(" と ")} だけです。ログイン画面の URL を推測して開かないでください。` +
+          `そこから画面のリンク・ボタン（act）でたどってもログイン画面が無ければ、save-seed せずに blocked で finish し、` +
+          `--summary に開いた場所と「ログイン画面が見つからない（TRAILCACHE_LOGIN_PATH でログインを始める場所の指定が要る）」と書いてください`
+        );
+      },
     });
     await session.start();
     // 同じ ID で同時にログインしない設定: この利用者を使う番を取る（ほかの処理が使っていれば、終わってからやり直してもらう）
@@ -961,7 +986,8 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
             const extra = [where, g.b.repeat ? `同じものが ${g.b.repeat} 個` : "", others.length ? `ほかに ${others.slice(0, 4).join(", ")}${others.length > 4 ? ` ほか ${others.length - 4} 画面` : ""} にもある` : ""]
               .filter(Boolean)
               .join("。");
-            return `- ${id}: ${g.b.target.value} "${g.b.target.name}"${extra ? `（${extra}）` : ""}`;
+            const what = g.b.target.by === "role" ? `${g.b.target.value} "${g.b.target.name}"` : `role の無い押せる要素 "${g.b.target.value}"`;
+            return `- ${id}: ${what}${extra ? `（${extra}）` : ""}`;
           }),
         ].join("\n");
       })

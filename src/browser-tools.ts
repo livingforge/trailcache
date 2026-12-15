@@ -13,6 +13,7 @@ import { getSeed, listSeeds, saveSeed, SEED_NAME, seedCallCode, seedLogsOut, typ
 import { findLogout, pressLogout } from "./logout.ts";
 import { isLoginScreen } from "./auth-gate.ts";
 import { acquireLogin, loginKey, loginLabel, releaseLogin, seedIsExclusive } from "./login-lock.ts";
+import { otpCodes, otpSource, waitOtp } from "./otp.ts";
 
 /**
  * 探索用のブラウザツール群。公式 MCP との違い（トークン節約・精度のための工夫）:
@@ -70,12 +71,13 @@ export const NavInput = z.object({
 });
 export const ActInput = z.object({
   target: LocatorZ.optional().describe("操作する要素。press だけは省略でき、そのときはフォーカスのある所にキーを送る（Escape でモーダルを閉じる、ショートカットなど）"),
-  action: z.enum(["click", "dblclick", "fill", "type", "press", "select", "check", "uncheck", "hover", "upload", "drag"]),
+  action: z.enum(["click", "dblclick", "fill", "type", "press", "select", "check", "uncheck", "hover", "upload", "drag", "seek"]),
   value: z
     .string()
     .optional()
     .describe(
-      "fill の入力値 / type の文字列（1 文字ずつキーを打つ。入力欄でない要素への数字の打鍵や、先頭文字の連続入力で選ぶ一覧に）/ press のキー / select の選択肢（value または表示ラベル）/ upload のファイル（プロジェクト直下からの相対パス。複数はカンマ区切り）",
+      "fill の入力値 / type の文字列（1 文字ずつキーを打つ。入力欄でない要素への数字の打鍵や、先頭文字の連続入力で選ぶ一覧に）/ press のキー / select の選択肢（value または表示ラベル）/ upload のファイル（プロジェクト直下からの相対パス。複数はカンマ区切り）/ " +
+        "seek の探す文字（canvas のマップなど要素の無い部品で、矢印キーでカーソルを動かし、お知らせ（aria-live）に出る位置がこの文字になるまで進める）",
     ),
   to: LocatorZ.optional().describe("drag のドロップ先の要素"),
   dialog: DialogResponse,
@@ -124,6 +126,19 @@ export const SaveSeedInput = z.object({
   covers: z.array(z.string()).min(1).describe("この状態が満たす前提条件（仕様の文言。例: ログイン済み）"),
   intent: Intent,
 });
+/**
+ * 二段階認証の確認コード（TRAILCACHE_OTP の取得元から取る。seed-login と探索担当が使い、再生・生成テストでは毎回新しいコードを取る）。
+ * mark: ログインボタンを押す前に、受信箱の今の中身を覚える / fill: 新しく届いたコードを入力欄に入れて送る
+ */
+export const OtpInput = z.object({
+  phase: z.enum(["mark", "fill"]).describe("mark: ログインボタンを押す前に受信箱の今の中身を覚える / fill: 押した後、新しく届いたコードを入れて送る"),
+  user: z.string().describe("受信箱の宛先（ログインに使ったメールアドレスなど。取得元の URL の {user} に入る）"),
+  targets: z.array(LocatorZ).optional().describe("確認コードの入力欄（省略すると画面から見つける。桁ごとの欄なら全部）"),
+  submit: LocatorZ.optional().describe("送るボタン（省略すると画面から見つける。無ければ Enter）"),
+  intent: z.string(),
+  step: z.number().int().optional(),
+});
+
 export const ResumeReplayInput = z.object({
   skip: z.number().int().min(0).default(0).describe("代わりの操作で「前回の残り」の先頭も済ませた場合に飛ばす件数（失敗した操作の代わりは数えない）"),
   intent: Intent,
@@ -188,6 +203,14 @@ export const browserToolSpecs = [
     description:
       "前提条件を満たした今の状態を seed として保存し、後続のシナリオで再利用できるようにする。それまでに記録した操作がすべて前提（step: 0）のときだけ使える。" +
       "操作で開いた別ウィンドウ（ログイン後の業務の画面など）を操作中でもよい。その場合、以降はそのウィンドウが最初のページ（page）になる。",
+  },
+  {
+    name: "otp",
+    schema: OtpInput,
+    description:
+      "二段階認証の確認コードを、設定された取得元（TRAILCACHE_OTP）から取って入れる。受信箱を開いてコードを読む操作は記録しない（テストが受信箱の並びや表示に依存して壊れる）。" +
+      "ログインボタンを押す前に phase=mark、押した後の確認コードの画面で phase=fill（入力欄と送るボタンは省略すると画面から見つける）。" +
+      "テストには otp.codes / otp.fill の呼び出し（tests/seeds/index.ts の otp）として記録され、実行のたびに新しいコードを取る。",
   },
   {
     name: "resume-replay",
@@ -277,6 +300,12 @@ export class BrowserSession {
   private openedDuringOp: Page[] = [];
   /** 直前の act を始めた時刻（一時的なお知らせの履歴をそこから見る） */
   private lastActAt = 0;
+  /** 最後に入力欄を変えた（fill・type・select など）時刻と、対象アプリに書き込みの要求（GET・HEAD・OPTIONS 以外）を送った時刻 */
+  private lastEditAt = 0;
+  private lastWriteAt = 0;
+  /** 保存された値を確かめるために開いたページ（記録・タブの切り替えの対象にしない） */
+  private quietPage = false;
+  private savedSeq = 0;
   /** 今の操作中に表示されたダイアログ */
   private dialogLog: DialogRecord[] = [];
   /** 今の操作でのダイアログへの応答（act / goto の dialog 指定） */
@@ -311,6 +340,11 @@ export class BrowserSession {
        * false を返した値の fill / type は実行しない
        */
       fillGuard?: (value: string) => boolean;
+      /**
+       * goto で開いてよい場所か（ログインの seed を作る仕事で、ログイン画面の URL を推測して開き続けさせないため）。
+       * 断るときは理由の文を返す（goto は実行しない）。画面のリンク・ボタン（act）での移動は制限しない
+       */
+      gotoGuard?: (path: string) => string | undefined;
       /**
        * 同じ利用者をほかの処理が使っているとき（TRAILCACHE_EXCLUSIVE_LOGIN=1）、空くのを待つ時間。既定 90 秒
        * （探索担当のコマンドは長く待てないので、待ち切れなければ「使用中」を返してやり直させる）。機械の処理（クロールなど）は長く待つ
@@ -350,8 +384,14 @@ export class BrowserSession {
     this.adopt(this.page, "page");
     // ダイアログはコンテキストで受ける（開いた直後のページが出すダイアログも取りこぼさない）
     this.context.on("dialog", (d) => void this.onDialog(d.page() ?? this.page, d));
+    this.context.on("request", (r) => {
+      if (["GET", "HEAD", "OPTIONS"].includes(r.method())) return;
+      try {
+        if (new URL(r.url()).origin === origin) this.lastWriteAt = Date.now();
+      } catch {}
+    });
     this.context.on("page", (p) => {
-      if (this.names.has(p)) return;
+      if (this.names.has(p) || this.quietPage) return;
       this.adopt(p, `page${++this.pageSeq}`);
       this.openedDuringOp.push(p);
     });
@@ -670,6 +710,8 @@ export class BrowserSession {
           return this.undo(UndoInput.parse(rawInput));
         case "use-seed":
           return await this.useSeed(UseSeedInput.parse(rawInput));
+        case "otp":
+          return await this.otp(OtpInput.parse(rawInput));
         case "save-seed":
           return await this.saveSeed(SaveSeedInput.parse(rawInput));
         case "resume-replay": {
@@ -700,6 +742,8 @@ export class BrowserSession {
   // ---- tools ---------------------------------------------------------------
 
   private async goto(input: z.infer<typeof GotoInput>): Promise<ToolOutcome> {
+    const refused = this.opts.gotoGuard?.(input.path);
+    if (refused) return { ok: false, text: `not executed: ${refused}` };
     const from = this.urlPath();
     const pv = this.pageVar;
     const before = this.beginOp(input.dialog, input.prompt_text);
@@ -826,12 +870,14 @@ export class BrowserSession {
     }
     const actedOn = this.page;
     this.lastActAt = Date.now();
+    if (["fill", "type", "select", "check", "uncheck", "upload"].includes(input.action)) this.lastEditAt = this.lastActAt;
     const before = await this.ariaPage();
     const urlBefore = this.urlPath();
     await this.shot(`before-${input.action}`, loc); // 人間向け: 何を操作しようとしているかを赤枠で示す
 
     let call: string;
     let actionCode: string | undefined; // 1 行で書けない操作（ファイル選択ダイアログ）のコード
+    let seekNote = "";
     const v = input.value ?? "";
     // drag のドロップ先・upload のファイルは操作の前に確かめる（記録に残る失敗を作らない）
     let dropLoc: Locator | undefined;
@@ -889,10 +935,18 @@ export class BrowserSession {
           call = `fill(${q(v)})`;
           await loc.fill(v);
           break;
-        case "type":
+        case "type": {
           call = `pressSequentially(${q(v)})`;
+          // 一覧（listbox）に打って選ぶ形（先頭の文字で飛ぶ・仮想スクロール）は、選択肢が読み込まれる前に打つと何にも当たらない。
+          // 応答の遅いときも同じになるよう、選択肢が出るのを待ってから打つ（テストにも残す）
+          const listbox = await loc.evaluate((el) => el.getAttribute("role") === "listbox").catch(() => false);
+          if (listbox) {
+            await expect(loc.getByRole("option").first()).toBeVisible();
+            actionCode = [`await expect(${locCode}.getByRole('option').first()).toBeVisible();`, `await ${locCode}.${call};`].join("\n");
+          }
           await loc.pressSequentially(v);
           break;
+        }
         case "press":
           call = `press(${q(v)})`;
           await loc.press(v);
@@ -913,6 +967,15 @@ export class BrowserSession {
           call = "hover()";
           await loc.hover();
           break;
+        case "seek": {
+          // 要素の無い部品（canvas のマップなど）: 矢印キーで動かし、お知らせ（aria-live）に出る位置が探す文字になるまで進める。
+          // 右端まで → 下へ 1 つ → 左端まで → 下へ…の順。表示が変わらなかったキー（端で押したもの）は記録しない
+          const keys = await seekByKeys(this.page, loc, v);
+          call = "focus()";
+          actionCode = [`await ${locCode}.focus();`, ...(keys.length ? [`for (const key of [${keys.map(q).join(", ")}]) await ${locCode}.press(key);`] : [])].join("\n");
+          seekNote = `\n（「${v}」の位置まで ${keys.length} 回キーを押した。選ぶなら act press <同じ要素> --value Enter）`;
+          break;
+        }
       }
     } catch (err) {
       // 操作でウィンドウが閉じた（window.close）場合は、操作自体は済んでいる
@@ -924,7 +987,7 @@ export class BrowserSession {
     const code = composeCode(parts);
     this.record({ specStep: input.step, intent: input.intent, kind: "action", code, screenshot: shot, from: urlBefore, ...stepMeta(pv, fx) }, undefined, parts);
 
-    return this.opReport(`ok: ${code}${narrowedNote}`, fx, before, urlBefore);
+    return this.opReport(`ok: ${code}${narrowedNote}${seekNote}`, fx, before, urlBefore);
   }
 
   /** 操作の結果（URL の変化・画面の差分・お知らせ）。開いたページに切り替わったときはそのページの概要、閉じたときは戻った先の差分 */
@@ -1100,6 +1163,24 @@ export class BrowserSession {
           code = `await expect(${L}).toHaveCount(${Number(v)});`;
           await expect(loc).toHaveCount(Number(v), opts).catch(async (e) => fail(e, await actual()));
           break;
+      }
+      // 操作から遅れて出たお知らせ（非同期の処理が終わってから出るもの）: テストは操作の直後に検証するので、既定の待ち時間では足りない。
+      // 出るまでにかかった時間から待ち時間を決めて残す
+      if (!neg && want && ["visible", "contains_text", "has_text"].includes(kind)) {
+        const late = (await liveTimes(this.page, this.lastActAt)).find((m) => (kind === "has_text" ? m.text === want : m.text.includes(want)));
+        const delay = late ? late.t - this.lastActAt : 0;
+        if (delay > CHECK_TIMEOUT * 0.6) {
+          const ms = Math.min(30_000, Math.max(10_000, Math.ceil((delay * 2) / 1000) * 1000));
+          code = code!.replace(/\.toBeVisible\(\);$/, `.toBeVisible({ timeout: ${ms} });`).replace(/(\.to(?:Contain|Have)Text\(.*)\);$/, `$1, { timeout: ${ms} });`);
+          transientNote += `\n（このお知らせは操作の ${(delay / 1000).toFixed(1)} 秒後に出たので、テストでは ${ms / 1000} 秒まで待つ）`;
+        }
+      }
+      // 入力してから保存した（書き込みを送った）後の入力欄の値: 画面に残っている値で、保存された値とは限らない。
+      // 同じ URL を別のページで開き直して確かめ、テストにも残す（今のページの状態は変えない）
+      if (kind === "has_value" && !neg && !spec.frame && this.lastEditAt && this.lastWriteAt > this.lastEditAt) {
+        const saved = await this.savedValue(spec, v);
+        if (saved.code) code = `${code!}\n${saved.code}`;
+        transientNote += saved.note;
       }
     }
     this.record({ specStep: input.step, expectedIndex: input.expected, intent: input.intent, kind: "assert", code: code!, from: this.urlPath(), ...(pv !== "page" ? { page: pv } : {}) });
@@ -1382,6 +1463,95 @@ export class BrowserSession {
     };
   }
 
+  /** 確認コードの受信箱の、ログインボタンを押す前の中身（mark で覚え、fill で新しいコードを見分ける） */
+  private otpBefore?: string[];
+
+  private async otp(input: z.infer<typeof OtpInput>): Promise<ToolOutcome> {
+    const src = otpSource();
+    if (!src) return { ok: false, text: "二段階認証の確認コードの取得元（TRAILCACHE_OTP）が設定されていません" };
+    const specStep = input.step ?? this.currentStep();
+    if (input.phase === "mark") {
+      this.otpBefore = await otpCodes(src, input.user).catch(() => []);
+      this.record({ specStep, intent: input.intent, kind: "action", code: `const otpBefore = await otp.codes(${q(input.user)});` });
+      return { ok: true, text: `確認コードの受信箱の今の中身を覚えました（コード ${this.otpBefore.length} 件）` };
+    }
+    if (src.kind === "url" && !this.otpBefore)
+      return {
+        ok: false,
+        text:
+          "先に受信箱の中身を覚えていないので、どのコードが新しいか分かりません。ログインボタンを押す前に otp mark が要ります: " +
+          "ログインの画面からやり直し（goto）、otp mark <利用者> → ログインボタンを押す → otp fill <利用者> の順にしてください",
+      };
+    let boxes = input.targets ?? [];
+    let submit = input.submit;
+    if (!boxes.length) {
+      // 入力欄・送るボタンは画面から見つける（seed-login と同じ。src/crawler.ts）
+      const { otpFormOf } = await import("./crawler.ts");
+      const form = await otpFormOf(this.page);
+      boxes = form.boxes;
+      submit ??= form.submit;
+      if (!boxes.length) return { ok: false, text: "確認コードの入力欄が画面に見つかりません。snapshot で欄を確かめ、targets（CLI では locator）で指定してください" };
+    }
+    const code = await waitOtp(src, input.user, this.otpBefore ?? []);
+    const page = this.page;
+    const pv = this.pageVar;
+    if (boxes.length === 1) await toLocator(page, boxes[0]).fill(code);
+    else for (const [i, b] of boxes.entries()) await toLocator(page, b).fill(code[i] ?? "");
+    if (submit) await toLocator(page, submit).click();
+    else await toLocator(page, boxes[boxes.length - 1]).press("Enter");
+    await this.settle();
+    const before = this.otpBefore ? "otpBefore" : "[]";
+    this.otpBefore = undefined;
+    this.record({
+      specStep,
+      intent: input.intent,
+      kind: "action",
+      code: `await otp.fill(${pv}, ${q(input.user)}, ${before}, [${boxes.map((b) => toCode(b, pv)).join(", ")}]${submit ? `, ${toCode(submit, pv)}` : ""});`,
+    });
+    return { ok: true, text: `確認コードを入れて送りました（現在 ${this.urlPath()}）` };
+  }
+
+  /**
+   * 保存された値: 今の URL を別のページで開き直し、同じ入力欄が value かを確かめる。
+   * 一致すれば、テストに同じ確かめ方（開き直したページでの toHaveValue）を残すコードを返す。違えば注意だけ返す
+   */
+  private async savedValue(spec: LocatorSpec, value: string): Promise<{ code?: string; note: string }> {
+    const url = this.page.url();
+    // URL を直接開くとログインが切れるアプリ・URL で開けない画面では確かめない
+    if (loadScreenMap().leaveGuard || !/^https?:/.test(url)) return { note: "" };
+    this.quietPage = true;
+    let p: Page | undefined;
+    try {
+      p = await this.page.context().newPage();
+      await p.goto(url, { timeout: 15_000 });
+      const loc = toLocator(p, spec);
+      const ok = await expect(loc).toHaveValue(value, { timeout: CHECK_TIMEOUT }).then(() => true, () => false);
+      if (!ok) {
+        const n = await loc.count().catch(() => 0);
+        if (n !== 1) return { note: "" }; // 開き直すと同じ欄が無い（入力の途中の画面など）: 確かめられない
+        const actual = await loc.inputValue({ timeout: 1000 }).catch(() => "");
+        return { note: `\n⚠ 同じ URL を開き直すと、この欄は ${JSON.stringify(truncate(actual, 80))}（画面の値と違う）。保存されていない可能性がある（期待結果が「保存される・残る」なら ok にしない）` };
+      }
+      const pv = this.pageVar;
+      const sv = `saved${++this.savedSeq}`;
+      return {
+        code: [
+          `// 保存された値（同じ URL を開き直した画面）でも確かめる`,
+          `const ${sv} = await ${pv}.context().newPage();`,
+          `await ${sv}.goto(${pv}.url());`,
+          `await expect(${toCode(spec, sv)}).toHaveValue(${q(value)});`,
+          `await ${sv}.close();`,
+        ].join("\n"),
+        note: `\n（同じ URL を開き直した画面でも ${JSON.stringify(truncate(value, 40))} だったので、保存された値としてテストでも確かめる）`,
+      };
+    } catch {
+      return { note: "" };
+    } finally {
+      await p?.close().catch(() => {});
+      this.quietPage = false;
+    }
+  }
+
   // ---- helpers ---------------------------------------------------------------
 
   private record(s: Omit<RecordedStep, "seq" | "url" | "call">, call: ToolCall | undefined = this.currentCall, parts?: CodeParts): void {
@@ -1618,6 +1788,12 @@ export class BrowserSession {
           `role=${spec.value} では 0 件だが、文言では当たる: ${toCli(byText)} が ${visible} 件表示されている` +
             `（role の付いていない要素か、aria-hidden の中にある。押せる見た目なら ${toCli(byText)} で指定する）`,
         );
+      // 表示されていない（display: none など）だけで、ページにはある: 行にカーソルを合わせると出る操作など
+      if (!spec.frame) {
+        const hidden = this.page.getByRole(spec.value as Parameters<Page["getByRole"]>[0], { name: spec.name, exact: spec.exact, includeHidden: true });
+        const n = await hidden.count().catch(() => 0);
+        if (n) out.push(`role=${spec.value} "name=${spec.name}" は ${n} 件あるが、表示されていない:\n${await this.candidates(hidden, n)}`);
+      }
     }
     return out.length ? `${out.join("\n")}\n` : "";
   }
@@ -1633,11 +1809,41 @@ export class BrowserSession {
 
   private async candidates(loc: Locator, count: number): Promise<string> {
     const out: string[] = [];
+    let hiddenRow = "";
     for (let i = 0; i < Math.min(count, 4); i++) {
       const snap = await this.aria(loc.nth(i));
-      out.push(`候補[${i}]: ${truncate(snap.replace(/\n\s*/g, " | "), 200)}`);
+      if (snap.trim()) {
+        out.push(`候補[${i}]: ${truncate(snap.replace(/\n\s*/g, " | "), 200)}`);
+        continue;
+      }
+      // 表示されていない要素（display: none など）はアクセシビリティツリーに無い。文言と、入っている行を出す
+      const h = await loc
+        .nth(i)
+        .evaluate((el) => {
+          const row = el.closest("tr, [role=row], li");
+          // （関数を変数に入れない: tsx が付ける __name がページの中には無い）
+          const rowText = row ? (row as HTMLElement).innerText.replace(/\s+/g, " ").trim() : "";
+          // 行を 1 つに決める語（同じ一覧のほかの行に無い語）
+          const others = row ? [...(row.parentElement?.children ?? [])].filter((x) => x !== row).map((x) => (x as HTMLElement).innerText.replace(/\s+/g, " ").trim()) : [];
+          const rowKey = rowText.split(" ").find((w) => w.length >= 2 && !others.some((o) => o.includes(w))) ?? "";
+          return { tag: el.tagName.toLowerCase(), text: (el.textContent ?? "").replace(/\s+/g, " ").trim(), label: el.getAttribute("aria-label") ?? el.getAttribute("title") ?? "", rowText, rowKey };
+        })
+        .catch(() => undefined);
+      if (!h) {
+        out.push(`候補[${i}]: `);
+        continue;
+      }
+      out.push(`候補[${i}]: （表示されていない）${h.tag} 「${truncate(h.label || h.text, 40)}」${h.rowText ? `（行「${truncate(h.rowText, 60)}」の中）` : ""}`);
+      hiddenRow ||= h.rowKey || h.rowText.split(" ")[0];
     }
     if (count > 4) out.push(`...ほか ${count - 4} 件`);
+    if (hiddenRow) {
+      const key = hiddenRow;
+      out.push(
+        `表示されていない要素は、入っている行にカーソルを合わせると出ることがある: act hover role=row "name=${key}" の後に、` +
+          `act click role=button name=<文言> --within "role=row name=${key}"（テストにも hover が残る）`,
+      );
+    }
     return out.join("\n");
   }
 
@@ -2070,11 +2276,60 @@ async function scrollNote(page: Page): Promise<string> {
 
 /** t 以降にお知らせの領域に出た文言（新しい順ではなく出た順。重複は除く） */
 async function liveSince(page: Page, t: number): Promise<string[]> {
+  return [...new Set((await liveTimes(page, t)).map((x) => x.text))];
+}
+
+/** 部品の位置を伝える文言（お知らせの領域・部品の aria-valuetext / aria-activedescendant / aria-label） */
+const FEEDBACK_SCRIPT = `(el) => {
+  const parts = [...document.querySelectorAll("[aria-live], [role=status], [role=log], [role=alert]")].map((x) => x.textContent || "");
+  const active = el.getAttribute("aria-activedescendant");
+  if (active) parts.push(document.getElementById(active)?.textContent || "");
+  parts.push(el.getAttribute("aria-valuetext") || "", el.getAttribute("aria-label") || "");
+  return parts.join(" | ").replace(/\\s+/g, " ");
+}`;
+
+/**
+ * 矢印キーで、位置を伝える文言が want になる所まで進める（右端まで → 下へ → 左端まで → 下へ…）。
+ * 押して文言が変わったキーだけを返す（テストはこの順に押せば同じ位置に着く）。見つからなければエラー
+ */
+async function seekByKeys(page: Page, loc: Locator, want: string, maxKeys = 400): Promise<string[]> {
+  if (!want) throw new Error("seek には探す文字（value / --value）が必要です");
+  const hit = new RegExp(`(?<![\\w-])${escapeRe(want)}(?![\\w-])`);
+  const read = async () => {
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => r(0)))).catch(() => {});
+    return loc.evaluate(new Function(`return ${FEEDBACK_SCRIPT}`)() as (el: Element) => string).catch(() => "");
+  };
+  await loc.focus();
+  let cur = await read();
+  const keys: string[] = [];
+  let pressed = 0;
+  const step = async (key: string): Promise<boolean> => {
+    await loc.press(key);
+    pressed++;
+    const now = await read();
+    if (now === cur) return false;
+    keys.push(key);
+    cur = now;
+    return true;
+  };
+  if (hit.test(cur)) return keys;
+  let across = "ArrowRight";
+  while (pressed < maxKeys) {
+    while (pressed < maxKeys && (await step(across))) if (hit.test(cur)) return keys;
+    if (!(await step("ArrowDown"))) break;
+    if (hit.test(cur)) return keys;
+    across = across === "ArrowRight" ? "ArrowLeft" : "ArrowRight";
+  }
+  if (!keys.length) throw new Error(`seek: 矢印キーを押しても、位置を伝える文言（aria-live など）が変わらない。この部品はキーボードで探せない（今の文言: ${JSON.stringify(truncate(cur, 120))}）`);
+  throw new Error(`seek: 「${want}」に当たる位置が見つからない（キーを ${pressed} 回押した。最後の文言: ${JSON.stringify(truncate(cur, 120))}）`);
+}
+
+/** t より後に出たお知らせと、出た時刻（ページの Date.now） */
+async function liveTimes(page: Page, t: number): Promise<{ t: number; text: string }[]> {
   if (!t || page.isClosed()) return [];
-  const got = await page
-    .evaluate((since) => ((window as unknown as { __tcLive?: { t: number; text: string }[] }).__tcLive ?? []).filter((x) => x.t >= since).map((x) => x.text), t)
-    .catch(() => [] as string[]);
-  return [...new Set(got)];
+  return page
+    .evaluate((since) => ((window as unknown as { __tcLive?: { t: number; text: string }[] }).__tcLive ?? []).filter((x) => x.t >= since), t)
+    .catch(() => []);
 }
 
 /**
@@ -2190,6 +2445,8 @@ function describeOp(name: string, input: Record<string, unknown>): string {
       return `前提を満たした状態を seed '${String(input.name ?? "")}' として保存`;
     case "resume-replay":
       return "前回の残りの操作を再生する";
+    case "otp":
+      return input.phase === "mark" ? "確認コードの受信箱の今の中身を覚える" : "届いた確認コードを入れて送る";
     default:
       return name;
   }

@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { config } from "./config.ts";
+import { CLI, config } from "./config.ts";
 import { destinationChoices, renderChoices } from "./destinations.ts";
 import { readNotes, readReview } from "./review.ts";
 import { loadScreenMap, renderScreenMap } from "./screen-map.ts";
 import { renderSeeds } from "./seeds.ts";
+import { describeOtp, otpSource } from "./otp.ts";
 import { extractSourceHints } from "./source-hints.ts";
 import type { Scenario } from "./schema.ts";
 
@@ -33,6 +34,18 @@ export function briefingSections(o: BriefingInput): Record<"context" | "origins"
     out.context +=
       `\n\n## このアプリは URL を直接開けない\nログイン後の画面を URL で直接開く（goto）・開き直すと、ログインが切れたりウィンドウが閉じたりする（クローラーが確認済み）。` +
       `use-seed の後は goto を使わず、画面の中のリンク・ボタン（act）だけで移動すること。`;
+  // 確認コードを入れる手順は、取得元が設定されていれば otp の操作で行う（受信箱を開いて読む操作をテストに残さない）
+  const src = otpSource();
+  const scenarioWords = [scenario.title, ...scenario.preconditions, ...scenario.steps, ...scenario.expected].join(" ");
+  if (src && OTP_WORDS.test(scenarioWords))
+    out.context +=
+      `\n\n## 二段階認証の確認コードは otp の操作で入れる（取得元: ${describeOtp(src)}）\n` +
+      (src.kind === "url"
+        ? `ログインボタンを押す前に \`${CLI} otp <SID>@<RUN> mark <受信箱の宛先> --step N\`、押した後の確認コードの画面で \`${CLI} otp <SID>@<RUN> fill <受信箱の宛先> --step N\`` +
+          `（入力欄と送るボタンは画面から見つける。見つからなければ fill <宛先> <入力欄の locator> --submit "<locator>"）。`
+        : `確認コードの画面で \`${CLI} otp <SID>@<RUN> fill <利用者> --step N\`（認証アプリのコードを計算して入れる。mark は要らない）。`) +
+      `受信箱・メールを開いてコードを読み、入力欄に打つ操作はしない（テストが受信箱の並びや日時の表示に依存して壊れる）。` +
+      `テストには otp.codes / otp.fill として残り、実行のたびに新しいコードを取る。`;
   if (config.allowedOrigins.length)
     out.origins = `## 通信を許可している対象アプリ以外のオリジン（iframe・ポップアップなど。これ以外の外部への通信はブロック）\n${config.allowedOrigins.map((x) => `- ${x}`).join("\n")}`;
 
@@ -84,6 +97,9 @@ export function briefingSections(o: BriefingInput): Record<"context" | "origins"
       `✓ のロケーターは優先して使ってよい。ただし画面が変わっている可能性があるので、結果は必ず確認する。\n${map}`;
   return out;
 }
+
+/** 確認コード（二段階認証）を入れる手順の言葉 */
+const OTP_WORDS = /確認コード|認証コード|ワンタイム|二段階認証|2段階認証|２段階認証|多要素|\b(?:otp|2fa|mfa|one[- ]time)\b/i;
 
 /** run 作成時にソースのヒントを抽出して runs/<run>/source.md に保存する（run の間は固定） */
 export function writeSourceHints(runDir: string, dirs: string[] = config.sourceDirs): string {

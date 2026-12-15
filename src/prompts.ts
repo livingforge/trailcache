@@ -1,4 +1,5 @@
 import { CLI, loginEntry } from "./config.ts";
+import { otpSource } from "./otp.ts";
 /**
  * Explorer / Generator のルール。
  * API 直結モード（src/explorer.ts, src/generator.ts）と、Claude Code などのサブエージェントモード（CLI の begin /
@@ -106,7 +107,7 @@ ${JUDGE_RULES}`;
 
 export const GENERATOR_RULES = `あなたは Playwright テストの実装担当です。探索担当が実際のアプリで検証済みの操作・アサーション（code）を元に、テストファイルを1つ書きます。
 ルール:
-- import { test, expect } from '@playwright/test'; だけを使う。baseURL は設定済み（page.goto は相対パス）
+- import { test, expect } from '@playwright/test'; だけを使う（ドラフトにある tests/seeds・tests/pages の import は残す）。baseURL は設定済み（page.goto は相対パス）
 - 検証済みの code のロケーターを使う。新しいロケーターを発明しない
 - 前提条件の操作は test.step('前提', ...)、各手順は test.step('手順N: ...', ...) にまとめる
 - 仕様の期待結果ごとにアサーションを入れる。検証済みの check があればそれを使う。アサーションを弱めたり削除したりしない
@@ -118,7 +119,8 @@ export const GENERATOR_RULES = `あなたは Playwright テストの実装担当
 - テストは単独でも、ほかのテストの後に続けて実行しても同じ結果になるようにする。ほかのテストが作ったデータや変えた状態に頼らない
   - 「仕様の共通事項」にデータを初期状態に戻す方法（API など）があり、シナリオがデータを作る・変える場合は、test.beforeEach で呼ぶ（page.request.post など。URL は共通事項のとおり）
   - 申請番号・注文番号など、実行のたびに変わり得る値は探索時の値を書き写さない。画面から読み取って変数に入れ、後の操作・検証で使う（例: const id = (await page.getByRole('heading').textContent())?.match(/TR-\\d+/)?.[0]）
-  - 確認コード・ワンタイムパスワードなど、別のページ（メールボックスなど）で読んで入力した値も同じ。探索時のコードやメールの番号（/mail/63 のような URL）は書き写さず、
+  - 確認コードの otp.codes / otp.fill（import { otp } from tests/seeds/index.ts。実行のたびに取得元から新しいコードを取る）は、検証済みのコードのまま使う。受信箱を開いて読むコードに書き換えない
+  - それ以外の確認コード・ワンタイムパスワードなど、別のページ（メールボックスなど）で読んで入力した値も、探索時のコードやメールの番号（/mail/63 のような URL）は書き写さず、
     テストの中で取得元を開いて最新のものを選び、正規表現で読み取って入力する（新しいページを開いて読むなら context().newPage() を使い、読み終えたら閉じる）
 - 新しいタブ・ウィンドウ（waitForEvent('popup') / waitForEvent('close')）、ダイアログへの応答（page.once('dialog', …)）、iframe（contentFrame()）、ダウンロード（waitForEvent('download')）、ファイル選択（waitForEvent('filechooser') / setInputFiles）、ブラウザの戻る・進む・再読み込み（goBack() / goForward() / reload()）の検証済みコードは、行の順序も含めてそのまま使う（ダイアログの応答・イベントの待ち受けは操作より前に置く必要がある）。page1・download1 などの変数もそのまま使う
 - テスト名は "<ID>: <タイトル>"`;
@@ -136,11 +138,14 @@ export function loginTaskRules(t: { ref: string; name: string; user: string; pas
 - 利用者: ${t.user}
 - パスワード: ${t.password}
 - 作る seed: ${t.name}（満たす前提: ${t.covers}）
-- 推定で開いた入口: ${t.path ?? loginEntry()}（未ログインで開くとログイン画面に移るはずの場所。違うかもしれません。トップ画面のログインへのリンクなども見てください）
+- 推定で開いた入口: ${t.path ?? loginEntry()}（未ログインで開くとログイン画面に移るはずの場所。上の理由にある「開いた場所」は機械が試し済み）
 
 ## 進め方（コマンドには毎回 ${t.ref} を指定。操作・検証はすべて --step 0）
 1. goto でアプリの入口（${t.path ?? loginEntry()}）を開き、ログイン画面に移ったら snapshot で入力欄とボタンを確かめる。
-   移った先の URL（/auth/…/login.jsp;jsessionid=…、別ドメインの IdP の …?state=… など）を直接 goto しない: 毎回変わる値が入っていて、seed を再生すると開けない
+   ログイン画面に移らなければ、その画面のログインへのリンク・ボタンを act で押してたどる（1〜2 回まで）。
+   それでもログイン画面が無ければ、そこで止めて blocked にする（下の「守ること」）。
+   goto で開けるのはこの入口（とアプリの入口）だけ。/login・/signin などの URL を推測して開かない（サーバーも断る）。
+   移った先の URL（/auth/…/login.jsp;jsessionid=…、別ドメインの IdP の …?state=… など）も直接 goto しない: 毎回変わる値が入っていて、seed を再生すると開けない
 2. 利用者名とパスワードを入力してログインする。利用者名 → 次へ → パスワード の2段階や、ログイン方法の選択がある画面もある
 3. ログインできたことを check で確かめる（ログイン後の画面の見出し、利用者名・ログアウトの表示など）
 4. save-seed ${t.ref} ${t.name} --covers "${t.covers}"
@@ -154,8 +159,15 @@ export function loginTaskRules(t: { ref: string; name: string; user: string; pas
   （tab で元のページに戻らずに）check と save-seed をする。以降はそのウィンドウが最初のページ（page）になる
 - 入力するのは上の「利用者」と「パスワード」だけ（仕様の共通情報に書かれた会社コードなどは入力してよい）。別の ID・パスワードを推測して試さない（サーバーも受け付けない）
 - 入力欄やボタンの探し方を 2〜3 通り試してもログインできなければ、粘らずに blocked にする
-- パスワードの後に確認コード（メールやアプリで毎回変わるコード）を求められたら、seed にできない（記録したコードは次の再生で通らない）。save-seed せずに blocked にし、--summary に「二段階認証」と書く。
-  その利用者のログインは、各シナリオの探索担当が手順の中で行う
+- 入口を開き、画面のリンク・ボタンをたどってもログイン画面が見つからなければ、ほかの場所を探さずに blocked にする。
+  --summary には開いた場所・押したリンクと「ログイン画面が見つからない（TRAILCACHE_LOGIN_PATH でログインを始める場所の指定が要る）」を書く
+${
+    otpSource()
+      ? `- パスワードの後に確認コード（二段階認証）を求められる利用者は、ログインボタンを押す前に otp ${t.ref} mark ${t.user} --step 0、
+  押した後の確認コードの画面で otp ${t.ref} fill ${t.user} --step 0 で入れる（取得元は設定済み。受信箱を開いて読まない）。再生のたびに新しいコードを取るので seed にできる`
+      : `- パスワードの後に確認コード（メールやアプリで毎回変わるコード）を求められたら、seed にできない（記録したコードは次の再生で通らない）。save-seed せずに blocked にし、--summary に「二段階認証」と書く。
+  その利用者のログインは、各シナリオの探索担当が手順の中で行う（取得元を TRAILCACHE_OTP に設定すれば seed にできる）`
+  }
 - finish の後、サーバーが新しいブラウザで seed を再生して、本当にログインできるかを確かめる`;
 }
 
