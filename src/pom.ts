@@ -1,3 +1,4 @@
+import { scrubCode } from "./secrets.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { config } from "./config.ts";
@@ -270,7 +271,7 @@ export function writePom(model: PomModel): string[] {
       `}`,
       ``,
     ];
-    fs.writeFileSync(pc.file, lines.join("\n"));
+    fs.writeFileSync(pc.file, scrubCode(lines.join("\n")));
     written.add(path.resolve(pc.file));
   }
   const index = path.join(config.pagesDir, "index.ts");

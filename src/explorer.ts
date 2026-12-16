@@ -1,3 +1,4 @@
+import { scrub } from "./secrets.ts";
 import type Anthropic from "@anthropic-ai/sdk";
 import type { Browser } from "@playwright/test";
 import { BrowserSession, browserToolDefs, executeLogged, undeclaredText, undeclaredUses } from "./browser-tools.ts";
@@ -103,10 +104,11 @@ export async function exploreScenario(opts: {
   const messages: MessageParam[] = [
     {
       role: "user",
-      content:
+      content: scrub(
         `次のシナリオを探索してください。\n\n${explorerBriefing({ runDir: opts.runDir, scenario, context: opts.specContext ?? "", handoff: !!handoff })}\n\n` +
         `## シナリオ\n${JSON.stringify(scenario, null, 2)}` +
         (handoff ? `\n\n${HANDOFF_GUIDE}\n\n${handoff.text}` : ""),
+      ),
     },
   ];
 

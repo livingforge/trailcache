@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { config } from "./config.ts";
+import { scrubDeep } from "./secrets.ts";
 import type { ExplorationReport, RecordedStep, Scenario, ToolCall } from "./schema.ts";
 
 /**
@@ -89,6 +90,6 @@ export function saveReplayCache(report: ExplorationReport, source: string): bool
     source,
   };
   fs.mkdirSync(dir(), { recursive: true });
-  fs.writeFileSync(path.join(dir(), `${cache.key}.json`), JSON.stringify(cache, null, 2));
+  fs.writeFileSync(path.join(dir(), `${cache.key}.json`), JSON.stringify(scrubDeep(cache), null, 2));
   return true;
 }

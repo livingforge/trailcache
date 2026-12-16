@@ -8,6 +8,7 @@ import { renderSeeds } from "./seeds.ts";
 import { describeOtp, otpSource } from "./otp.ts";
 import { extractSourceHints } from "./source-hints.ts";
 import type { Scenario } from "./schema.ts";
+import { scrub } from "./secrets.ts";
 
 /**
  * 探索担当に最初に渡す「事前知識」。CLI の begin と API 直結モードの初期メッセージで共用する。
@@ -104,7 +105,7 @@ const OTP_WORDS = /確認コード|認証コード|ワンタイム|二段階認�
 /** run 作成時にソースのヒントを抽出して runs/<run>/source.md に保存する（run の間は固定） */
 export function writeSourceHints(runDir: string, dirs: string[] = config.sourceDirs): string {
   const md = dirs.length ? extractSourceHints(dirs) : "";
-  if (md) fs.writeFileSync(path.join(runDir, "source.md"), md);
+  if (md) fs.writeFileSync(path.join(runDir, "source.md"), scrub(md));
   return md;
 }
 

@@ -121,7 +121,7 @@ trailcache/                       ← コミットする
 - **Vitest・Jest** は既定で `*.spec.ts` を拾うので、`trailcache/**` を除外してください（Vitest: `exclude: [...configDefaults.exclude, "trailcache/**"]`、Jest: `testPathIgnorePatterns` に `"<rootDir>/trailcache/"`）。
 - **TypeScript**: 生成テストは拡張子付きの import（`'../pages/index.ts'`）を使います。プロジェクトの `tsconfig.json` の `exclude` に `trailcache` を足してください。
 - **`@playwright/test` が 1.66 未満**だと npm が ERESOLVE で止まります。`--force` などで押し切らず、Playwright を上げてよいか確かめてください。
-- **テストユーザーのパスワード**は、そのまま書くと知識と生成テストに平文で残ります（どちらもコミットする）。`env:NAME` で環境変数から渡すと残りません（下の「パスワードをファイルに残さない」）。どちらにしてもテスト専用のアカウントを使ってください。
+- **テストユーザーのパスワード**は、決まった書き方なら自動で `env:` の参照に置き換わりますが、文章に埋もれた値は見つけられず、知識と生成テスト（どちらもコミットする）に平文で残ることがあります。確実に隠すには `env:NAME` で渡してください（下の「パスワードをファイルに残さない」）。CI で生成テストを実行するときは、テストが読む環境変数（`process.env.NAME!`）を設定してください。どちらにしてもテスト専用のアカウントを使ってください。
 - **データの共有**: 生成テストはテストユーザーとサーバー側のデータを共有するので、既定は1ワーカーで順に実行します。探索は最大3並列で同じアプリを操作します（下の「既知の制約」）。
 - **Codex・GitHub Copilot**: 置き場所と書式は 2026-12 時点の公式ドキュメントに基づきますが、実機での動作は未確認です。Codex はカスタムエージェントごとのツール制限を書けないので、文面の指示だけで縛っています。
 
@@ -190,6 +190,10 @@ trailcache explore specs/xxx.md --no-replay  # 全部 LLM で探索し直す
 画面のスナップショット・コマンドの出力・ログに中身が出たら `env:NAME` に置き換えます。秘密の値を入力したセッションのトレースは残さず、
 trailcache が実行する生成テストもトレースを取りません。生成テストを自分で実行する（`npx playwright test -c trailcache/playwright.config.ts`）ときも同じ環境変数を設定してください
 （`trace` を取る設定だと、失敗したテストのトレースには中身が入ります）。詳しくは `trailcache help` の「秘密の値」。
+
+仕様にパスワードが平文で書かれている場合も、決まった書き方（「メール / パスワード」「パスワード: 値」など）なら `env:TRAILCACHE_PASSWORD_<利用者>` に自動で置き換えます。
+値は `.trailcache/secrets.json`（コミットしない）だけに置きます。CI では同じ名前の環境変数を設定してください。文章に埋もれた値は見つけられないことがあるので、
+確実に隠すには仕様に `env:NAME` と書きます。`TRAILCACHE_PLAIN_PASSWORDS=1` で、この置き換えをやめられます。
 
 ### (C) TypeScript から使う
 
@@ -503,6 +507,7 @@ src/
   index.ts / api.ts TypeScript から使う API（Trailcache。start / prepare / explore / generate / run）
   agent-runner.ts   探索担当・生成担当を、サブエージェントと同じ手順書で Claude API に任せる（CLI のコマンドを 1 つのツールにする）
   secrets.ts        秘密の値（env:NAME）の解決・コードへの書き出し・出力からの置き換え
+  spec-secrets.ts   仕様に平文で書かれたパスワードを見つけて env:NAME の参照に置き換える
   cli-reference.md  コマンドリファレンス（help / begin / gen-input の出力で共用）
   server.ts         常駐サーバー（ブラウザ保持 + ダッシュボード + コマンド API + レビュー API）
   service.ts        エージェント向けコマンドの実装

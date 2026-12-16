@@ -182,6 +182,8 @@ export const envKey = () =>
     process.env.TRAILCACHE_LOGIN_PATH ?? "",
     process.env.TRAILCACHE_OTP ?? "",
     process.env.TRAILCACHE_OTP_PATTERN ?? "",
+    process.env.TRAILCACHE_PLAIN_PASSWORDS === "1",
+    process.env.TRAILCACHE_SECRETS_FILE ?? "",
   ]);
 
 /** 拒否時にサーバ側で既定のフォールバックモデルに切り替える（Claude API のベータ機能） */

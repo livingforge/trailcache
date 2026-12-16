@@ -307,6 +307,7 @@ function configure(o: TrailcacheOptions): void {
     TRAILCACHE_GENERATOR_EFFORT: o.generatorEffort,
     TRAILCACHE_CONCURRENCY: o.concurrency === undefined ? undefined : String(o.concurrency),
     HEADED: o.headed === undefined ? undefined : o.headed ? "1" : "0",
+    TRAILCACHE_PLAIN_PASSWORDS: o.passwords === undefined ? undefined : o.passwords === "literal" ? "1" : "0",
     TRAILCACHE_POM: o.pom === undefined ? undefined : o.pom ? "1" : "0",
   };
   for (const [k, v] of Object.entries(env)) if (v !== undefined) process.env[k] = v;

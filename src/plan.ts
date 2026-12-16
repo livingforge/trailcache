@@ -3,6 +3,7 @@ import path from "node:path";
 import { listReplayCaches, type ReplayCache } from "./replay-cache.ts";
 import { listSeeds, SEED_NAME, type Seed } from "./seeds.ts";
 import type { Scenario, ToolCall } from "./schema.ts";
+import { scrubDeep } from "./secrets.ts";
 
 /**
  * 共通操作の計画（LLM なし）。run の開始時に、全シナリオを見比べて「複数のシナリオに出てくる操作」を先に決める。
@@ -64,7 +65,7 @@ export function readPlan(runDir: string): Plan | undefined {
 }
 
 export function writePlan(runDir: string, plan: Plan): void {
-  fs.writeFileSync(planFile(runDir), JSON.stringify(plan, null, 2));
+  fs.writeFileSync(planFile(runDir), JSON.stringify(scrubDeep(plan), null, 2));
 }
 
 /** 文言の比較用（空白・句読点・かっこの種類の違いを無視する） */
@@ -81,7 +82,7 @@ export function realPreconditions(s: Scenario): string[] {
 
 // ---- テストユーザー ---------------------------------------------------------------
 
-const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+export const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 
 /**
  * 仕様の共通情報からテストユーザーを読み取る（メールアドレスでログインする形だけ）。

@@ -4,6 +4,7 @@ import { config } from "./config.ts";
 import { q, toCode, type LocatorSpec } from "./locator.ts";
 import { OTP_HELPER, otpSource } from "./otp.ts";
 import type { RecordedStep, ToolCall } from "./schema.ts";
+import { scrubCode, scrubDeep } from "./secrets.ts";
 
 /**
  * seed = 前提条件（ログイン済み・カートに商品がある など）を満たした状態の再利用。
@@ -119,7 +120,7 @@ export function getSeed(name: string): Seed | undefined {
 export function saveSeed(seed: Seed): void {
   if (!SEED_NAME.test(seed.name)) throw new Error(`seed 名は英数字・_・- で指定してください: ${seed.name}`);
   fs.mkdirSync(seedsDir(), { recursive: true });
-  fs.writeFileSync(path.join(seedsDir(), `${seed.name}.json`), JSON.stringify(seed, null, 2));
+  fs.writeFileSync(path.join(seedsDir(), `${seed.name}.json`), JSON.stringify(scrubDeep(seed), null, 2));
   writeSeedsModule();
 }
 
@@ -192,7 +193,7 @@ export function writeSeedsModule(): string | undefined {
     `};`,
     ``,
   ];
-  fs.writeFileSync(file, out.join("\n"));
+  fs.writeFileSync(file, scrubCode(out.join("\n")));
   return file;
 }
 

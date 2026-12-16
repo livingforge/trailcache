@@ -11,7 +11,7 @@ import { getSeed, seedCallCode, seedsImportPath, seedsModulePath, USES_OTP } fro
 import { parseReset, type Plan } from "./plan.ts";
 import { pomImportPath, pomRewrite, type PageClass, type PomModel } from "./pom.ts";
 import { recordTest } from "./test-index.ts";
-import { missingSecretsInCode, scrub, scrubJson } from "./secrets.ts";
+import { missingSecretsInCode, scrub, scrubCode, scrubJson } from "./secrets.ts";
 
 /**
  * seed の直後に出ていた案内を閉じた手順（dismisses）を外す。テストでは seed の関数が、案内が出たら閉じる（addLocatorHandler）。
@@ -141,7 +141,7 @@ async function llmGenerate(prompt: string): Promise<{ code: string; notes: strin
     max_tokens: 16000,
     output_config: { effort: config.generatorEffort, format: betaZodOutputFormat(GeneratedTestSchema) },
     system: GEN_SYSTEM,
-    messages: [{ role: "user", content: prompt }],
+    messages: [{ role: "user", content: scrubCode(prompt) }],
   });
   if (res.stop_reason === "refusal") throw new Error("テスト生成がモデルに拒否されました");
   if (!res.parsed_output) throw new Error("テスト生成の出力を解析できませんでした");
@@ -173,7 +173,7 @@ export async function generateTest(opts: {
 
   // blocked は探索で実行不能と判明しているので LLM を使わず fixme で残す
   if (report.feasibility === "blocked" || !opts.useLLM) {
-    fs.writeFileSync(file, draft);
+    fs.writeFileSync(file, scrubCode(draft));
     if (report.feasibility === "blocked") {
       recordTest(report.scenario, "fixme");
       events.emit("gen_end", { file: rel(file), status: "fixme", attempts: 0 }, sid);
@@ -193,6 +193,7 @@ export async function generateTest(opts: {
   let attempt = 0;
   while (true) {
     attempt++;
+    gen.code = scrubCode(gen.code);
     fs.writeFileSync(file, gen.code);
     events.emit("gen_code", { attempt, notes: gen.notes, code: gen.code }, sid);
     const run = await runPlaywright(file, sid);

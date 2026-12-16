@@ -1,3 +1,4 @@
+import { scrubDeep } from "./secrets.ts";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -35,7 +36,7 @@ export function writeReview(runDir: string, sid: string, entry: ReviewEntry | un
   if (entry) all[sid] = entry;
   else delete all[sid];
   const tmp = `${file(runDir)}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(all, null, 2));
+  fs.writeFileSync(tmp, JSON.stringify(scrubDeep(all), null, 2));
   fs.renameSync(tmp, file(runDir));
 }
 
@@ -67,7 +68,7 @@ export function addNote(runDir: string, sid: string, text: string): string[] {
   const all = readNotes(runDir);
   all[sid] = [...(all[sid] ?? []).filter((t) => t !== text), text];
   const tmp = `${notesFile(runDir)}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(all, null, 2));
+  fs.writeFileSync(tmp, JSON.stringify(scrubDeep(all), null, 2));
   fs.renameSync(tmp, notesFile(runDir));
   return all[sid];
 }

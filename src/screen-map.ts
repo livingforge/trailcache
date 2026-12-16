@@ -1,3 +1,4 @@
+import { scrubDeep } from "./secrets.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -376,7 +377,7 @@ export function saveScreenMap(map: ScreenMap): Map<string, ScreenArea> {
   const areas = applyAreas(map);
   fs.mkdirSync(path.dirname(file()), { recursive: true });
   const tmp = `${file()}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(map, null, 2));
+  fs.writeFileSync(tmp, JSON.stringify(scrubDeep(map), null, 2));
   fs.renameSync(tmp, file());
   paramCache = undefined;
   return areas;

@@ -14,6 +14,9 @@ const tc = fs.existsSync(tcFile) ? JSON.parse(fs.readFileSync(tcFile, "utf8")) :
 const workers = String(process.env.TRAILCACHE_WORKERS ?? tc.workers ?? 1);
 // テストの終わりにログアウトする設定（logoutOnEnd）を、seed の関数（tests/seeds）が読む環境変数に写す（手で実行したときも効くように）
 if (process.env.TRAILCACHE_LOGOUT === undefined && tc.logoutOnEnd !== undefined) process.env.TRAILCACHE_LOGOUT = tc.logoutOnEnd ? "1" : "0";
+// 仕様に書かれていたパスワードの値（trailcache が .trailcache/secrets.json に置く。コミットしない）を読む。設定済みの環境変数を優先する
+const secretsFile = path.resolve(process.env.TRAILCACHE_SECRETS_FILE ?? path.join(".trailcache", "secrets.json"));
+if (fs.existsSync(secretsFile)) for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(secretsFile, "utf8")))) process.env[k] ||= String(v);
 
 export default defineConfig({
   // この設定ファイルの隣の tests/（generated・pages・seeds）

@@ -5,6 +5,7 @@ import { recordSubstitutions } from "./heal.ts";
 import { loadReplayCache, saveReplayCache, type ReplayCache } from "./replay-cache.ts";
 import { recordSteps } from "./screen-map.ts";
 import type { ExplorationReport } from "./schema.ts";
+import { scrubDeep } from "./secrets.ts";
 
 /**
  * 探索 1 シナリオの終了処理（API 直結・サブエージェント・リプレイで共通）:
@@ -13,7 +14,7 @@ import type { ExplorationReport } from "./schema.ts";
 export function persistExploration(runDir: string, report: ExplorationReport, session: BrowserSession): void {
   const dir = path.join(runDir, "exploration");
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, `${report.scenario.id}.json`), JSON.stringify(report, null, 2));
+  fs.writeFileSync(path.join(dir, `${report.scenario.id}.json`), JSON.stringify(scrubDeep(report), null, 2));
   // 知識の蓄積に失敗しても探索結果は残す
   try {
     const diff = recordSteps(report.steps, session.titles, `${report.scenario.id}@${path.basename(runDir)}`, runDir);
@@ -53,7 +54,7 @@ function keepPrevious(runDir: string, report: ExplorationReport): void {
   const same = old.seed === report.seed && old.steps.length === report.steps.length && old.steps.every((s, i) => s.code === report.steps[i].code);
   if (same) return;
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(old, null, 2));
+  fs.writeFileSync(file, JSON.stringify(scrubDeep(old), null, 2));
 }
 
 /** この run で探索し直す前の操作（無ければ、操作は変わっていないか、以前の形式のキャッシュで比べられない） */

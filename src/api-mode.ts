@@ -1,3 +1,5 @@
+import { scrubCode } from "./secrets.ts";
+import { protectSpecText } from "./spec-secrets.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { chromium, type Browser } from "@playwright/test";
@@ -42,7 +44,8 @@ async function main() {
 }
 
 async function explore(specPath: string, opts: { only?: string[]; heuristic: boolean; replay: boolean; llm: boolean }): Promise<string> {
-  const specText = fs.readFileSync(specPath, "utf8");
+  // 平文で書かれたパスワードは、LLM に渡す前・保存する前に参照（env:NAME）に置き換える
+  const specText = protectSpecText(fs.readFileSync(specPath, "utf8"));
   const runId = makeRunId(specPath);
   const runDir = path.join(config.runsDir, runId);
   const events = new EventLog(runDir);
@@ -90,7 +93,7 @@ async function explore(specPath: string, opts: { only?: string[]; heuristic: boo
   }
 
   const md = renderMarkdown(runId, reports, needsLLM);
-  fs.writeFileSync(path.join(runDir, "report.md"), md);
+  fs.writeFileSync(path.join(runDir, "report.md"), scrubCode(md));
   events.emit("run_end", { phase: "explore", report: "report.md" });
   console.log(`\nレポート: ${path.relative(process.cwd(), path.join(runDir, "report.md"))}`);
   if (needsLLM.length) console.log(`LLM 探索が必要（リプレイできなかった）: ${needsLLM.join(", ")}`);

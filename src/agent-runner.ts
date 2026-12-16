@@ -1,3 +1,4 @@
+import { scrub, scrubCode } from "./secrets.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -177,7 +178,7 @@ export async function runAgentTask(o: AgentTaskOptions): Promise<AgentTaskResult
     const results: ToolResult[] = [];
     for (const tu of toolUses) {
       const out = await runTool(service, allowed, tu.name, tu.input as Record<string, unknown>);
-      o.log?.(`[${ref}] ${tu.name === "trailcache" ? String((tu.input as { command?: string }).command ?? "") : `${tu.name} ${String((tu.input as { path?: string }).path ?? "")}`} → ${out.isError ? "error" : "ok"}`);
+      o.log?.(`[${ref}] ${tu.name === "trailcache" ? scrub(String((tu.input as { command?: string }).command ?? "")) : `${tu.name} ${String((tu.input as { path?: string }).path ?? "")}`} → ${out.isError ? "error" : "ok"}`);
       results.push({ type: "tool_result", tool_use_id: tu.id, content: out.text || "(出力なし)", ...(out.isError ? { is_error: true } : {}) });
     }
     messages.push({
@@ -206,11 +207,11 @@ export async function runAgentTask(o: AgentTaskOptions): Promise<AgentTaskResult
 async function runTool(service: TrailcacheService, allowed: Set<string>, name: string, input: Record<string, unknown>): Promise<CmdResult> {
   try {
     if (name === "trailcache") return await runCommand(service, allowed, String(input.command ?? ""), String(input.stdin ?? ""));
-    if (name === "read_file") return { text: fs.readFileSync(readablePath(String(input.path)), "utf8"), isError: false };
+    if (name === "read_file") return { text: scrubCode(fs.readFileSync(readablePath(String(input.path)), "utf8")), isError: false };
     if (name === "write_file") {
       const file = writablePath(String(input.path));
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, String(input.content));
+      fs.writeFileSync(file, scrubCode(String(input.content)));
       return { text: `wrote ${rel(file)}`, isError: false };
     }
     if (name === "edit_file") {
@@ -219,7 +220,7 @@ async function runTool(service: TrailcacheService, allowed: Set<string>, name: s
       const oldText = String(input.old_text);
       const n = oldText ? text.split(oldText).length - 1 : 0;
       if (n !== 1) return { text: `error: old_text がファイルの中に ${n} 回あります（1 回だけ現れる文字列にしてください）`, isError: true };
-      fs.writeFileSync(file, text.replace(oldText, () => String(input.new_text)));
+      fs.writeFileSync(file, scrubCode(text.replace(oldText, () => String(input.new_text))));
       return { text: `edited ${rel(file)}`, isError: false };
     }
     return { text: `error: 不明なツール: ${name}`, isError: true };

@@ -14,7 +14,7 @@ import { findLogout, pressLogout } from "./logout.ts";
 import { isLoginScreen } from "./auth-gate.ts";
 import { acquireLogin, loginKey, loginLabel, releaseLogin, seedIsExclusive } from "./login-lock.ts";
 import { otpCodes, otpSource, waitOtp } from "./otp.ts";
-import { MissingSecretError, resolveSecret, scrub, secretName, valueCode } from "./secrets.ts";
+import { MissingSecretError, refOf, resolveSecret, scrub, secretName, valueCode } from "./secrets.ts";
 
 /**
  * 探索用のブラウザツール群。公式 MCP との違い（トークン節約・精度のための工夫）:
@@ -823,6 +823,7 @@ export class BrowserSession {
   private async dispatch(name: string, rawInput: unknown): Promise<ToolOutcome> {
     const prevCall = this.currentCall;
     rawInput = withIntent(name, rawInput as Record<string, unknown>);
+    rawInput = withSecretRef(name, rawInput as Record<string, unknown>);
     this.currentCall = { name, input: { ...(rawInput as Record<string, unknown>) } };
     try {
       // 開いた操作が記録に無いページへの操作は、宣言の無い変数を使うコードになるので記録しない
@@ -1335,7 +1336,10 @@ export class BrowserSession {
 
   private async check(input: z.infer<typeof CheckInput>): Promise<ToolOutcome> {
     const opts = { timeout: CHECK_TIMEOUT };
-    const v = input.value ?? "";
+    // 文言の検証でも、秘密の値の参照（env:NAME）は比べる瞬間だけ中身にする
+    const textKind = input.kind === "contains_text" || input.kind === "has_text";
+    const v = textKind ? await this.secretInput(input.value ?? "") : (input.value ?? "");
+    const vCode = valueCode(input.value ?? "");
     const pv = this.pageVar;
     const NEGATABLE = ["contains_text", "has_text", "has_value", "url_contains", "title_contains", "download_name", "download_contains"];
     if (input.not && !NEGATABLE.includes(input.kind))
@@ -1440,11 +1444,11 @@ export class BrowserSession {
           await expect(loc).toBeHidden(opts).catch(async (e) => fail(e, await actual()));
           break;
         case "contains_text":
-          code = `await ${ex(L)}.toContainText(${q(v)});`;
+          code = `await ${ex(L)}.toContainText(${vCode});`;
           await exr(loc).toContainText(v, opts).catch(failOrSeen);
           break;
         case "has_text":
-          code = `await ${ex(L)}.toHaveText(${q(v)});`;
+          code = `await ${ex(L)}.toHaveText(${vCode});`;
           await exr(loc).toHaveText(v, opts).catch(failOrSeen);
           break;
         case "has_value":
@@ -1979,7 +1983,7 @@ export class BrowserSession {
       p = await this.page.context().newPage();
       await p.goto(url, { timeout: 15_000 });
       const loc = toLocator(p, spec);
-      const ok = await expect(loc).toHaveValue(value, { timeout: CHECK_TIMEOUT }).then(() => true, () => false);
+      const ok = await expect(loc).toHaveValue(resolveSecret(value), { timeout: CHECK_TIMEOUT }).then(() => true, () => false);
       if (!ok) {
         const n = await loc.count().catch(() => 0);
         if (n !== 1) return { note: "" }; // 開き直すと同じ欄が無い（入力の途中の画面など）: 確かめられない
@@ -1996,7 +2000,7 @@ export class BrowserSession {
           `  const ${sv} = await ${pv}.context().newPage();`,
           `  try {`,
           `    await ${sv}.goto(${pv}.url());`,
-          `    await expect(${toCode(spec, sv)}).toHaveValue(${q(value)}, { timeout: 2_000 });`,
+          `    await expect(${toCode(spec, sv)}).toHaveValue(${valueCode(value)}, { timeout: 2_000 });`,
           `  } finally {`,
           `    await ${sv}.close();`,
           `  }`,
@@ -2479,6 +2483,19 @@ export class BrowserSession {
     this.opts.events.emit("screenshot", { path: rel, label, page: this.pageVar }, this.opts.scenarioId);
     return rel;
   }
+}
+
+/**
+ * 登録済みの秘密の値が平文で渡されたら、参照（env:NAME）にする。仕様に書かれた値を LLM がそのまま打った・以前の記録に平文が残っている場合でも、
+ * 記録とコードに平文を残さず、トレースも止める
+ */
+function withSecretRef(name: string, input: Record<string, unknown>): Record<string, unknown> {
+  const v = input.value;
+  if (typeof v !== "string" || !v) return input;
+  let ref: string | undefined;
+  if ((name === "act" && (input.action === "fill" || input.action === "type")) || (name === "check" && input.kind === "has_value")) ref = refOf(v);
+  else if (name === "check" && (input.kind === "contains_text" || input.kind === "has_text") && secretName(scrub(v))) ref = scrub(v);
+  return ref ? { ...input, value: ref } : input;
 }
 
 /** 記録するステップの付加情報（操作したページ・開いたページ・ダイアログ） */

@@ -81,7 +81,12 @@ trailcache/                       ← コミットする
 ### 対象アプリ・データ
 
 - アプリが動いていないと CLI は「対象アプリに接続できません」で止まる。アプリを起動してからやり直す。
-- **テストユーザーのパスワードは知識（`trailcache/knowledge/seeds/`）と生成テスト（`trailcache/tests/seeds/`）に平文で残る**（どちらもコミットする）。本番のアカウントは使わず、テスト専用のアカウントにする。
+- **テストユーザーのパスワード**: 仕様に平文で書かれていても、決まった書き方（「メール / パスワード」「パスワード: 値」など）なら `env:TRAILCACHE_PASSWORD_<利用者>` に置き換わり、値は `.trailcache/secrets.json`（コミットしない）だけに残る。文章に埋もれた値は見つけられず、知識（`trailcache/knowledge/`）と生成テスト（`trailcache/tests/`）に平文で残ることがある（どちらもコミットする）。確実に隠すには仕様に `env:NAME` と書く。本番のアカウントは使わず、テスト専用のアカウントにする。
+- 生成テストはパスワードを `process.env.NAME!` で読む。CI や別の PC では同じ名前の環境変数を設定する。手元では `trailcache/playwright.config.ts` が `.trailcache/secrets.json` を読む。以前の版の init が作った設定には読み込みが無いので、`npx playwright test` を自分で実行するなら、環境変数を設定するか `export default` の前に次を足す:
+  ```ts
+  const secretsFile = path.resolve(process.env.TRAILCACHE_SECRETS_FILE ?? path.join(".trailcache", "secrets.json"));
+  if (fs.existsSync(secretsFile)) for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(secretsFile, "utf8")))) process.env[k] ||= String(v);
+  ```
 - 生成テストは、テストユーザーとサーバー側のデータを共有する。そのため既定は1ワーカーで順に実行する。並列にするには、ワーカーごとにユーザーとデータを分ける用意がアプリ側に要る（用意できたら `workers`）。
 - 探索は最大3並列で同じアプリを操作し、データの初期化はしない。シナリオどうしが同じデータを変えると、探索結果が blocked・ambiguous になることがある（その場合はレビューで再探索する）。仕様でシナリオごとに別のデータを使うよう書くとぶつからない。
 - 本番環境には向けない（探索はボタンを押し、データを登録する）。

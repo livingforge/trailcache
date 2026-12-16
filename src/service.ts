@@ -5,7 +5,8 @@
  * API 直結モード（src/api-mode.ts）と同じブラウザツール・中間表現・イベントログを使うので、ダッシュボードも共通。
  */
 import fs from "node:fs";
-import { MissingSecretError, rememberSecretRefs, resolveSecret, scrub } from "./secrets.ts";
+import { MissingSecretError, refOf, registerSecret, rememberSecretRefs, resolveSecret, scrub, scrubCode, scrubDeep } from "./secrets.ts";
+import { protectScenarios, protectSpecText } from "./spec-secrets.ts";
 import path from "node:path";
 import { chromium, type Browser } from "@playwright/test";
 import { z } from "zod";
@@ -404,12 +405,17 @@ export class TrailcacheService {
         );
       list = parsed.scenarios;
     }
-    const context = givenContext?.trim() || (specText !== undefined ? specPreamble(specText) : "");
+    let context = givenContext?.trim() || (specText !== undefined ? specPreamble(specText) : "");
     rememberSecretRefs(`${context}\n${specText ?? ""}`);
     if (users?.length) {
       const missing = credentialsNotInSpec(users, [context, specText ?? "", JSON.stringify(list)]);
       if (missing.length) return fail(credentialsError(missing));
     }
+    // 平文で書かれたパスワードは、保存する前・探索担当に渡す前に参照（env:NAME）に置き換える（値は .trailcache/secrets.json だけに置く）
+    const batch = new Set<string>();
+    users = users?.map((u) => ({ ...u, password: registerSecret(u.password, u.name, batch) }));
+    context = protectSpecText(context, batch);
+    list = protectScenarios(list, batch);
     const id = makeRunId(specPath ?? "scenarios");
     const dir = path.join(config.runsDir, id);
     const run: Run = { id, dir, events: new EventLog(dir, true), scenarios: list, context, generateStarted: false, genStatus: new Map(), loginTasks: {} };
@@ -450,6 +456,15 @@ export class TrailcacheService {
     if (users?.length) {
       const missing = credentialsNotInSpec(users, [run.context, JSON.stringify(run.scenarios)]);
       if (missing.length) return fail(credentialsError(missing));
+    }
+    if (users?.length) {
+      const batch = new Set<string>();
+      users = users.map((u) => ({ ...u, password: registerSecret(u.password, u.name, batch) }));
+      // start では見つけられなかった値が今わかった: 保存済みの仕様の写しからも消す
+      run.context = scrub(run.context);
+      run.scenarios = scrubDeep(run.scenarios);
+      fs.writeFileSync(path.join(run.dir, "context.md"), run.context);
+      fs.writeFileSync(path.join(run.dir, "scenarios.json"), JSON.stringify(run.scenarios, null, 2));
     }
     if (users) writePlan(run.dir, (plan = buildPlan(run.scenarios, run.context, users.map(toPlanUser))));
     return ok(`${renderPlan(plan, run.scenarios)}\n\n${this.renderOrder(run, plan)}`);
@@ -717,7 +732,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
     const unexplored = run.scenarios.filter((s) => !reports.some((r) => r.scenario.id === s.id)).map((s) => s.id);
     const kept = unexplored.filter(settled);
     const missing = unexplored.filter((id) => !settled(id));
-    fs.writeFileSync(path.join(run.dir, "report.md"), renderMarkdown(run.id, reports, missing, kept));
+    fs.writeFileSync(path.join(run.dir, "report.md"), scrubCode(renderMarkdown(run.id, reports, missing, kept)));
     run.events.emit("run_end", { phase: "explore", report: "report.md" });
     const lines = reports.map((r) => {
       const extra = [...r.assumptions.map((a) => `    前提: ${a}`), ...r.openQuestions.map((q) => `    ? ${q}`)].join("\n");
@@ -921,6 +936,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
    * 探索担当に任せる手順を返す（LLM は機械の手が止まった所だけで使う）
    */
   private async seedLogin(a: { name: string; user: string; password: string; path?: string; covers?: string; run_id?: string }): Promise<CmdResult> {
+    a = { ...a, password: registerSecret(a.password, a.name) };
     // env:NAME の参照先が無ければ、ブラウザを開く前に止める（探索担当に任せても入力できない）
     for (const v of [a.user, a.password]) {
       try {
@@ -975,7 +991,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
       events: run.events,
       baseURL: config.baseURL,
       // この仕事で入力してよいのは、渡された利用者名・パスワードと、仕様の共通情報にある値（会社コードなど）だけ
-      fillGuard: (v) => v === t.user || v === t.password || run.context.includes(v),
+      fillGuard: (v) => v === t.user || v === t.password || v === refOf(t.password) || v === refOf(t.user) || run.context.includes(v),
       // goto で開けるのは、ログインの入口とアプリの入口だけ。ログイン画面の URL を推測して開き続けない（ほかへは画面のリンク・ボタンで移る）
       gotoGuard: (p) => {
         const allowed = [t.path ?? loginEntry(), entryPath()];
@@ -1132,7 +1148,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
   }
 
   private saveLoginTasks(run: Run): void {
-    fs.writeFileSync(path.join(run.dir, "login-tasks.json"), JSON.stringify(run.loginTasks, null, 2));
+    fs.writeFileSync(path.join(run.dir, "login-tasks.json"), JSON.stringify(scrubDeep(run.loginTasks), null, 2));
   }
 
   private async browserTool(name: string, args: Record<string, unknown>): Promise<CmdResult> {
@@ -1349,6 +1365,10 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
     const run = this.getRun(runId);
     const file = fileArg ? path.resolve(fileArg) : path.join(config.testsDir, `${sid}.spec.ts`);
     if (!fs.existsSync(file)) return fail(`テストファイルがありません: ${rel(file)}（先に Write で作成してください）`);
+    // 生成担当が Write / Edit で平文の値を書いていたら、参照に直してから実行する
+    const written = fs.readFileSync(file, "utf8");
+    const clean = scrubCode(written);
+    if (clean !== written) fs.writeFileSync(file, clean);
     this.markGenerateStarted(run, sid);
     const key = `${runId}/${sid}`;
     const attempt = (this.genAttempts.get(key) ?? 0) + 1;
@@ -1472,7 +1492,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
         } else record.results[s.id] = { state: "broken", error: res?.error ?? "テストが実行されませんでした" };
       }
     }
-    fs.writeFileSync(path.join(run.dir, "triage.json"), JSON.stringify(record, null, 2));
+    fs.writeFileSync(path.join(run.dir, "triage.json"), JSON.stringify(scrubDeep(record), null, 2));
     run.events.emit("triage", { results: record.results }, undefined);
     const ids = (st: TriageState) => run.scenarios.filter((s) => record.results[s.id]?.state === st).map((s) => s.id);
     const note: Record<TriageState, string> = {
@@ -1529,7 +1549,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
       const p = patchTest(source, d.before, d.after);
       if (!p.ok) return fail(`差分を当てられません: ${p.reason}\n${toGenerator}（gen-input に差分が出る。テストは書き換えていない）`);
       hunks = p.applied;
-      if (hunks) fs.writeFileSync(file, p.source);
+      if (hunks) fs.writeFileSync(file, scrubCode(p.source));
     }
     // 操作が前回と同じ（d が無い・差分 0 件）でも実行して確かめる。通れば、仕分けの失敗は一時的なものだった
     await this.ensureAppRunning();
@@ -1662,7 +1682,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
     const report = this.readReport(run, sid);
     const file = path.join(config.testsDir, `${sid}.spec.ts`);
     fs.mkdirSync(config.testsDir, { recursive: true });
-    fs.writeFileSync(file, this.draftWithPom(run, report).draft);
+    fs.writeFileSync(file, scrubCode(this.draftWithPom(run, report).draft));
     this.markGenerateStarted(run, sid);
     this.draftFailures.delete(`${runId}/${sid}`);
     if (report.feasibility === "blocked") {
@@ -1849,7 +1869,7 @@ function readSuite(runDir: string): SuiteRecord {
 }
 
 function writeSuite(runDir: string, suite: SuiteRecord): void {
-  fs.writeFileSync(path.join(runDir, "suite.json"), JSON.stringify(suite, null, 2));
+  fs.writeFileSync(path.join(runDir, "suite.json"), JSON.stringify(scrubDeep(suite), null, 2));
 }
 
 function readJson<T>(file: string, fallback: T): T {
@@ -1872,7 +1892,10 @@ function credentialsNotInSpec(users: UserInput[], texts: string[]): string[] {
   for (const u of users) {
     if (u.from_user) continue;
     if (!hay.includes(u.user)) out.push(`${u.name} の user「${u.user}」`);
-    if (u.password && !hay.includes(u.password)) out.push(`${u.name} の password`);
+    // 仕様の写しは参照（env:NAME）に置き換えてあるので、値と参照のどちらで書かれていてもよい
+    const name = /^env:(\w+)$/.exec(u.password)?.[1];
+    const forms = [u.password, refOf(u.password), name && process.env[name]].filter(Boolean) as string[];
+    if (u.password && !forms.some((f) => hay.includes(f))) out.push(`${u.name} の password`);
   }
   return out;
 }

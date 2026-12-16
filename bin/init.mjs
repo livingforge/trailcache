@@ -108,8 +108,11 @@ export function init({ root, pkgRoot, argv, CONFIG_FILE, cli }) {
     const knowledgeDir = process.env.TRAILCACHE_KNOWLEDGE_DIR ?? tc.knowledgeDir ?? path.join(outDir, "knowledge");
     // trailcache 専用の Playwright の設定。手を入れてよいので、あるときは上書きしない（プロジェクトの playwright.config.* には触れない）
     const pwConfig = path.posix.join(outDir.replace(/\\/g, "/"), "playwright.config.ts");
-    if (fs.existsSync(path.join(root, pwConfig))) written.push(`  そのまま: ${pwConfig}`);
-    else write(pwConfig, fs.readFileSync(path.join(pkgRoot, "templates", "playwright.config.ts"), "utf8").replace(/\r\n/g, "\n"));
+    if (fs.existsSync(path.join(root, pwConfig))) {
+      written.push(`  そのまま: ${pwConfig}`);
+      // 以前の版が作った設定は、仕様に平文で書かれたパスワードの値の置き場所を読まない
+      if (!fs.readFileSync(path.join(root, pwConfig), "utf8").includes("secrets.json")) notes.push(`${pwConfig} は .trailcache/secrets.json（仕様に書かれたパスワードの値）を読みません。生成テストを自分で実行するなら、環境変数を設定するか、読み込みを足してください（${setupDoc} の「注意点」）`);
+    } else write(pwConfig, fs.readFileSync(path.join(pkgRoot, "templates", "playwright.config.ts"), "utf8").replace(/\r\n/g, "\n"));
     const ignoreFile = path.join(root, ".gitignore");
     const current = fs.existsSync(ignoreFile) ? fs.readFileSync(ignoreFile, "utf8") : "";
     const missing = ignoresFor(knowledgeDir).filter((l) => !current.split(/\r?\n/).includes(l));

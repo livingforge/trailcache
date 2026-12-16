@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { scrubJson } from "./secrets.ts";
+import { scrubDeep } from "./secrets.ts";
 
 /**
  * 実行イベントを runs/<runId>/events.jsonl に追記する。
@@ -28,10 +28,9 @@ export class EventLog {
   emit(type: string, data: Record<string, unknown> = {}, scenarioId?: string): void {
     // 秘密の値（入力欄の中身・テストの出力に出たもの）は env:NAME に置き換えて残す
     const ev: RunEvent = { ts: Date.now(), type, ...(scenarioId ? { scenarioId } : {}), ...data };
-    const raw = JSON.stringify(ev);
-    const line = scrubJson(raw);
-    fs.appendFileSync(this.file, line + "\n");
-    if (!this.quiet) console.log(formatForConsole(line === raw ? ev : (JSON.parse(line) as RunEvent)));
+    const clean = scrubDeep(ev);
+    fs.appendFileSync(this.file, JSON.stringify(clean) + "\n");
+    if (!this.quiet) console.log(formatForConsole(clean));
   }
 }
 
