@@ -34,6 +34,13 @@ export interface SeedStep {
   rebind?: string;
 }
 
+/** ログインの後に出ることがある案内と、閉じるまでに押すボタン（before を順に押してから close） */
+export interface Interrupt {
+  dialog: string;
+  close: LocatorSpec;
+  before?: LocatorSpec[];
+}
+
 export interface Seed {
   name: string;
   /** 満たす前提条件（仕様の文言。例: ログイン済み） */
@@ -63,6 +70,12 @@ export interface Seed {
    * この seed の利用者を、同時に 1 つの処理だけが使うようにするか。未指定なら全体の設定（TRAILCACHE_EXCLUSIVE_LOGIN=1）に従う
    */
   exclusive?: boolean;
+  /**
+   * ログインの後に出ることがある案内のダイアログ（最初のログインだけの「ようこそ」など）と、閉じるボタン。
+   * 出るかどうかはサーバーの状態で変わる（探索ではほかの処理が先に閉じていて出ず、データを戻したテストでは出る）。
+   * 探索担当が seed の直後に閉じた操作から覚える。seed の関数は「出たら閉じる」（addLocatorHandler）を登録し、探索の seed の再生は出ていれば閉じる
+   */
+  interrupts?: Interrupt[];
   createdAt: string;
   createdBy: string;
 }
@@ -162,7 +175,7 @@ export function writeSeedsModule(): string | undefined {
         ...(s.waitAfter
           ? [
               s.waitAfter.startsWith("/")
-                ? `    await ${pageAfter(s)}.waitForURL((u) => u.pathname.replace(/;[^/]*/g, '') === ${q(s.waitAfter)});`
+                ? `    await ${pageAfter(s)}.waitForURL((u) => u.pathname.replace(/;[^/]*/g, '')${hashPart(s.waitAfter)} === ${q(s.waitAfter)});`
                 : `    await ${pageAfter(s)}.waitForURL((u) => u.host + u.pathname.replace(/;[^/]*/g, '') === ${q(s.waitAfter)});`,
             ]
           : []),
@@ -170,7 +183,8 @@ export function writeSeedsModule(): string | undefined {
       // 別ウィンドウで終わる seed は、そのウィンドウを返す
       ...(seed.endPage ? [`    page = ${seed.endPage};`] : []),
       // 画面遷移（ログイン後のリダイレクトなど）が終わるのを待つ
-      ...(seed.endPath ? [`    await page.waitForURL((u) => u.pathname === ${q(seed.endPath)});`] : []),
+      ...(seed.endPath ? [`    await page.waitForURL((u) => u.pathname${hashPart(seed.endPath)} === ${q(seed.endPath)});`] : []),
+      ...interruptLines(seed),
       ...logoutLines(seed),
       `    return page;`,
       `  },`,
@@ -180,6 +194,49 @@ export function writeSeedsModule(): string | undefined {
   ];
   fs.writeFileSync(file, out.join("\n"));
   return file;
+}
+
+/**
+ * ログインの後に出ることがある案内（seed.interrupts）を、出たら閉じる。出なければ何もしない（テストの操作・検証の前に Playwright が確かめる）。
+ * 同じページで seed をもう一度呼んでも二重に登録しない
+ */
+function interruptLines(seed: Seed): string[] {
+  return (seed.interrupts ?? []).flatMap((it) => {
+    const trigger = toCode(interruptTrigger(it), "page");
+    return [
+      `    // ログインの後に出ることがある案内「${it.dialog}」（出るかどうかはデータの状態で変わる）。出たら閉じる`,
+      `    await page.removeLocatorHandler(${trigger});`,
+      `    await page.addLocatorHandler(${trigger}, async () => {`,
+      ...interruptClicks(it).map((c) => `      await ${toCode(c, "page")}.click();`),
+      `    });`,
+    ];
+  });
+}
+
+/**
+ * 案内のボタン（ダイアログの中に絞る）。ダイアログの名前では絞らない: 何段かある案内（「次へ」で見出しが変わる）は、
+ * 段ごとにダイアログの名前が変わるので、どの段で出ていても当たるようにする。すでに within があればそのまま
+ */
+export function closeWithin(it: { close: LocatorSpec }): LocatorSpec {
+  return it.close.within ? it.close : { ...it.close, within: { by: "role", value: "dialog" } };
+}
+
+/** 案内を閉じるまでに押すボタン（「次へ」…「始める」）。順に押す */
+export function interruptClicks(it: Interrupt): LocatorSpec[] {
+  return [...(it.before ?? []), it.close].map((close) => closeWithin({ close }));
+}
+
+/**
+ * 「出たら閉じる」の合図にする要素。ボタン 1 つで閉じる案内はそのボタン（どの段でも当たる）。
+ * 何段か進めて閉じる案内は、最初の段で出ているダイアログ（名前で絞る。ほかのダイアログの「次へ」に反応しないように）
+ */
+export function interruptTrigger(it: Interrupt): LocatorSpec {
+  return it.before?.length && it.dialog ? { by: "role", value: "dialog", name: it.dialog, exact: true } : closeWithin(it);
+}
+
+/** ハッシュで画面を切り替えるアプリの場所（/#/c/general）は、待つ式にハッシュも入れる（中のクエリは外す。src/config.ts の hashRoute） */
+function hashPart(p: string): string {
+  return p.includes("#") ? ` + (/^#!?\\//.test(u.hash) ? u.hash.replace(/\\?.*$/, '') : '')` : "";
 }
 
 /** seed の関数の終わり: テストの終わりにログアウトする操作を予約する（確認ダイアログは OK。すでにログアウト済み・ウィンドウが閉じていれば何もしない） */

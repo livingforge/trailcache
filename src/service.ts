@@ -5,6 +5,7 @@
  * API 直結モード（src/api-mode.ts）と同じブラウザツール・中間表現・イベントログを使うので、ダッシュボードも共通。
  */
 import fs from "node:fs";
+import { MissingSecretError, rememberSecretRefs, resolveSecret, scrub } from "./secrets.ts";
 import path from "node:path";
 import { chromium, type Browser } from "@playwright/test";
 import { z } from "zod";
@@ -33,7 +34,7 @@ import { renderMarkdown } from "./report.ts";
 import { addNote, DECISION_LABEL, DECISIONS, generationBlockedReason, readNotes, readReview, writeReview, type Decision, type ReviewEntry } from "./review.ts";
 import { destinationChoices, renderChoices } from "./destinations.ts";
 import { FinishShape, ScenarioSchema, type ExplorationReport, type FinishInput, type Scenario } from "./schema.ts";
-import { deleteSeed, getSeed, listSeeds, saveSeed, SEED_NAME, seedCallCode, type Seed } from "./seeds.ts";
+import { deleteSeed, getSeed, listSeeds, saveSeed, SEED_NAME, seedCallCode, seedsModulePath, writeSeedsModule, type Seed } from "./seeds.ts";
 import { loginKey } from "./login-lock.ts";
 import { parseSpecDetailed, readSpecText, specPreamble } from "./spec-parser.ts";
 import { readTestIndex, recordTest } from "./test-index.ts";
@@ -54,6 +55,8 @@ interface Run {
   genStatus: Map<string, string>;
   /** ログインの seed を探索担当に任せる仕事（key: LOGIN-<name>）。runs/<RUN>/login-tasks.json */
   loginTasks: Record<string, LoginTask>;
+  /** 最後の auto-gen で、機械では通らず生成担当が必要になったシナリオ */
+  needGenerator?: string[];
 }
 interface Live {
   session: BrowserSession;
@@ -177,7 +180,9 @@ const schemas: Record<string, z.ZodType> = {
 export const COMMANDS = Object.keys(schemas);
 
 /** 応答を待ち時間で区切るコマンド（どれもテストの実行やブラウザ操作をまとめて行い、数分かかることがある） */
-const SLICED = new Set(["prepare", "auto-gen", "triage", "replay", "crawl", "test-all"]);
+// test（生成担当の 1 件の実行）も区切る: 遅い画面のテストは 2 分を超え、Bash がバックグラウンドに回すと、
+// 生成担当が終わった後もその実行が残り、親（claude -p）が終了しなくなる
+const SLICED = new Set(["prepare", "auto-gen", "triage", "replay", "crawl", "test-all", "test"]);
 
 interface Job {
   promise: Promise<void>;
@@ -187,6 +192,46 @@ interface Job {
 
 const ok = (text: string): CmdResult => ({ text, isError: false });
 const fail = (text: string): CmdResult => ({ text, isError: true });
+
+export interface ScenarioSnapshot {
+  id: string;
+  title: string;
+  /** 探索の結果（pending: まだ / exploring: 探索中） */
+  explore: "pending" | "exploring" | ExplorationReport["feasibility"];
+  /** 探索の方式（replay: LLM なしの再生 / agent: 探索担当 / llm: API 直結） */
+  mode?: ExplorationReport["mode"];
+  summary?: string;
+  assumptions: string[];
+  openQuestions: string[];
+  seed?: string;
+  /** 既存のテストの仕分け（kept / fixme / broken / changed / new） */
+  triage?: string;
+  /** レビューの判断（approve / reexplore / exclude） */
+  review?: string;
+  /** 生成の状態（passed / passed(patch) / fixme / failing(N) / failed など） */
+  generate?: string;
+  /** 生成テストのファイル（あれば） */
+  testFile?: string;
+}
+
+/** 探索担当・生成担当（LLM）が必要な仕事 */
+export interface AgentTaskRef {
+  ref: string;
+  role: "explorer" | "generator";
+  /** scenario: シナリオ / login: ログインの seed を作る / map: ボタンの分類 */
+  kind: "scenario" | "login" | "map";
+}
+
+export interface RunSnapshot {
+  runId: string;
+  dir: string;
+  scenarios: ScenarioSnapshot[];
+  /** ログインの seed を探索担当に任せた仕事 */
+  logins: { ref: string; name: string; status: string; note?: string }[];
+  agentTasks: AgentTaskRef[];
+  /** prepare の仕分け・リプレイが済んでいる */
+  prepared: boolean;
+}
 
 export class TrailcacheService {
   private runs = new Map<string, Run>();
@@ -215,6 +260,14 @@ export class TrailcacheService {
    * エージェントの Bash は 1 回 2 分で打ち切られてバックグラウンドに回るので、その前に必ず返すため（waitSec 0 で最後まで待つ）
    */
   async dispatch(cmd: string, rawArgs: unknown, o: { waitSec?: number } = {}): Promise<CmdResult> {
+    const r = await this.dispatchRaw(cmd, rawArgs, o);
+    // 秘密の値（env:NAME の中身）が画面・テストの出力から入っていたら、env:NAME に置き換えて返す
+    return { ...r, text: scrub(r.text) };
+  }
+
+  private async dispatchRaw(cmd: string, rawArgs: unknown, o: { waitSec?: number } = {}): Promise<CmdResult> {
+    // 引数の env:NAME（利用者の JSON・seed-login --password など）の名前を覚える。CLI は次から、その環境変数をサーバーに渡す
+    rememberSecretRefs(JSON.stringify(rawArgs ?? {}));
     const schema = schemas[cmd];
     if (!schema) return fail(`unknown command: ${cmd}（${CLI} help）`);
     const parsed = schema.safeParse(rawArgs);
@@ -352,6 +405,7 @@ export class TrailcacheService {
       list = parsed.scenarios;
     }
     const context = givenContext?.trim() || (specText !== undefined ? specPreamble(specText) : "");
+    rememberSecretRefs(`${context}\n${specText ?? ""}`);
     if (users?.length) {
       const missing = credentialsNotInSpec(users, [context, specText ?? "", JSON.stringify(list)]);
       if (missing.length) return fail(credentialsError(missing));
@@ -414,20 +468,8 @@ export class TrailcacheService {
    *   - seed を作るシナリオ・同じ手順で始まるシナリオの元になるシナリオを先に
    *   - リプレイが複数失敗しているときは、まず 1 件だけ直して replay をやり直す（同じ変更を 1 回だけ直す）
    */
-  private renderOrder(run: Run, plan: Plan): string {
-    const need = this.needExploring(run);
-    if (!need.length) return `## 探索の順番\n探索が必要なシナリオはありません（${CLI} report ${run.id} へ）`;
-    const rp = readReplayState(run.dir);
-    const failed = rp.failed.filter((id) => need.includes(id));
-    const prompt = `プロンプトは「<SID>@${run.id} を探索してください。」だけ`;
-    if (failed.length >= 2 && rp.runs < 2)
-      return (
-        `## 探索の順番\n` +
-        `リプレイが失敗したシナリオが ${failed.length} 件あります（${failed.join(", ")}）。同じ画面の変更が原因かもしれないので、まず 1 件だけ直します。\n` +
-        `1. trailcache-explorer を ${failed[0]} だけ起動する（${prompt}）\n` +
-        `2. 終わったら ${CLI} replay ${run.id} をもう一度実行する（直した対象の置き換えが、ほかのシナリオに LLM なしで当たる）\n` +
-        `3. ${CLI} plan ${run.id} で残りの順番を見る`
-      );
+  /** 探索の段（段の中は並列、段は順に）。seed を作るシナリオを先に、同じ ID で同時にログインしない設定なら同じ利用者を別の段に */
+  private exploreWaves(plan: Plan, need: string[]): string[][] {
     const seeds = listSeeds();
     // 前提の seed がすでにあるなら、作る役のシナリオを待たなくてよい
     const byDeps = wavesOf(need, plan, (sid, dep) => plan.scenarios[sid]?.prefix?.donor === dep || !seedForScenario(plan, sid, seeds));
@@ -458,6 +500,37 @@ export class TrailcacheService {
           }
           return bins.map((b) => b.ids);
         });
+    return waves;
+  }
+
+  /**
+   * 探索の順番（src/api.ts が使う）。リプレイが 2 件以上失敗していれば、まず 1 件だけ（first）探索して replay し直す（同じ画面の変更なら、ほかは LLM なしで直る）
+   */
+  exploreOrder(runId: string): { first?: string; waves: string[][] } {
+    const run = this.getRun(runId);
+    const need = this.needExploring(run);
+    const rp = readReplayState(run.dir);
+    const failed = rp.failed.filter((id) => need.includes(id));
+    if (failed.length >= 2 && rp.runs < 2) return { first: failed[0], waves: [[failed[0]]] };
+    return { waves: need.length ? this.exploreWaves(this.planOf(run), need) : [] };
+  }
+
+  private renderOrder(run: Run, plan: Plan): string {
+    const need = this.needExploring(run);
+    if (!need.length) return `## 探索の順番\n探索が必要なシナリオはありません（${CLI} report ${run.id} へ）`;
+    const rp = readReplayState(run.dir);
+    const failed = rp.failed.filter((id) => need.includes(id));
+    const prompt = `プロンプトは「<SID>@${run.id} を探索してください。」だけ`;
+    if (failed.length >= 2 && rp.runs < 2)
+      return (
+        `## 探索の順番\n` +
+        `リプレイが失敗したシナリオが ${failed.length} 件あります（${failed.join(", ")}）。同じ画面の変更が原因かもしれないので、まず 1 件だけ直します。\n` +
+        `1. trailcache-explorer を ${failed[0]} だけ起動する（${prompt}）\n` +
+        `2. 終わったら ${CLI} replay ${run.id} をもう一度実行する（直した対象の置き換えが、ほかのシナリオに LLM なしで当たる）\n` +
+        `3. ${CLI} plan ${run.id} で残りの順番を見る`
+      );
+    const seeds = listSeeds();
+    const waves = this.exploreWaves(plan, need);
     const why = (sid: string) => {
       const sp = plan.scenarios[sid];
       const notes = [
@@ -674,6 +747,42 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
     return ok(lines.join("\n"));
   }
 
+  /**
+   * run の今の状態を、プログラムから読める形で返す（src/api.ts が使う。status コマンドの構造化版）。
+   * agentTasks: 機械では済まず、探索担当・生成担当（LLM）が必要な仕事
+   */
+  snapshot(runId: string): RunSnapshot {
+    const run = this.getRun(runId);
+    const review = readReview(run.dir);
+    const triage = readTriage(run.dir).results;
+    const prep = readJson<PrepareState>(path.join(run.dir, "prepare.json"), { triage: false, replay: false, logins: {}, crawls: 0, mapPending: false });
+    const scenarios = run.scenarios.map((s): ScenarioSnapshot => {
+      const file = path.join(run.dir, "exploration", `${s.id}.json`);
+      const rep = fs.existsSync(file) ? (JSON.parse(fs.readFileSync(file, "utf8")) as ExplorationReport) : undefined;
+      const testFile = path.join(config.testsDir, `${s.id}.spec.ts`);
+      return {
+        id: s.id,
+        title: s.title,
+        explore: rep ? rep.feasibility : this.live.has(`${run.id}/${s.id}`) ? "exploring" : "pending",
+        ...(rep
+          ? { mode: rep.mode, summary: rep.summary, assumptions: rep.assumptions, openQuestions: rep.openQuestions, seed: rep.seed }
+          : { assumptions: [], openQuestions: [] }),
+        ...(triage[s.id] ? { triage: triage[s.id].state } : {}),
+        ...(review[s.id] ? { review: review[s.id].decision } : {}),
+        ...(run.genStatus.has(s.id) ? { generate: run.genStatus.get(s.id) } : {}),
+        ...(fs.existsSync(testFile) ? { testFile } : {}),
+      };
+    });
+    const logins = Object.entries(run.loginTasks).map(([sid, t]) => ({ ref: `${sid}@${run.id}`, name: t.name, status: t.status, ...(t.note ? { note: t.note } : {}) }));
+    const agentTasks: AgentTaskRef[] = [
+      ...logins.filter((l) => l.status === "pending").map((l) => ({ ref: l.ref, role: "explorer" as const, kind: "login" as const })),
+      ...(prep.mapPending && prep.crawls === 1 ? [{ ref: `${MAP_SID}@${run.id}`, role: "explorer" as const, kind: "map" as const }] : []),
+      ...this.needExploring(run).filter((sid) => !this.live.has(`${run.id}/${sid}`)).map((sid) => ({ ref: `${sid}@${run.id}`, role: "explorer" as const, kind: "scenario" as const })),
+      ...(run.needGenerator ?? []).filter((sid) => !/^(passed|fixme)/.test(run.genStatus.get(sid) ?? "")).map((sid) => ({ ref: `${sid}@${run.id}`, role: "generator" as const, kind: "scenario" as const })),
+    ];
+    return { runId: run.id, dir: run.dir, scenarios, logins, agentTasks, prepared: prep.triage && prep.replay };
+  }
+
   // ---- 探索 ----------------------------------------------------------------------
 
   /**
@@ -812,6 +921,15 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
    * 探索担当に任せる手順を返す（LLM は機械の手が止まった所だけで使う）
    */
   private async seedLogin(a: { name: string; user: string; password: string; path?: string; covers?: string; run_id?: string }): Promise<CmdResult> {
+    // env:NAME の参照先が無ければ、ブラウザを開く前に止める（探索担当に任せても入力できない）
+    for (const v of [a.user, a.password]) {
+      try {
+        resolveSecret(v);
+      } catch (err) {
+        if (err instanceof MissingSecretError) return fail(`seed '${a.name}' を作れません: ${err.message}`);
+        throw err;
+      }
+    }
     const covers = a.covers ?? `${a.name}でログイン済み`;
     const run = a.run_id ? this.getRun(a.run_id) : undefined;
     const sid = loginSid(a.name);
@@ -1173,6 +1291,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
     const reviewMd =
       review && (review.comment || answers?.length) ? `\n\n## レビューでの回答・コメント（テストに反映すること）\n${[review.comment && `- ${review.comment}`, ...(answers ?? [])].filter(Boolean).join("\n")}` : "";
     const { draft, pomNote } = this.draftWithPom(run, report);
+    const tourMd = interruptNote(report);
     const suiteFail = readSuite(run.dir).results[sid];
     const draftFail = this.draftFailures.get(`${runId}/${sid}`);
     const existing = path.join(config.testsDir, `${sid}.spec.ts`);
@@ -1194,7 +1313,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
           `- よくある原因: 実行のたびに変わる値（申請番号など）を書き写している → 画面から読み取って変数にする / 待ちが足りない → expect で待つ / データが前の実行の影響を受けている → 仕様の共通事項の初期化を test.beforeEach で呼ぶ\n` +
           `- ロケーターとアサーションは検証済みのもの。発明しない・弱めない\n\n` +
           (run.context.trim() ? `## 仕様の共通事項（テスト環境・データの初期化・テストユーザーなど）\n${run.context.trim()}\n\n` : "") +
-          `## シナリオ\n${JSON.stringify(report.scenario)}\n\n## 探索の結果: ${report.feasibility} — ${report.summary}${reviewMd}\n\n` +
+          `## シナリオ\n${JSON.stringify(report.scenario)}\n\n## 探索の結果: ${report.feasibility} — ${report.summary}${reviewMd}${tourMd}\n\n` +
           `## ドラフトの実行結果（失敗）\n${draftFail.output.slice(-3000)}` +
           (draftFail.errorContext ? `\n\n## 失敗時点のページ（error-context）\n${draftFail.errorContext.slice(0, 3000)}` : ""),
       );
@@ -1204,7 +1323,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
         `- 失敗したら出力を読み、Edit で必要な箇所だけ直して再実行する（修正は最大2回）。失敗時点のページ（error-context）は出力に含まれる\n` +
         `${referenceSection("生成")}\n\n` +
         (run.context.trim() ? `## 仕様の共通事項（テスト環境・データの初期化・テストユーザーなど）\n${run.context.trim()}\n\n` : "") +
-        `## 探索レポート\n${JSON.stringify(reportForLLM(report), null, 2)}${reviewMd}\n\n` +
+        `## 探索レポート\n${JSON.stringify(reportForLLM(report), null, 2)}${reviewMd}${tourMd}\n\n` +
         `## 決定的ドラフト（検証済みコードを並べたもの）${pomNote}\n\`\`\`ts\n${draft}\`\`\`${suiteMd}`,
     );
   }
@@ -1212,6 +1331,8 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
   /** 画面マップから Page Object を作り直し、それを使ったドラフトを返す（TRAILCACHE_POM=0 なら素のドラフト） */
   private draftWithPom(run: Run, report: ExplorationReport): { draft: string; pomNote: string } {
     const reset = this.planOf(run).reset;
+    // seed の関数（tests/seeds/index.ts）は save-seed のときに書き出す。生成物の置き場所を変えた後などで無ければ、知識から書き出し直す
+    if (!fs.existsSync(seedsModulePath())) writeSeedsModule();
     if (!config.pom) return { draft: draftTest(report, { reset }), pomNote: "" };
     const model = buildPom();
     writePom(model);
@@ -1517,6 +1638,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
         lines.push(`- ${s.id}: ${how}では通らない → 生成担当へ（${r.text.split("\n")[0].slice(0, 160)}）`);
       } else lines.push(`- ${s.id}: ${r.text.split("\n")[0]}`);
     }
+    run.needGenerator = needGenerator;
     const passed = lines.filter((l) => /PASSED|PATCHED PASSED|fixme|kept/.test(l)).length;
     return ok(
       `LLM なしの生成: ${passed} 件が完了、生成担当が必要 ${needGenerator.length} 件${waiting.length ? `、レビュー待ち ${waiting.length} 件` : ""}\n${lines.join("\n")}\n` +
@@ -1776,4 +1898,19 @@ interface PrepareState {
 /** replay の結果（何回実行したか・失敗したシナリオ）。探索の順番を決めるのに使う。runs/<RUN>/replay.json */
 function readReplayState(runDir: string): { runs: number; failed: string[] } {
   return readJson(path.join(runDir, "replay.json"), { runs: 0, failed: [] });
+}
+
+/**
+ * 使う seed が覚えている、ログインの後に出ることがある案内（seed.interrupts）。seed の関数が出たら閉じるので、
+ * Generator がシナリオごとに閉じる操作（Escape・「スキップ」）を書き足さないように伝える。無ければ ""
+ */
+function interruptNote(report: ExplorationReport): string {
+  const names = new Set([...(report.seed ? [report.seed] : []), ...report.steps.flatMap((st) => [...st.code.matchAll(/await seeds\['([^']+)'\]/g)].map((m) => m[1]))]);
+  const dialogs = [...new Set([...names].flatMap((n) => (getSeed(n)?.interrupts ?? []).map((it) => it.dialog)))];
+  if (!dialogs.length) return "";
+  return (
+    `\n\n## ログインの後に出る案内（テストに閉じる操作を書かない）\n` +
+    `- ${dialogs.map((d) => `「${d}」`).join("・")} は、ログインの後に出ることがある（出るかどうかはデータの状態で変わる）\n` +
+    `- tests/seeds の seed の関数が、案内が出たら閉じる（page.addLocatorHandler）。テストの中で閉じる操作（Escape・「スキップ」「閉じる」のクリック・出ているかの if）を書かない`
+  );
 }

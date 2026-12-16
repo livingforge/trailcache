@@ -121,7 +121,7 @@ trailcache/                       ← コミットする
 - **Vitest・Jest** は既定で `*.spec.ts` を拾うので、`trailcache/**` を除外してください（Vitest: `exclude: [...configDefaults.exclude, "trailcache/**"]`、Jest: `testPathIgnorePatterns` に `"<rootDir>/trailcache/"`）。
 - **TypeScript**: 生成テストは拡張子付きの import（`'../pages/index.ts'`）を使います。プロジェクトの `tsconfig.json` の `exclude` に `trailcache` を足してください。
 - **`@playwright/test` が 1.66 未満**だと npm が ERESOLVE で止まります。`--force` などで押し切らず、Playwright を上げてよいか確かめてください。
-- **テストユーザーのパスワードは知識と生成テストに平文で残ります**（どちらもコミットする）。テスト専用のアカウントを使ってください。
+- **テストユーザーのパスワード**は、そのまま書くと知識と生成テストに平文で残ります（どちらもコミットする）。`env:NAME` で環境変数から渡すと残りません（下の「パスワードをファイルに残さない」）。どちらにしてもテスト専用のアカウントを使ってください。
 - **データの共有**: 生成テストはテストユーザーとサーバー側のデータを共有するので、既定は1ワーカーで順に実行します。探索は最大3並列で同じアプリを操作します（下の「既知の制約」）。
 - **Codex・GitHub Copilot**: 置き場所と書式は 2026-12 時点の公式ドキュメントに基づきますが、実機での動作は未確認です。Codex はカスタムエージェントごとのツール制限を書けないので、文面の指示だけで縛っています。
 
@@ -184,6 +184,50 @@ trailcache explore specs/xxx.md --no-replay  # 全部 LLM で探索し直す
 ```
 
 > Claude Code の `/login` が期限切れ間近と警告された場合は、先に `/login` を実行してください（そのままだと Claude Code が `ant` のサインインに切り替わり、Console 組織で課金されることがあります）。
+
+パスワードをファイルに残さない: 仕様・テストユーザーの JSON・`seed-login --password` にパスワードの代わりに `env:NAME`（環境変数 NAME への参照）と書くと、
+入力する瞬間だけ環境変数の中身を入れます。seed・探索の記録・リプレイには `env:NAME`、生成テストのコードには `process.env.NAME!` として残り、
+画面のスナップショット・コマンドの出力・ログに中身が出たら `env:NAME` に置き換えます。秘密の値を入力したセッションのトレースは残さず、
+trailcache が実行する生成テストもトレースを取りません。生成テストを自分で実行する（`npx playwright test -c trailcache/playwright.config.ts`）ときも同じ環境変数を設定してください
+（`trace` を取る設定だと、失敗したテストのトレースには中身が入ります）。詳しくは `trailcache help` の「秘密の値」。
+
+### (C) TypeScript から使う
+
+エージェントを使わず、プログラムから探索・生成を動かせます。テストユーザーや秘密の値はコードから渡します。
+
+```bash
+npm install -D @anthropic-ai/sdk   # 任意の依存。Claude API に任せるときだけ（llm: false なら不要）
+```
+
+```ts
+import { Trailcache } from "trailcache";
+
+const tc = await Trailcache.create({
+  baseURL: "http://localhost:3000",
+  secrets: { SATO_PASSWORD: await vault.get("sato") }, // env:SATO_PASSWORD で参照する（ファイルに残らない）
+  log: console.log,                                     // 進み具合（省略すると表示しない）
+});
+try {
+  const result = await tc.run({
+    spec: "specs/orders.md",                            // または scenarios: [...] と context
+    users: [{ name: "sato", user: "sato@example.com", password: "env:SATO_PASSWORD", labels: ["佐藤"] }],
+  });
+  for (const s of result.scenarios) console.log(s.id, s.explore, s.generate, s.testFile);
+} finally {
+  await tc.close();
+}
+```
+
+- `run()` は `start` → `prepare` → `explore` → `generate` を続けて行います。それぞれ個別にも呼べ、戻り値は run の状態（`RunSnapshot`）です。
+  `status(runId)` で今の状態、`command(name, args)` で CLI と同じコマンドを実行できます（例: `command("review", { run_id, scenario_id: "S1", decision: "approve" })`）。
+- CLI と同じサービスを同じプロセスで動かします（常駐サーバー・サブエージェントは使いません）。機械で済まない所
+  （推定でログインできない利用者・未分類のボタン・リプレイで通らないシナリオの探索・ドラフトで通らないテストの生成）は、
+  サブエージェントと同じ手順書（`templates/explorer.md`・`generator.md`）で Claude API に任せます（認証は `ant auth login` か `ANTHROPIC_API_KEY`。`anthropic` オプションでクライアントを渡せます）。
+  `llm: false` を渡すと任せずに止まり、残った仕事は `agentTasks` に出ます（`runAgent(ref, role)` で 1 つずつ動かせます）。
+- テストユーザーのパスワードにそのままの文字列を渡すと、環境変数 `TRAILCACHE_PASSWORD_<NAME>` に入れて `env:` の参照に置き換えます（ファイルに残りません。`passwords: "literal"` でそのまま使う）。
+  生成テストを自分で実行するときは、同じ環境変数を設定してください。コードから渡したテストユーザーは仕様に書かれていなくても使います。
+- 設定（`baseURL`・`knowledgeDir`・`outDir`・`runsDir`・`allowedOrigins`・`loginPath`・`otp` など）は環境変数・設定ファイルの代わりにオプションで渡します。
+  1 プロセスで同時に作れるのは 1 つです（内部の設定と環境変数を書き換えるため）。
 
 ### CLI の主なコマンド
 
@@ -452,9 +496,13 @@ npm pack             # trailcache-<版>.tgz
 
 ```
 bin/trailcache.mjs  trailcache CLI（薄いクライアント。plain JS で起動が速い）。dist/ のサーバーを起動して、コマンドを送る
+bin/cli-args.mjs    CLI の引数 → サービスのコマンド（CLI と、API の探索担当・生成担当で共通。型は cli-args.d.mts）
 bin/init.mjs        init（設定ファイル・専用の Playwright 設定と、ツールごとのスキル・カスタムエージェントの書き出し。スキルには README.md と LICENSE も写す）
 templates/          スキル（SKILL.md・setup.md）・探索担当・生成担当の文面と Playwright 設定の正本（init が {{cli}} を呼び出し方に置き換える）
 src/
+  index.ts / api.ts TypeScript から使う API（Trailcache。start / prepare / explore / generate / run）
+  agent-runner.ts   探索担当・生成担当を、サブエージェントと同じ手順書で Claude API に任せる（CLI のコマンドを 1 つのツールにする）
+  secrets.ts        秘密の値（env:NAME）の解決・コードへの書き出し・出力からの置き換え
   cli-reference.md  コマンドリファレンス（help / begin / gen-input の出力で共用）
   server.ts         常駐サーバー（ブラウザ保持 + ダッシュボード + コマンド API + レビュー API）
   service.ts        エージェント向けコマンドの実装

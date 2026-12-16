@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { Browser, BrowserContext, Dialog, Frame, Page, Request, Response, Route } from "@playwright/test";
 import { BrowserSession, emitMapUpdate, emitPosition } from "./browser-tools.ts";
-import { basePath, config, entryPath } from "./config.ts";
+import { appLocation, basePath, config, entryPath, hashRoute } from "./config.ts";
 import { EventLog } from "./events.ts";
 import { buttonLabel, dataKey, isProbeTarget, noteButtons, probeCandidatesOn, recordProbe, type ButtonEntry, type ProbeEffect } from "./buttons.ts";
 import { toCode, toLocator, type LocatorSpec } from "./locator.ts";
@@ -699,14 +699,14 @@ async function probeButton(
     const popup = u.origin === appOrigin ? await captureScreen(opened[0]) : undefined;
     for (const p of opened) await p.close().catch(() => {});
     return u.origin === appOrigin
-      ? { effect: "opened_tab", to: u.pathname + u.search, ...(popup ? { popup } : {}) }
+      ? { effect: "opened_tab", to: appLocation(u), ...(popup ? { popup } : {}) }
       : { effect: "opened_tab", note: `アプリの外を新しいタブで開く（${u.origin}）` };
   }
   const u = new URL(page.url());
   if (page.url() !== urlBefore && o.seeded && (await isLoginScreen(page))) return { effect: "logged_out", to: screenKey(u.href) };
   if (u.origin !== appOrigin) return { effect: "navigated", note: `アプリの外に移る（${u.origin}）` };
   const b4 = new URL(urlBefore);
-  if (urlPattern(u.pathname + u.search) !== urlPattern(b4.pathname + b4.search)) return { effect: "navigated", to: u.pathname + u.search };
+  if (urlPattern(appLocation(u)) !== urlPattern(appLocation(b4))) return { effect: "navigated", to: appLocation(u) };
   const { snap } = await readSnapshot(page);
   return { effect: "no_change", snapshot: parseAria(snap), hrefsBefore };
 }
@@ -1087,7 +1087,7 @@ async function crawlOne(
           }
           if (to.origin !== origin) continue;
           if (DANGEROUS.test(l.url) || DANGEROUS.test(l.target.name ?? "")) continue;
-          const p = to.pathname + to.search;
+          const p = appLocation(to);
           const code = `${before}await ${toCode(l.target)}.click();${blank.has(to.href) ? " // 新しいページで開く" : ""}`;
           if (links.some((x) => x.to === p && x.code === code)) continue;
           links.push({ code, to: p, target: l.target, nav: l.nav });
@@ -1449,7 +1449,8 @@ const EXTRA_AUTH_TEXT = /確認コード|認証コード|ワンタイム|セキ�
 
 /** ログインの後の画面が二段階認証の入力なら、その手掛かり。違えば空文字 */
 export async function extraAuthStep(page: Page): Promise<string> {
-  const p = new URL(page.url()).pathname;
+  const u = new URL(page.url());
+  const p = u.pathname + hashRoute(u.hash, false);
   if (EXTRA_AUTH_PATH.test(p)) return "URL が二段階認証の画面";
   const snap = await page.locator("body").ariaSnapshot({ timeout: 5_000 }).catch(() => "");
   const hit = snap.split("\n").find((l) => /^\s*- (heading|textbox|spinbutton)\b/.test(l) && EXTRA_AUTH_TEXT.test(l));
@@ -1558,7 +1559,7 @@ export async function seedLogin(
     const waits = new Map<number, string>();
     const waitKey = (href: string) => {
       const u = new URL(stableUrl(href), config.baseURL);
-      return isAppUrl(u.href) ? u.pathname : u.host + u.pathname;
+      return isAppUrl(u.href) ? u.pathname + hashRoute(u.hash, false) : u.host + u.pathname;
     };
     /** 操作して、URL と通信が落ち着くまで待つ（リダイレクトの連鎖・ログインを確かめてからの移動も待つ）。通った URL を返す */
     const settled = async (name: string, input: Record<string, unknown>) => {

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { config } from "./config.ts";
+import { config, hashRoute } from "./config.ts";
 import { toCode, type LocatorSpec } from "./locator.ts";
 import type { RecordedStep } from "./schema.ts";
 
@@ -396,8 +396,9 @@ export function urlPattern(u: string): string {
   let search = "";
   try {
     const url = new URL(u, "http://x");
-    // ;jsessionid=… のような区切りの中のパラメーター（毎回変わる）は画面の区別に使わない
-    p = url.pathname.replace(/;[^/]*/g, "");
+    // ;jsessionid=… のような区切りの中のパラメーター（毎回変わる）は画面の区別に使わない。
+    // ハッシュで画面を切り替えるアプリは、ハッシュの道（#/c/general）もパスの続きとして扱う（/#/c/general）
+    p = url.pathname.replace(/;[^/]*/g, "") + hashRoute(url.hash, false);
     search = url.search;
     if (/^https?:\/\//i.test(u) && url.origin !== appOrigin()) host = url.host;
   } catch {}

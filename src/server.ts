@@ -9,6 +9,7 @@
  * Origin の一致を要求する。全リクエストで Host ヘッダーも確認する（DNS rebinding で他サイトから読まれないように）。
  */
 import http from "node:http";
+import { applySecretEnv } from "./secrets.ts";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -75,7 +76,9 @@ const server = http.createServer(async (req, res) => {
     lastActivity = Date.now();
     inFlight++;
     try {
-      const body = JSON.parse((await readBody(req)) || "{}") as { cmd?: string; args?: unknown; wait_sec?: number };
+      const body = JSON.parse((await readBody(req)) || "{}") as { cmd?: string; args?: unknown; wait_sec?: number; env?: unknown };
+      // CLI が渡す、秘密の値の環境変数（env:NAME の参照先）。サーバーの起動後に設定・変更した値も使えるようにする
+      applySecretEnv(body.env);
       const result = await service.dispatch(String(body.cmd ?? ""), body.args ?? {}, typeof body.wait_sec === "number" ? { waitSec: body.wait_sec } : {});
       return json(res, 200, result);
     } catch (err) {

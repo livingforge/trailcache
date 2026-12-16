@@ -31,7 +31,8 @@ export const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)
 /** 案内文に出す CLI の呼び出し方。bin/trailcache.mjs が決めて環境変数で渡す（利用者のプロジェクトでは node node_modules/trailcache/bin/trailcache.mjs） */
 export const CLI = process.env.TRAILCACHE_CMD ?? "node bin/trailcache.mjs";
 
-export const config = {
+/** 環境変数から設定を作る（import した時点で 1 回。API の configure は環境変数を変えてから reloadConfig で作り直す） */
+const fromEnv = () => ({
   /** 対象アプリの URL（trailcache.config.json の baseURL。CLI が環境変数に写す。未設定なら CLI が止める） */
   baseURL: process.env.BASE_URL ?? "",
   /**
@@ -74,8 +75,8 @@ export const config = {
   /** 生成テストが失敗したときにLLMで修正する回数 */
   maxFixAttempts: Number(process.env.TRAILCACHE_MAX_FIX ?? 2),
   headed: process.env.HEADED === "1",
-  /** 実行結果（run ごとのフォルダー）。捨ててよい */
-  runsDir: path.resolve(".trailcache", "runs"),
+  /** 実行結果（run ごとのフォルダー）。捨ててよい。TRAILCACHE_RUNS_DIR で変えられる */
+  runsDir: path.resolve(process.env.TRAILCACHE_RUNS_DIR ?? path.join(".trailcache", "runs")),
   ...outPaths(),
   /** run をまたいで蓄積する知識（seed 定義・画面マップ・リプレイ用キャッシュ）。リポジトリにコミットする */
   knowledgeDir: path.resolve(knowledgeRoot()),
@@ -86,7 +87,14 @@ export const config = {
   /** リプレイの自己修復で、置き換え表に無い対象を推定で置き換える（src/heal.ts。誤った要素を選ぶことがあるので既定は無効） */
   healGuess: process.env.TRAILCACHE_HEAL_GUESS === "1",
   dashboardPort: Number(process.env.DASHBOARD_PORT ?? 4300),
-};
+});
+
+export const config = fromEnv();
+
+/** 環境変数から設定を読み直す（同じオブジェクトを書き換えるので、import 済みの config にも反映される） */
+export function reloadConfig(): void {
+  Object.assign(config, fromEnv());
+}
 
 /**
  * アプリの入口（baseURL のパス。http://host/app/ なら /app/、パスが無ければ /）。crawl の開始位置と seed-login の入口の既定。
@@ -100,6 +108,18 @@ export function entryPath(): string {
     return "/";
   }
 }
+
+/**
+ * ハッシュで画面を切り替えるアプリ（#/c/general、#!/inbox）のハッシュ。画面の区別にパスと同じく使う。
+ * ページ内リンク（#section）は画面の区別に使わないので ""。withQuery: false でハッシュの中のクエリ（#/auth?token=…）を外す
+ */
+export function hashRoute(hash: string, withQuery = true): string {
+  if (!/^#!?\//.test(hash)) return "";
+  return withQuery ? hash : hash.replace(/\?.*$/, "");
+}
+
+/** アプリ内の場所: パス＋クエリ＋画面を切り替えるハッシュ（/#/c/general） */
+export const appLocation = (u: URL): string => u.pathname + u.search + hashRoute(u.hash);
 
 /** ログインを始める場所: 設定（TRAILCACHE_LOGIN_PATH）があればそこ、無ければアプリの入口 */
 export function loginEntry(): string {

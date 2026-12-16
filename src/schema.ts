@@ -40,6 +40,11 @@ export interface RecordedStep {
   from?: string;
   /** 記録の元になったツール呼び出し。LLM なしでそのまま再実行（リプレイ）できる */
   call?: ToolCall;
+  /**
+   * seed の直後に出ていた案内のダイアログ（最初のログインだけ、など）を閉じた操作なら、そのダイアログの名前。
+   * テストでは seed の関数が「出たら閉じる」（addLocatorHandler）ので、この操作はテストに書かない
+   */
+  dismisses?: string;
   screenshot?: string;
 }
 

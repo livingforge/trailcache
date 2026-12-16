@@ -7,10 +7,22 @@ import { client, common, zodHelpers } from "./llm.ts";
 import { q } from "./locator.ts";
 import { GENERATOR_RULES } from "./prompts.ts";
 import { GeneratedTestSchema, type ExplorationReport } from "./schema.ts";
-import { getSeed, seedCallCode, seedsImportPath, USES_OTP } from "./seeds.ts";
+import { getSeed, seedCallCode, seedsImportPath, seedsModulePath, USES_OTP } from "./seeds.ts";
 import { parseReset, type Plan } from "./plan.ts";
 import { pomImportPath, pomRewrite, type PageClass, type PomModel } from "./pom.ts";
 import { recordTest } from "./test-index.ts";
+import { missingSecretsInCode, scrub, scrubJson } from "./secrets.ts";
+
+/**
+ * seed の直後に出ていた案内を閉じた手順（dismisses）を外す。テストでは seed の関数が、案内が出たら閉じる（addLocatorHandler）。
+ * 案内を seed が覚えているときだけ外す（覚えていなければ、閉じる操作をテストに残す）
+ */
+export function withoutDismissals(report: ExplorationReport): ExplorationReport {
+  if (!report.steps.some((st) => st.dismisses !== undefined)) return report;
+  const names = new Set([...(report.seed ? [report.seed] : []), ...report.steps.flatMap((st) => [...st.code.matchAll(/await seeds\['([^']+)'\]/g)].map((m) => m[1]))]);
+  const handled = new Set([...names].flatMap((n) => (getSeed(n)?.interrupts ?? []).map((it) => it.dialog)));
+  return { ...report, steps: report.steps.filter((st) => st.dismisses === undefined || !handled.has(st.dismisses)) };
+}
 
 /**
  * 探索レポート → 決定的なドラフト（LLMなし）。
@@ -18,6 +30,7 @@ import { recordTest } from "./test-index.ts";
  * 通ればそのままテストにする（CLI の auto-gen）。落ちたものだけ生成担当（LLM）が直す。
  */
 export function draftTest(report: ExplorationReport, opts: { pom?: PomModel; reset?: Plan["reset"] } = {}): string {
+  report = withoutDismissals(report);
   const s = report.scenario;
   const blocked = report.feasibility === "blocked";
   // Page Object: 検証済みロケーターを tests/pages のメンバーに置き換える（置き換えられないものはそのまま）
@@ -59,7 +72,9 @@ export function draftTest(report: ExplorationReport, opts: { pom?: PomModel; res
       `});`,
       ``,
     );
-  out.push(`test${blocked ? ".fixme" : ""}(${q(`${s.id}: ${s.title}`)}, async ({ page }) => {`);
+  // 別の利用者のブラウザ（tab --user）を開く記録があれば、browser を受け取る
+  const fixtures = codes.some((c) => c.includes("browser.newContext(")) ? "{ page, browser }" : "{ page }";
+  out.push(`test${blocked ? ".fixme" : ""}(${q(`${s.id}: ${s.title}`)}, async (${fixtures}) => {`);
   // seed の呼び出しを先に（別ウィンドウで終わる seed は page を付け替えるので、Page Object はその後で作る）
   if (report.seed) out.push(`  // 前提${seed ? `（${seed.covers.join("、")}）` : ""}`, `  ${seedCallCode(report.seed)}`);
   for (const c of pageClasses) out.push(`  const ${c.varName} = new ${c.className}(page);`);
@@ -101,6 +116,7 @@ const GEN_SYSTEM = GENERATOR_RULES;
 
 export function reportForLLM(report: ExplorationReport) {
   // Generator に渡すのは必要最小限（スクショ・スナップショット・会話履歴は渡さない）
+  report = withoutDismissals(report);
   return {
     scenario: report.scenario,
     feasibility: report.feasibility,
@@ -216,7 +232,9 @@ const testResultsDir = (name: string) => path.resolve(".trailcache", "test-resul
 export async function runPlaywright(file: string, sid: string): Promise<{ passed: boolean; output: string; errorContext?: string }> {
   const outDir = testResultsDir(`gen-${sid}`);
   fs.rmSync(outDir, { recursive: true, force: true });
-  const cmd = `npx playwright test --config="${rel(ensurePlaywrightConfig())}" "${rel(file)}" --reporter=line --output="${rel(outDir)}"`;
+  const secrets = secretCheck([file]);
+  if (secrets.missing) return { passed: false, output: secrets.missing };
+  const cmd = `npx playwright test --config="${rel(ensurePlaywrightConfig())}" "${rel(file)}" --reporter=line --output="${rel(outDir)}"${secrets.used ? " --trace=off" : ""}`;
   const output = await new Promise<{ code: number; text: string }>((resolve) => {
     const p = spawn(cmd, { shell: true, windowsHide: true, env: { ...process.env, FORCE_COLOR: "0" } });
     let text = "";
@@ -224,10 +242,11 @@ export async function runPlaywright(file: string, sid: string): Promise<{ passed
     p.stderr.on("data", (d) => (text += d));
     p.on("close", (code) => resolve({ code: code ?? 1, text }));
   });
+  if (secrets.used) scrubResults(outDir);
   const ctxFile = findFile(outDir, "error-context.md");
   return {
     passed: output.code === 0,
-    output: output.text,
+    output: scrub(output.text),
     errorContext: ctxFile ? fs.readFileSync(ctxFile, "utf8") : undefined,
   };
 }
@@ -252,14 +271,21 @@ export async function runPlaywrightSuite(
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
   const json = path.join(outDir, "report.json");
-  const cmd = `npx playwright test --config="${rel(ensurePlaywrightConfig())}" ${files.map((f) => `"${rel(f)}"`).join(" ")} --workers=1 --reporter=line,json --output="${rel(outDir)}"`;
-  const output = await new Promise<string>((resolve) => {
+  const secrets = secretCheck(files);
+  if (secrets.missing) {
+    const results = new Map<string, SuiteFileResult>(files.map((f) => [path.resolve(f), { status: "failed", error: secrets.missing }]));
+    return { output: secrets.missing!, results, errorContexts: new Map() };
+  }
+  const cmd = `npx playwright test --config="${rel(ensurePlaywrightConfig())}" ${files.map((f) => `"${rel(f)}"`).join(" ")} --workers=1 --reporter=line,json --output="${rel(outDir)}"${secrets.used ? " --trace=off" : ""}`;
+  const raw = await new Promise<string>((resolve) => {
     const p = spawn(cmd, { shell: true, windowsHide: true, env: { ...process.env, FORCE_COLOR: "0", PLAYWRIGHT_JSON_OUTPUT_NAME: json, ...(o.actionTimeoutMs ? { TRAILCACHE_ACTION_TIMEOUT: String(o.actionTimeoutMs) } : {}) } });
     let text = "";
     p.stdout.on("data", (d) => (text += d));
     p.stderr.on("data", (d) => (text += d));
     p.on("close", () => resolve(text));
   });
+  if (secrets.used) scrubResults(outDir);
+  const output = scrub(raw);
   const results = new Map<string, SuiteFileResult>();
   const errorContexts = new Map<string, string>();
   type Spec = { title: string; file: string; tests: { status: string; results: { status: string; error?: { message?: string } }[] }[] };
@@ -293,6 +319,37 @@ export async function runPlaywrightSuite(
     if (failed && ctx) errorContexts.set(abs, fs.readFileSync(ctx, "utf8"));
   }
   return { output, results, errorContexts };
+}
+
+/**
+ * 秘密の値（process.env.NAME!）を使うテストか、その環境変数が設定されているか。
+ * 使うテストはトレースを取らない（入力の値と入力欄の中身がそのまま記録される）
+ */
+function secretCheck(files: string[]): { used: boolean; missing?: string } {
+  const code = [...files, seedsModulePath()].map((f) => (fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "")).join("\n");
+  const used = /process\.env\.[A-Za-z_][A-Za-z0-9_]*!/.test(code);
+  const missing = missingSecretsInCode(code);
+  return {
+    used,
+    missing: missing.length
+      ? `テストを実行できません: 環境変数 ${missing.join(", ")} が設定されていません（テストは env:NAME の値を process.env.NAME から読みます）。設定してから、同じコマンドをもう一度実行してください`
+      : undefined,
+  };
+}
+
+/** テストの結果（error-context.md には入力欄の中身が出る）の中の秘密の値を env:NAME に置き換え、トレースを消す */
+function scrubResults(dir: string): void {
+  if (!fs.existsSync(dir)) return;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) scrubResults(p);
+    else if (e.name === "trace.zip") fs.rmSync(p, { force: true });
+    else if (/\.(md|txt|json)$/.test(e.name)) {
+      const text = fs.readFileSync(p, "utf8");
+      const clean = e.name.endsWith(".json") ? scrubJson(text) : scrub(text);
+      if (clean !== text) fs.writeFileSync(p, clean);
+    }
+  }
 }
 
 function findFile(dir: string, name: string, dirFilter?: (dir: string) => boolean): string | undefined {

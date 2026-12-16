@@ -1,19 +1,20 @@
 import type { Healed } from "./heal.ts";
 import fs from "node:fs";
 import path from "node:path";
-import { expect, type Browser, type BrowserContext, type Dialog, type Download, type Frame, type Locator, type Page, type Request } from "@playwright/test";
+import { expect, type Browser, type BrowserContext, type Dialog, type Download, type ElementHandle, type Frame, type Locator, type Page, type Request } from "@playwright/test";
 import type Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
-import { config } from "./config.ts";
+import { appLocation, config, hashRoute } from "./config.ts";
 import { LocatorZ, q, toCli, toCode, toLocator, type LocatorSpec } from "./locator.ts";
 import type { EventLog } from "./events.ts";
 import type { DialogRecord, RecordedStep, ToolCall } from "./schema.ts";
 import { ID_SEGMENT, isScreenUrl, loadScreenMap, recordSteps, urlPattern, type MapDiff } from "./screen-map.ts";
-import { getSeed, listSeeds, saveSeed, SEED_NAME, seedCallCode, seedLogsOut, type Seed } from "./seeds.ts";
+import { closeWithin, getSeed, interruptClicks, interruptTrigger, type Interrupt, listSeeds, saveSeed, SEED_NAME, seedCallCode, seedLogsOut, type Seed } from "./seeds.ts";
 import { findLogout, pressLogout } from "./logout.ts";
 import { isLoginScreen } from "./auth-gate.ts";
 import { acquireLogin, loginKey, loginLabel, releaseLogin, seedIsExclusive } from "./login-lock.ts";
 import { otpCodes, otpSource, waitOtp } from "./otp.ts";
+import { MissingSecretError, resolveSecret, scrub, secretName, valueCode } from "./secrets.ts";
 
 /**
  * 探索用のブラウザツール群。公式 MCP との違い（トークン節約・精度のための工夫）:
@@ -67,7 +68,9 @@ export const SnapshotInput = z.object({
 });
 export const ProbeInput = z.object({ target: LocatorZ, intent: Intent });
 export const NavInput = z.object({
-  to: z.enum(["back", "forward", "reload"]).describe("back = ブラウザの「戻る」、forward = 「進む」、reload = 再読み込み"),
+  to: z
+    .enum(["back", "forward", "reload", "offline", "online"])
+    .describe("back = ブラウザの「戻る」、forward = 「進む」、reload = 再読み込み、offline / online = 通信を切る / 戻す（オフラインでの動きを確かめる手順）"),
   arrive: z.string().optional().describe("（指定しない。記録したときに着いた画面で、リプレイが同じ画面に着いたかを確かめるのに使う）"),
   dialog: DialogResponse,
   prompt_text: PromptText,
@@ -76,7 +79,7 @@ export const NavInput = z.object({
 });
 export const ActInput = z.object({
   target: LocatorZ.optional().describe("操作する要素。press だけは省略でき、そのときはフォーカスのある所にキーを送る（Escape でモーダルを閉じる、ショートカットなど）"),
-  action: z.enum(["click", "dblclick", "fill", "type", "press", "select", "check", "uncheck", "hover", "upload", "drag", "seek"]),
+  action: z.enum(["click", "dblclick", "rightclick", "fill", "type", "press", "select", "check", "uncheck", "hover", "upload", "drag", "seek"]),
   value: z
     .string()
     .optional()
@@ -116,6 +119,12 @@ export const CheckInput = z.object({
 export const TabInput = z.object({
   name: z.string().regex(PAGE_NAME).optional().describe("切り替える（close なら閉じる）ページ。page = 最初のページ、page1, page2 … = 開いた順。省略すると一覧"),
   close: z.boolean().optional().describe("そのページを閉じる"),
+  user: z
+    .string()
+    .regex(SEED_NAME)
+    .optional()
+    .describe("別のブラウザ（ログイン状態を共有しない）を開き、この seed の利用者としてログインして、そのページに切り替える。2 人の利用者を同時に動かす手順で使う"),
+  step: Step.optional(),
   intent: Intent,
 });
 export const UseSeedInput = z.object({
@@ -168,6 +177,7 @@ export const browserToolSpecs = [
     description:
       "ブラウザの「戻る」「進む」「再読み込み」。結果は URL の変化と画面差分。テストコード（goBack / goForward / reload）として記録される。" +
       "仕様が「ブラウザの戻るボタン」「再読み込み」と書いているときに使う（画面の中の「戻る」ボタンは act click）。" +
+      "offline / online は通信を切る・戻す（オフラインで投稿して、戻ったら送られる、などの手順）。" +
       "戻る・進むでは着いた画面の URL を確かめるコードも記録する。undo で記録から外した操作で開いた画面に着いたら、テストではその画面を通らないので実行しない。",
   },
   {
@@ -181,7 +191,8 @@ export const browserToolSpecs = [
     schema: ActInput,
     description:
       "要素を操作する。一致が1件のときだけ実行される。結果は URL の変化と画面差分（+追加/-削除された行）。成功した操作はテストコードとして記録される。" +
-      "dblclick はダブルクリック。press は target を省略するとフォーカスのある所にキーを送る。" +
+      "dblclick はダブルクリック。rightclick は右クリック（編集・削除などが右クリックのメニューにだけあるアプリ）。" +
+      "press は target を省略するとフォーカスのある所にキーを送る（type も同じく、フォーカスのある所に文字を打つ）。" +
       "新しいタブ・ウィンドウが開いたら自動でそちらに切り替わる。ダイアログが出る操作には dialog（と prompt_text）を指定する。" +
       "upload はファイルを添付（value にパス）、drag は to の要素へドラッグ＆ドロップ。操作でダウンロードが始まったら自動で保存される（check download_name / download_contains で検証）。",
   },
@@ -245,6 +256,90 @@ export interface ToolOutcome {
 }
 
 /** 1回の操作（goto / act / tab close）で起きたこと */
+/** 見えている見出し（ダイアログの中かどうか付き）。押す前と後で比べ、操作で現れた見出しを処理の終わりの目印にする */
+interface Heading {
+  name: string;
+  inDialog: boolean;
+}
+async function visibleHeadings(page: Page): Promise<Heading[]> {
+  return page
+    .evaluate(() => {
+      const out: { name: string; inDialog: boolean }[] = [];
+      for (const el of Array.from(document.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6, [role=heading]"))) {
+        const r = el.getBoundingClientRect();
+        if (!r.width || !r.height || getComputedStyle(el).visibility === "hidden" || el.closest("[aria-hidden=true]")) continue;
+        const name = (el.getAttribute("aria-label") ?? el.innerText ?? "").replace(/\s+/g, " ").trim();
+        if (name) out.push({ name, inDialog: !!el.closest("dialog, [role=dialog], [role=alertdialog]") });
+      }
+      return out;
+    })
+    .catch(() => [] as Heading[]);
+}
+
+/**
+ * 処理中を示す表示（「送信中…」「保存中」「Loading」など）の文言。お知らせの領域（role=status・aria-live・aria-busy）だけを見る。
+ * 送った直後に仮に出す表示（楽観的な表示）は、サーバーの応答で消えたり置き換わったりする。テストがその前に確かめると、
+ * サーバーが受け付けた結果ではなく仮の表示を見てしまうので、操作の直後に出て後で消えたものを待つ
+ */
+const BUSY_TEXT = /^(?:送信中|保存中|読み込み中|処理中|更新中|アップロード中|削除中|sending|saving|loading|processing|uploading|updating|deleting)(?![a-z])/i;
+async function busyStatusTexts(page: Page): Promise<string[]> {
+  if (page.isClosed()) return [];
+  const texts = await page
+    .evaluate(() => {
+      const out: string[] = [];
+      for (const el of Array.from(document.querySelectorAll<HTMLElement>("[role=status], [role=progressbar], [aria-busy=true], [aria-live]"))) {
+        const t = (el.innerText ?? "").replace(/\s+/g, " ").trim();
+        if (t && t.length <= 30) out.push(t);
+      }
+      return out;
+    })
+    .catch(() => [] as string[]);
+  return [...new Set(texts.filter((t) => BUSY_TEXT.test(t)))];
+}
+
+/** ダイアログの名前（aria-label、aria-labelledby の文言）。dialog 要素の中で計算する（page.evaluate / handle.evaluate で使う） */
+const DIALOG_NAME = `(d) => {
+  const by = (d.getAttribute("aria-labelledby") || "").split(/\\s+/).map((id) => document.getElementById(id)?.textContent || "").join(" ");
+  return (d.getAttribute("aria-label") || by || "").replace(/\\s+/g, " ").trim();
+}`;
+/** いま見えているダイアログ（role=dialog / alertdialog・開いている dialog 要素）の名前 */
+async function openDialogNames(page: Page): Promise<string[]> {
+  return page
+    .evaluate(`(() => {
+      const nameOf = ${DIALOG_NAME};
+      return [...document.querySelectorAll("[role=dialog], [role=alertdialog], dialog[open]")]
+        .filter((d) => d.getBoundingClientRect().width > 0)
+        .map(nameOf);
+    })()`)
+    .then((r) => r as string[], () => [] as string[]);
+}
+
+/** 要素が入っているダイアログ（role=dialog / alertdialog・dialog 要素）と、その名前。ダイアログの外なら null */
+async function dialogAround(loc: Locator): Promise<{ name: string; handle: ElementHandle } | null> {
+  const h = await loc
+    .evaluateHandle((el) => el.closest("[role=dialog], [role=alertdialog], dialog"), undefined, { timeout: 1_000 })
+    .catch(() => null);
+  const handle = h?.asElement();
+  if (!handle) {
+    await h?.dispose().catch(() => {});
+    return null;
+  }
+  const name = (await handle.evaluate(new Function("d", `return (${DIALOG_NAME})(d);`) as (d: Element) => string).catch(() => "")) ?? "";
+  return { name, handle: handle as ElementHandle };
+}
+
+/** 要素の文言（aria-label・入力欄の値・表示文字）。ページから外れていれば null */
+async function labelOf(h: ElementHandle): Promise<string | null> {
+  return h
+    .evaluate((el) => {
+      if (!el.isConnected) return null;
+      const e = el as HTMLElement;
+      const text = e.getAttribute("aria-label") ?? (e instanceof HTMLInputElement ? e.value : e.innerText) ?? "";
+      return text.replace(/\s+/g, " ").trim();
+    })
+    .catch(() => null);
+}
+
 interface OpEffects {
   /** 開いたページ（event: popup = 開いた元のページの popup イベント、page = コンテキストの page イベント） */
   opened: { name: string; opener: string; event: "popup" | "page" }[];
@@ -295,6 +390,8 @@ export class BrowserSession {
   private seq = 0;
   private shotSeq = 0;
   readonly tracePath: string;
+  /** 秘密の値（env:NAME）を入力した。トレースは、その時点で止めて残さない */
+  private secretUsed = false;
   readonly shotsDir: string;
 
   // ---- ページ（タブ・ウィンドウ）とダイアログ ----
@@ -321,6 +418,8 @@ export class BrowserSession {
   private savedSeq = 0;
   /** 応答待ちの fetch / XHR と、始まった時刻（操作で始まった通信が終わるのを待つため） */
   private pendingFetches = new Map<Request, number>();
+  /** 最後に fetch / XHR が始まった時刻（押した操作で通信が始まったかを見る） */
+  private lastFetchAt = 0;
   /** 今の操作中に表示されたダイアログ */
   private dialogLog: DialogRecord[] = [];
   /** 今の操作でのダイアログへの応答（act / goto の dialog 指定） */
@@ -374,11 +473,35 @@ export class BrowserSession {
   }
 
   async start(): Promise<void> {
+    this.context = await this.browser.newContext({ baseURL: this.opts.baseURL, viewport: { width: 1280, height: 800 } });
+    await this.prepareContext(this.context);
+    await this.context.tracing.start({ screenshots: true, snapshots: true, sources: false });
+    this.names.clear();
+    this.pageSeq = 0;
+    this.page = await this.context.newPage();
+    this.adopt(this.page, "page");
+    this.context.on("page", (p) => {
+      if (this.names.has(p) || this.quietPage) return;
+      this.adopt(p, `page${++this.pageSeq}`);
+      this.openedDuringOp.push(p);
+    });
+  }
+
+  /**
+   * seed を再生した直後のページの様子: どの seed か・そのとき出ていたダイアログ・その後の（ダイアログの外の）操作の数・
+   * ダイアログの中を押した記録（案内を閉じたと分かったら、まとめて「テストに書かない」にする）
+   */
+  private afterSeed = new Map<Page, { seed: string; dialogs: string[]; actions: number; inDialog: { seq: number; dialog: string }[] }>();
+
+  /** 別の利用者用に開いたブラウザ（tab --user。ログイン状態を共有しない） */
+  private extraContexts: BrowserContext[] = [];
+
+  /** コンテキストの共通の準備: 許可したオリジンへの限定・お知らせの記録・ダイアログ・通信の追跡 */
+  private async prepareContext(ctx: BrowserContext): Promise<void> {
     const origin = new URL(this.opts.baseURL).origin;
     const allowed = new Set([origin, ...config.allowedOrigins]);
-    this.context = await this.browser.newContext({ baseURL: this.opts.baseURL, viewport: { width: 1280, height: 800 } });
     // 探索範囲を対象アプリ（と許可したオリジン）に限定する（外部決済などへは出ない）
-    await this.context.route(
+    await ctx.route(
       (url) => !allowed.has(url.origin),
       (route) => {
         // 画面ごと止めた移動（未ログインで別ドメインの IdP に飛ばされたなど）は、案内できるよう宛先を覚える
@@ -390,30 +513,20 @@ export class BrowserSession {
         return route.abort("blockedbyclient");
       },
     );
-    await this.context.tracing.start({ screenshots: true, snapshots: true, sources: false });
     // 数秒で消えるお知らせ（トースト）の文言を、ページの中で覚えておく（LLM が次の操作を考える間に消えるので）
-    await this.context.addInitScript({ content: WATCH_LIVE_REGIONS });
-    this.names.clear();
-    this.pageSeq = 0;
-    this.page = await this.context.newPage();
-    this.adopt(this.page, "page");
+    await ctx.addInitScript({ content: WATCH_LIVE_REGIONS });
     // ダイアログはコンテキストで受ける（開いた直後のページが出すダイアログも取りこぼさない）
-    this.context.on("dialog", (d) => void this.onDialog(d.page() ?? this.page, d));
-    this.context.on("request", (r) => {
-      if (["fetch", "xhr"].includes(r.resourceType())) this.pendingFetches.set(r, Date.now());
+    ctx.on("dialog", (d) => void this.onDialog(d.page() ?? this.page, d));
+    ctx.on("request", (r) => {
+      if (["fetch", "xhr"].includes(r.resourceType())) this.pendingFetches.set(r, (this.lastFetchAt = Date.now()));
       if (["GET", "HEAD", "OPTIONS"].includes(r.method())) return;
       try {
         if (new URL(r.url()).origin === origin) this.lastWriteAt = Date.now();
       } catch {}
     });
     const done = (r: Request) => void this.pendingFetches.delete(r);
-    this.context.on("requestfinished", done);
-    this.context.on("requestfailed", done);
-    this.context.on("page", (p) => {
-      if (this.names.has(p) || this.quietPage) return;
-      this.adopt(p, `page${++this.pageSeq}`);
-      this.openedDuringOp.push(p);
-    });
+    ctx.on("requestfinished", done);
+    ctx.on("requestfailed", done);
   }
 
   /** このセッションで最後にログインに使った seed（終わりにログアウトするかを決める） */
@@ -457,7 +570,8 @@ export class BrowserSession {
     if (!seedLogsOut(seed)) return `ログアウトの操作: ${toCli(seed.logout.target)}（見つけただけ。終わりにログアウトするには TRAILCACHE_LOGOUT=1）`;
     const pathOf = (u: string) => {
       try {
-        return urlPattern(new URL(u).pathname);
+        const url = new URL(u);
+        return urlPattern(url.pathname + hashRoute(url.hash, false));
       } catch {
         return u;
       }
@@ -491,7 +605,9 @@ export class BrowserSession {
   async stop(): Promise<void> {
     if (this.loginSeed) await this.logout().catch(() => {});
     releaseLogin(this);
-    await this.context.tracing.stop({ path: this.tracePath }).catch(() => {});
+    // 秘密の値（env:NAME）を入力したセッションのトレースは残さない（入力の値と入力欄の中身がそのまま記録される）
+    if (!this.secretUsed) await this.context.tracing.stop({ path: this.tracePath }).catch(() => {});
+    for (const c of this.extraContexts.splice(0)) await c.close().catch(() => {});
     await this.context.close().catch(() => {});
   }
 
@@ -696,6 +812,8 @@ export class BrowserSession {
     const late = this.claimLatePages();
     const out = await this.dispatch(name, rawInput);
     if (late) out.text = `${late}\n${out.text}`;
+    // 入力欄の中身（パスワードも）がスナップショット・エラーに出る。秘密の値は env:NAME に置き換えて返す
+    out.text = scrub(out.text);
     // 引き継ぎ中は、失敗した操作の代わりが成功したら残りを再生できることを思い出させる
     if (out.ok && (name === "act" || name === "check") && this.resume && this.resume.remaining() > 0)
       out.text += `\n（引き継ぎ中: 失敗した操作の代わりが済んだら resume-replay で前回の残り ${this.resume.remaining()} 件を LLM なしで再生できる）`;
@@ -816,6 +934,7 @@ export class BrowserSession {
 
   /** ブラウザの「戻る」「進む」「再読み込み」。画面の中の要素を使わない移動なので、記録の種類は goto と同じ */
   private async nav(input: z.infer<typeof NavInput>): Promise<ToolOutcome> {
+    if (input.to === "offline" || input.to === "online") return this.setOffline(input);
     const from = this.urlPath();
     const pv = this.pageVar;
     const label = NAV_LABEL[input.to];
@@ -893,7 +1012,7 @@ export class BrowserSession {
     }
     const file = path.join(this.opts.runDir, "snapshots", this.opts.scenarioId, `${String(++this.shotSeq).padStart(3, "0")}.yml`);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, snap);
+    fs.writeFileSync(file, scrub(snap));
     return { ok: true, text: `${this.pageHeader()}url: ${this.urlPath()}\n${truncate(input.scope ? snap : forBudget(snap, 5000), 5000)}${await scrollNote(this.page)}` };
   }
 
@@ -911,6 +1030,17 @@ export class BrowserSession {
     };
   }
 
+  /** 入力する値（env:NAME なら環境変数の中身）。秘密の値を初めて使うとき、トレースを止める（中身が記録されるので残さない） */
+  private async secretInput(v: string): Promise<string> {
+    const real = resolveSecret(v);
+    if (secretName(v) && !this.secretUsed) {
+      this.secretUsed = true;
+      await this.context.tracing.stop().catch(() => {});
+      fs.rmSync(this.tracePath, { force: true });
+    }
+    return real;
+  }
+
   private async act(input: z.infer<typeof ActInput>): Promise<ToolOutcome> {
     if ((input.action === "fill" || input.action === "type") && input.value && this.opts.fillGuard && !this.opts.fillGuard(input.value))
       return {
@@ -922,6 +1052,12 @@ export class BrowserSession {
     if (!input.target) return this.pressKey(input);
     let spec = input.target as LocatorSpec;
     const pv = this.pageVar;
+    // seed の直後に出る案内のボタンで、seed の再生ですでに閉じてある（テストでは seed の関数が出たら閉じる）: 何もしない
+    if (input.action === "click") {
+      const closed = await this.closedInterrupt(spec);
+      if (closed !== undefined)
+        return { ok: true, text: `ok: 案内「${closed}」は seed の再生で閉じてあるので、何もしませんでした（テストでは seed の関数が、案内が出たら閉じます）。次の操作に進んでください` };
+    }
     let loc = toLocator(this.page, spec);
     let count = await loc.count();
     // 一覧などのデータが遅れて届く画面では、goto 直後はまだ 0 件のことがある。
@@ -929,6 +1065,12 @@ export class BrowserSession {
     if (count === 0) {
       await loc.first().waitFor({ state: "attached", timeout: ACT_APPEAR_TIMEOUT }).catch(() => {});
       count = await loc.count();
+    }
+    // seed の直後の最初の操作で、押すボタンが無い: 覚えている案内の別のボタン（以前の記録の「スキップ」など）を押そうとしている。案内は seed の再生で閉じてある
+    if (count === 0 && input.action === "click" && spec.by === "role" && spec.value === "button") {
+      const entry = this.afterSeed.get(this.page);
+      const it = entry && entry.actions === 0 ? getSeed(entry.seed)?.interrupts?.[0] : undefined;
+      if (it) return { ok: true, text: `ok: ${toCode(spec, pv)} は画面にありません。ログインの直後の案内「${it.dialog}」のボタンとみなし、何もしませんでした（案内は seed の再生で閉じてあります）。次の操作に進んでください` };
     }
     // 部分一致で複数（例: 「ログイン」が「社内SSOでログイン」にも当たる）でも、完全一致なら1件のときはそれを使う
     let narrowedNote = "";
@@ -970,6 +1112,14 @@ export class BrowserSession {
     let actionCode: string | undefined; // 1 行で書けない操作（ファイル選択ダイアログ）のコード
     let seekNote = "";
     const v = input.value ?? "";
+    // env:NAME（秘密の値）は入力する瞬間だけ環境変数の中身を入れる。記録とコードには参照のまま残す（process.env.NAME!）
+    let real: string;
+    try {
+      real = await this.secretInput(v);
+    } catch (err) {
+      if (err instanceof MissingSecretError) return { ok: false, text: `not executed: ${err.message}` };
+      throw err;
+    }
     // drag のドロップ先・upload のファイルは操作の前に確かめる（記録に残る失敗を作らない）
     let dropLoc: Locator | undefined;
     let dropCode = "";
@@ -991,6 +1141,17 @@ export class BrowserSession {
         return { ok: false, text: `error: upload するファイルが見つかりません: ${missing.join(", ") || "(value が空)"}（プロジェクト直下からの相対パスで指定。今のフォルダ: ${process.cwd()}）` };
     }
     const filesCode = files.length === 1 ? q(files[0]) : `[${files.map(q).join(", ")}]`;
+    const clickLike = input.action === "click" || input.action === "dblclick";
+    // 押す前の見出しと、押した要素の文言（押した後に「送信中…」のように変わるかを見る。処理の終わりを待つ行を選ぶため）
+    const headsBefore = clickLike && !spec.frame ? await visibleHeadings(this.page) : [];
+    const handle = clickLike ? await loc.elementHandle({ timeout: 1_000 }).catch(() => null) : null;
+    const labelBefore = handle ? await labelOf(handle) : null;
+    let labelDuring: string | null = null;
+    const sends = clickLike || input.action === "press";
+    const busyBefore = sends ? await busyStatusTexts(this.page) : [];
+    // seed の直後に出ていた案内の中のボタンか（押して案内が消えたら、seed の案内として覚える）
+    const watching = this.afterSeed.get(this.page);
+    const inDialog = clickLike && watching && watching.actions === 0 ? await dialogAround(loc) : null;
     const openBefore = this.beginOp(input.dialog, input.prompt_text);
     try {
       switch (input.action) {
@@ -1022,12 +1183,16 @@ export class BrowserSession {
           call = "dblclick()";
           await loc.dblclick();
           break;
+        case "rightclick":
+          call = "click({ button: 'right' })";
+          await loc.click({ button: "right" });
+          break;
         case "fill":
-          call = `fill(${q(v)})`;
-          await loc.fill(v);
+          call = `fill(${valueCode(v)})`;
+          await loc.fill(real);
           break;
         case "type": {
-          call = `pressSequentially(${q(v)})`;
+          call = `pressSequentially(${valueCode(v)})`;
           // 一覧（listbox）に打って選ぶ形（先頭の文字で飛ぶ・仮想スクロール）は、選択肢が読み込まれる前に打つと何にも当たらない。
           // 応答の遅いときも同じになるよう、選択肢が出るのを待ってから打つ（テストにも残す）
           const listbox = await loc.evaluate((el) => el.getAttribute("role") === "listbox").catch(() => false);
@@ -1035,16 +1200,16 @@ export class BrowserSession {
             await expect(loc.getByRole("option").first()).toBeVisible();
             actionCode = [`await expect(${locCode}.getByRole('option').first()).toBeVisible();`, `await ${locCode}.${call};`].join("\n");
           }
-          await loc.pressSequentially(v);
+          await loc.pressSequentially(real);
           break;
         }
         case "press":
-          call = `press(${q(v)})`;
-          await loc.press(v);
+          call = `press(${valueCode(v)})`;
+          await loc.press(real);
           break;
         case "select":
-          call = `selectOption(${q(v)})`;
-          await loc.selectOption(v);
+          call = `selectOption(${valueCode(v)})`;
+          await loc.selectOption(real);
           break;
         case "check":
           call = "check()";
@@ -1077,31 +1242,30 @@ export class BrowserSession {
       // 操作でウィンドウが閉じた（window.close）場合は、操作自体は済んでいる
       if (!actedOn.isClosed()) throw err;
     }
+    // 押した直後の文言（同じ要素のまま「送信中…」「ログイン中…」に変わったか）
+    if (handle) labelDuring = await labelOf(handle);
+    const busyDuring = sends ? await busyStatusTexts(actedOn) : [];
     const fx = await this.endOp(openBefore);
-    // 同じ画面のまま押した要素が消えた（読み込み直し・ダイアログを閉じるなど）: 消えるのは処理が終わってから。
-    // テストは探索より速く次を操作するので、消えるのを待つ行を添える（待たないと、読み込み中の画面に入力して上書きされる）
-    let waitGone = "";
-    const clickLike = input.action === "click" || input.action === "dblclick";
-    // 押して始まった通信（読み込み直しなど）が終わるまで待ってから数える（最大 5 秒。消えないボタンは通信が終われば打ち切る）
-    if (clickLike && this.page === actedOn && !actedOn.isClosed()) await this.fetchesSince(this.lastActAt, 5_000);
-    if (
-      clickLike &&
-      !actedOn.isClosed() &&
-      this.page === actedOn &&
-      this.urlPath() === urlBefore &&
-      !fx.opened.length &&
-      !fx.closed.length &&
-      !fx.downloads.length &&
-      (await loc.count().catch(() => 1)) === 0
-    )
-      waitGone = `await expect(${locCode}).toBeHidden();`;
+    const waitGone = [
+      await this.waitAfterClick({ clickLike, actedOn, urlBefore, fx, loc, locCode, spec, pv, headsBefore, labelBefore, labelDuring }),
+      this.page === actedOn ? await this.busyWaits(actedOn, pv, busyBefore, busyDuring) : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    await handle?.dispose().catch(() => {});
+    const dismisses = watching ? await this.noteInterrupt(actedOn, inDialog, spec) : undefined;
+    await inDialog?.handle.dispose().catch(() => {});
     const shot = await this.shot(`after-${input.action}`);
     const parts = this.codeFor(pv, actionCode ?? `await ${locCode}.${call!};`, fx);
     if (waitGone) parts.after = waitGone;
     const code = composeCode(parts);
-    this.record({ specStep: input.step, intent: input.intent, kind: "action", code, screenshot: shot, from: urlBefore, ...stepMeta(pv, fx) }, undefined, parts);
+    this.record({ specStep: input.step, intent: input.intent, kind: "action", code, screenshot: shot, from: urlBefore, ...stepMeta(pv, fx), ...(dismisses !== undefined ? { dismisses } : {}) }, undefined, parts);
+    const dismissNote =
+      dismisses !== undefined
+        ? `\n（ログインの直後に出ていた案内「${dismisses}」を閉じた操作として、seed に覚えました。テストでは seed の関数が、案内が出たら閉じます。この操作をテストに書く必要はありません）`
+        : "";
 
-    return this.opReport(`ok: ${code}${narrowedNote}${seekNote}`, fx, before, urlBefore);
+    return this.opReport(`ok: ${code}${narrowedNote}${seekNote}${dismissNote}`, fx, before, urlBefore);
   }
 
   /** 操作の結果（URL の変化・画面の差分・お知らせ）。開いたページに切り替わったときはそのページの概要、閉じたときは戻った先の差分 */
@@ -1134,22 +1298,36 @@ export class BrowserSession {
 
   /** 対象なしの press: フォーカスのある所にキーを送る（Escape でモーダルを閉じる、ショートカット、Tab での移動） */
   private async pressKey(input: z.infer<typeof ActInput>): Promise<ToolOutcome> {
-    if (input.action !== "press") return { ok: false, text: `error: ${input.action} には操作する要素（target）が必要です。省略できるのは press だけです` };
-    if (!input.value) return { ok: false, text: "error: press には押すキー（value / --value。例: Escape, Enter, Control+s）が必要です" };
+    if (input.action !== "press" && input.action !== "type")
+      return { ok: false, text: `error: ${input.action} には操作する要素（target）が必要です。省略できるのは press と type だけです` };
+    if (!input.value)
+      return { ok: false, text: input.action === "press" ? "error: press には押すキー（value / --value。例: Escape, Enter, Control+s）が必要です" : "error: type には打つ文字（value / --value）が必要です" };
     const pv = this.pageVar;
     const actedOn = this.page;
     this.lastActAt = Date.now();
     const before = await this.ariaPage();
     const urlBefore = this.urlPath();
+    const busyBefore = await busyStatusTexts(this.page);
     const openBefore = this.beginOp(input.dialog, input.prompt_text);
+    // type: 対象を指定できない所（閉じた Shadow DOM の中の検索欄など）に、フォーカスのまま文字を打つ
+    const how = input.action === "type" ? "type" : "press";
+    let real: string;
     try {
-      await this.page.keyboard.press(input.value);
+      real = await this.secretInput(input.value);
+    } catch (err) {
+      if (err instanceof MissingSecretError) return { ok: false, text: `not executed: ${err.message}` };
+      throw err;
+    }
+    try {
+      await this.page.keyboard[how](real);
     } catch (err) {
       if (!actedOn.isClosed()) throw err;
     }
+    const busyDuring = await busyStatusTexts(actedOn);
     const fx = await this.endOp(openBefore);
-    const shot = await this.shot("after-press");
-    const parts = this.codeFor(pv, `await ${pv}.keyboard.press(${q(input.value)});`, fx);
+    const busyWait = this.page === actedOn ? await this.busyWaits(actedOn, pv, busyBefore, busyDuring) : "";
+    const shot = await this.shot(`after-${how}`);
+    const parts = { ...this.codeFor(pv, `await ${pv}.keyboard.${how}(${valueCode(input.value)});`, fx), ...(busyWait ? { after: busyWait } : {}) };
     const code = composeCode(parts);
     this.record({ specStep: input.step, intent: input.intent, kind: "action", code, screenshot: shot, from: urlBefore, ...stepMeta(pv, fx) }, undefined, parts);
     return this.opReport(`ok: ${code}`, fx, before, urlBefore);
@@ -1270,8 +1448,8 @@ export class BrowserSession {
           await exr(loc).toHaveText(v, opts).catch(failOrSeen);
           break;
         case "has_value":
-          code = `await ${ex(L)}.toHaveValue(${q(v)});`;
-          await exr(loc).toHaveValue(v, opts).catch(async (e) => fail(e, await actual()));
+          code = `await ${ex(L)}.toHaveValue(${valueCode(v)});`;
+          await exr(loc).toHaveValue(await this.secretInput(v), opts).catch(async (e) => fail(e, await actual()));
           break;
         case "count":
           code = `await expect(${L}).toHaveCount(${Number(v)});`;
@@ -1318,6 +1496,7 @@ export class BrowserSession {
   }
 
   private async tab(input: z.infer<typeof TabInput>): Promise<ToolOutcome> {
+    if (input.user) return this.openAsUser(input.user, input.step ?? this.currentStep(), input.intent);
     if (!input.name) return { ok: true, text: this.pageList() };
     let p = this.pageByName(input.name);
     let lateNote = "";
@@ -1359,6 +1538,153 @@ export class BrowserSession {
     this.record({ specStep: this.currentStep(), intent: input.intent, kind: "page", code: `await ${input.name}.bringToFront();`, from, page: input.name });
     const snap = await this.ariaPage();
     return { ok: true, text: `${lateNote}${input.name} に切り替えました（以降の操作は ${input.name} に対して行う）\nurl: ${this.urlPath()}\ntitle: ${await this.page.title()}\npage:\n${truncate(snap, 2500)}` };
+  }
+
+  /**
+   * seed の再生の後: 覚えている案内（seed.interrupts）が出ていれば閉じる（テストでは seed の関数が出たら閉じるので、探索でも同じ画面から始める）。
+   * そのうえで、まだ出ているダイアログを覚える（探索担当がそれを閉じたら、seed の案内として覚える）
+   */
+  private async settleAfterSeed(name: string): Promise<void> {
+    const page = this.page;
+    for (const it of getSeed(name)?.interrupts ?? []) {
+      const trigger = toLocator(page, interruptTrigger(it)).first();
+      if (!(await trigger.waitFor({ state: "visible", timeout: 2_000 }).then(() => true, () => false))) continue;
+      for (const c of interruptClicks(it)) await toLocator(page, c).first().click({ timeout: 3_000 }).catch(() => {});
+    }
+    this.afterSeed.set(page, { seed: name, dialogs: await openDialogNames(page), actions: 0, inDialog: [] });
+  }
+
+  /**
+   * 押そうとしている要素が、seed が覚えている案内のボタンで、いまは出ていない（seed の再生で閉じた）。
+   * 以前の探索の記録（リプレイ）や、探索担当が閉じようとしたとき、失敗にせず何もしない。案内の名前を返す
+   */
+  private async closedInterrupt(spec: LocatorSpec): Promise<string | undefined> {
+    const entry = this.afterSeed.get(this.page);
+    const seed = entry ? getSeed(entry.seed) : undefined;
+    const same = (a: LocatorSpec, b: LocatorSpec) => JSON.stringify(a) === JSON.stringify(b);
+    for (const it of seed?.interrupts ?? []) {
+      const clicks = [...(it.before ?? []), it.close];
+      if (!clicks.some((c) => same(spec, c) || same(spec, closeWithin({ close: c })))) continue;
+      if (await toLocator(this.page, spec).first().isVisible().catch(() => false)) continue;
+      return it.dialog;
+    }
+    return undefined;
+  }
+
+  /** 探索担当が seed の直後に閉じた案内を、seed に覚える（以後、テストの seed の関数が出たら閉じる） */
+  private learnInterrupt(seedName: string, it: Interrupt): void {
+    const seed = getSeed(seedName);
+    if (!seed || seed.interrupts?.some((i) => i.dialog === it.dialog || JSON.stringify(i.close) === JSON.stringify(it.close))) return;
+    (seed.interrupts ??= []).push(it);
+    saveSeed(seed);
+  }
+
+  /**
+   * seed の直後に出ていた案内の中のボタンを押した後: 案内が消えていたら、押した分（「次へ」…今回）を seed の案内として覚え、
+   * 記録した手順に dismisses を付ける（テストの下書きからは外す。seed の関数が出たら閉じる）。
+   * 案内の中で押したが消えていない（「次へ」）ときは、続きとして覚えておく。案内の外の操作をしたら、それ以後は覚えない
+   */
+  private async noteInterrupt(actedOn: Page, dialog: { name: string; handle: ElementHandle } | null, spec: LocatorSpec): Promise<string | undefined> {
+    const entry = this.afterSeed.get(actedOn);
+    if (!entry) return undefined;
+    const fresh = entry.actions === 0;
+    if (!dialog || !fresh || !(entry.dialogs.includes(dialog.name) || entry.inDialog.length)) {
+      entry.actions++;
+      return undefined;
+    }
+    const gone = await dialog.handle
+      .evaluate((d) => !d.isConnected || (d as Element).getBoundingClientRect().width === 0 || (d instanceof HTMLDialogElement && !d.open))
+      .catch(() => true);
+    if (!gone) {
+      entry.inDialog.push({ seq: this.seq + 1, dialog: dialog.name }); // これから記録する手順
+      return undefined;
+    }
+    const before = entry.inDialog.map((d) => this.steps.find((x) => x.seq === d.seq)).filter((x) => x?.call?.input?.target);
+    const name = entry.inDialog[0]?.dialog || dialog.name;
+    this.learnInterrupt(entry.seed, { dialog: name, close: spec, ...(before.length ? { before: before.map((x) => x!.call!.input.target as LocatorSpec) } : {}) });
+    for (const x of before) x!.dismisses = name;
+    entry.actions++;
+    entry.inDialog = [];
+    return name;
+  }
+
+  /**
+   * 別のブラウザ（ログイン状態・sessionStorage を共有しないコンテキスト）を開き、seed の利用者としてログインして、そのページに切り替える。
+   * 2 人の利用者を同時に動かす手順（一方の画面を開いたまま、もう一方が投稿する）で使う。テストには
+   * const pageN = await (await browser.newContext(…)).newPage(); と seeds['<name>'](pageN) を記録する
+   */
+  private async openAsUser(name: string, step: number, intent: string): Promise<ToolOutcome> {
+    const seed = getSeed(name);
+    if (!seed) return { ok: false, text: `seed が見つかりません: ${name}（利用可能: ${listSeeds().map((s) => s.name).join(", ") || "なし"}）` };
+    if (seed.endPage || seed.steps.some((st) => (st.on ?? "page") !== "page"))
+      return { ok: false, text: `seed '${name}' は別ウィンドウで終わるので、別のブラウザでは使えません` };
+    const from = this.urlPath();
+    const prev = this.page;
+    const ctx = await this.browser.newContext({ baseURL: this.opts.baseURL, viewport: { width: 1280, height: 800 } });
+    await this.prepareContext(ctx);
+    this.extraContexts.push(ctx);
+    const p = await ctx.newPage();
+    const pv = `page${++this.pageSeq}`;
+    this.adopt(p, pv);
+    await this.switchTo(p);
+    // seed の操作はシナリオの記録に含めない（テストでは seeds['<name>'](pageN) を呼ぶ）
+    const base = this.steps.length;
+    const drop = () => {
+      for (const s of this.steps.splice(base)) this.codeParts.delete(s.seq);
+    };
+    const fail = async (why: string): Promise<ToolOutcome> => {
+      drop();
+      this.names.delete(p);
+      this.extraContexts = this.extraContexts.filter((c) => c !== ctx);
+      await ctx.close().catch(() => {});
+      this.pageSeq--;
+      await this.switchTo(prev);
+      return { ok: false, text: `別のブラウザで seed '${name}' を再生できませんでした: ${why}` };
+    };
+    for (const st of seed.steps) {
+      const out = await this.execute(st.call.name, st.call.input);
+      if (!out.ok) return fail(`${st.code}\n${out.text}`);
+      if (st.waitAfter && !(await this.reachPath(st.waitAfter))) return fail(`${st.code} の後、${st.waitAfter} になりません`);
+    }
+    if (seed.endPath && !(await this.reachPath(seed.endPath))) return fail(`最後の操作の後、${seed.endPath} になりません`);
+    drop();
+    await this.settleAfterSeed(name);
+    await this.settle();
+    const code = [
+      `const ${pv} = await (await browser.newContext({ baseURL: test.info().project.use.baseURL })).newPage();`,
+      `await seeds[${q(name)}](${pv});`,
+    ].join("\n");
+    this.record({ specStep: step, intent, kind: "page", code, from, page: pv, opens: [pv] });
+    const snap = await this.ariaPage();
+    const prevName = this.names.get(prev) ?? "page";
+    return {
+      ok: true,
+      text:
+        `別のブラウザで ${seed.covers.join("、")} の状態にし、${pv} に切り替えました（ログイン状態は ${prevName} と共有しない。元のページに戻るには tab ${prevName}）\n` +
+        `url: ${this.urlPath()}\npage:\n${truncate(snap, 2500)}`,
+    };
+  }
+
+  /** 通信を切る・戻す（オフラインでの動きを確かめる手順）。操作しているページのコンテキスト全体が対象 */
+  private async setOffline(input: z.infer<typeof NavInput>): Promise<ToolOutcome> {
+    const off = input.to === "offline";
+    const pv = this.pageVar;
+    const actedOn = this.page;
+    const from = this.urlPath();
+    const before = await this.ariaPage();
+    const busyBefore = await busyStatusTexts(actedOn);
+    this.lastActAt = Date.now();
+    const openBefore = this.beginOp(input.dialog, input.prompt_text);
+    await actedOn.context().setOffline(off);
+    const busyDuring = await busyStatusTexts(actedOn);
+    const fx = await this.endOp(openBefore);
+    // 通信が戻ると、待っていた送信が始まる（「送信中…」）。終わるのを待たないと、次の操作（再読み込みなど）が送信を打ち切る
+    const busyWait = this.page === actedOn ? await this.busyWaits(actedOn, pv, busyBefore, busyDuring) : "";
+    const parts = { ...this.codeFor(pv, `await ${pv}.context().setOffline(${off});`, fx), ...(busyWait ? { after: busyWait } : {}) };
+    const code = composeCode(parts);
+    const shot = await this.shot(input.to);
+    this.record({ specStep: input.step, intent: input.intent, kind: "action", code, screenshot: shot, from, ...stepMeta(pv, fx) }, undefined, parts);
+    return this.opReport(`ok: ${code}`, fx, before, from);
   }
 
   private undo(input: z.infer<typeof UndoInput>): ToolOutcome {
@@ -1476,6 +1802,7 @@ export class BrowserSession {
     drop();
     // seed の終わりで操作しているページ（別ウィンドウのこともある）を、以降の最初のページ（page）にする
     this.rebindPrimary(keep);
+    await this.settleAfterSeed(seed.name);
     return { ok: true, text: "" };
   }
 
@@ -1508,7 +1835,8 @@ export class BrowserSession {
    */
   private async reachPath(p: string, timeout = 15_000): Promise<boolean> {
     const app = new URL(this.opts.baseURL).origin;
-    const at = (u: URL) => (p.startsWith("/") ? u.origin === app && urlPattern(u.pathname) === urlPattern(p) : u.host + u.pathname.replace(/;[^/]*/g, "") === p);
+    const at = (u: URL) =>
+      p.startsWith("/") ? u.origin === app && urlPattern(u.pathname + hashRoute(u.hash, false)) === urlPattern(p) : u.host + u.pathname.replace(/;[^/]*/g, "") === p;
     return this.page.waitForURL(at, { timeout }).then(
       () => true,
       () => false,
@@ -1552,7 +1880,7 @@ export class BrowserSession {
         ),
         ...own.map((s) => ({ intent: s.intent, kind: s.kind, code: s.code, call: s.call!, ...(s.pageAfter ? { on: s.pageAfter } : {}) })),
       ],
-      endPath: new URL(this.page.url()).pathname,
+      endPath: ((u) => u.pathname + hashRoute(u.hash, false))(new URL(this.page.url())),
       ...(endPage ? { endPage } : {}),
       // ログアウトの操作: この画面から名前で見つける（無ければ base のもの）。押して確かめるのは seed-login・seed の確認のとき
       ...(logout ? { logout } : {}),
@@ -1696,6 +2024,86 @@ export class BrowserSession {
   /** コードの組み立て材料。1 回の操作で複数のダイアログが出たら、文言を入れる配列にテスト内で重ならない名前を付ける */
   private codeFor(pv: string, action: string, fx: OpEffects): CodeParts {
     return { pv, action, fx, ...(fx.dialogs.length > 1 ? { capture: `dialogs${++this.dialogVarSeq}` } : {}) };
+  }
+
+  /**
+   * 押した操作の後に、処理の終わりを待つ行（テストは探索より速く次を操作するので、待たないと処理の途中の画面を操作する）。無ければ ""。
+   * 1. 通信が始まった・URL が変わった操作で、新しい見出しが現れた: その見出しが出るのを待つ（次の画面・結果が出たことを確かめる）。
+   *    押した要素が消えるのを待つだけでは、押した直後に文言が「送信中…」に変わった時点で待ちが終わってしまう
+   * 2. 同じ画面のまま押した要素が消えた（読み込み直し・ダイアログを閉じるなど）: 消えるのを待つ。
+   *    押した直後に同じ要素の文言が変わっていたら、変わった後の名前が消えるのも待つ
+   * 3. 押した要素が残り、文言が一時的に変わっていた（保存 → 保存中… → 保存）: 変わった後の名前が消えるのを待つ
+   */
+  private async waitAfterClick(o: {
+    clickLike: boolean;
+    actedOn: Page;
+    urlBefore: string;
+    fx: OpEffects;
+    loc: Locator;
+    locCode: string;
+    spec: LocatorSpec;
+    pv: string;
+    headsBefore: Heading[];
+    labelBefore: string | null;
+    labelDuring: string | null;
+  }): Promise<string> {
+    if (!o.clickLike || o.actedOn.isClosed() || this.page !== o.actedOn) return "";
+    // 押して始まった通信（読み込み直しなど）が終わるまで待ってから数える（最大 5 秒。消えないボタンは通信が終われば打ち切る）
+    await this.fetchesSince(this.lastActAt, 5_000);
+    if (o.actedOn.isClosed() || o.fx.opened.length || o.fx.closed.length || o.fx.downloads.length) return "";
+    const fetched = this.lastFetchAt >= this.lastActAt;
+    const moved = this.urlPath() !== o.urlBefore;
+    if ((fetched || moved) && !o.spec.frame) {
+      const heading = await this.appearedHeading(o.headsBefore);
+      if (heading) return `await expect(${o.pv}.getByRole('heading', { name: ${q(heading)}, exact: true })).toBeVisible();`;
+    }
+    if (moved) return "";
+    const gone = (await o.loc.count().catch(() => 1)) === 0;
+    const busy = await this.busyLocator(o);
+    const busyLine = busy ? [`await expect(${busy}).toBeHidden();`] : [];
+    return (gone ? [`await expect(${o.locCode}).toBeHidden();`, ...busyLine] : busyLine).join("\n");
+  }
+
+  /**
+   * 操作の直後に出ていた処理中の表示（「送信中…」）が消えるまで待ち（最大 5 秒）、消えたものを待つ行を返す。
+   * 操作の前からあった表示と、消えなかった表示（オフラインの「送信待ち」など）は待たない
+   */
+  private async busyWaits(page: Page, pv: string, before: string[], during: string[]): Promise<string> {
+    // 操作の後に出て、もう消えた表示も入れる（ページの中で覚えているお知らせの領域の文言。接続が戻ってから送る、など少し遅れて出るもの）
+    const seen = page.isClosed() ? [] : (await liveSince(page, this.lastActAt)).filter((t) => t.length <= 30 && BUSY_TEXT.test(t));
+    const fresh = [...new Set([...during, ...seen])].filter((t) => !before.includes(t));
+    if (!fresh.length) return "";
+    const until = Date.now() + 5_000;
+    let left = fresh;
+    while (left.length && Date.now() < until && !page.isClosed()) {
+      await page.waitForTimeout(150).catch(() => {});
+      const now = await busyStatusTexts(page);
+      left = fresh.filter((t) => now.includes(t));
+    }
+    return fresh
+      .filter((t) => !left.includes(t))
+      .map((t) => `await expect(${pv}.getByText(${q(t)}, { exact: true })).toHaveCount(0);`)
+      .join("\n");
+  }
+
+  /** 操作の前に無かった見出しのうち、一意に当たるもの（ダイアログの外を先に。数字を含む名前は件数・時刻で変わるので使わない） */
+  private async appearedHeading(before: Heading[]): Promise<string | undefined> {
+    const had = new Set(before.map((h) => h.name));
+    const now = (await visibleHeadings(this.page)).filter((h) => !had.has(h.name) && !/\d/.test(h.name) && h.name.length <= 60);
+    for (const h of [...now.filter((h) => !h.inDialog), ...now.filter((h) => h.inDialog)])
+      if ((await this.page.getByRole("heading", { name: h.name, exact: true }).count().catch(() => 0)) === 1) return h.name;
+    return undefined;
+  }
+
+  /**
+   * 押した直後に同じ要素の文言が変わり（「送信中…」）、今はその名前の要素が無い: その名前のロケーターのコード。
+   * 今もその名前で残っているなら（フォロー → フォロー中）、処理中の一時的な文言ではないので使わない
+   */
+  private async busyLocator(o: { spec: LocatorSpec; pv: string; labelBefore: string | null; labelDuring: string | null }): Promise<string | undefined> {
+    if (o.spec.by !== "role" || !o.labelBefore || !o.labelDuring || o.labelDuring === o.labelBefore || o.labelDuring.length > 40) return undefined;
+    const busy: LocatorSpec = { by: "role", value: o.spec.value, name: o.labelDuring, exact: true, ...(o.spec.within ? { within: o.spec.within } : {}), ...(o.spec.frame ? { frame: o.spec.frame } : {}) };
+    if ((await toLocator(this.page, busy).count().catch(() => 1)) !== 0) return undefined;
+    return toCode(busy, o.pv);
   }
 
   /** since 以後に始まった fetch / XHR が終わるまで待つ（最大 timeout）。終わった後、画面が描き変わるまで少し待つ */
@@ -2034,7 +2442,7 @@ export class BrowserSession {
   private urlOf(p: Page): string {
     try {
       const u = new URL(p.url());
-      return u.origin === new URL(this.opts.baseURL).origin ? u.pathname + u.search : u.href;
+      return u.origin === new URL(this.opts.baseURL).origin ? appLocation(u) : u.href;
     } catch {
       return p.url();
     }
@@ -2201,7 +2609,7 @@ const CHECK_TIMEOUT = Number(process.env.TRAILCACHE_CHECK_TIMEOUT ?? 5_000);
 /** act の対象がまだ現れていないとき（一覧のデータが遅れて届くなど）に待つ上限 */
 const ACT_APPEAR_TIMEOUT = 3_000;
 
-const NAV_LABEL = { back: "ブラウザの「戻る」", forward: "ブラウザの「進む」", reload: "再読み込み" } as const;
+const NAV_LABEL = { back: "ブラウザの「戻る」", forward: "ブラウザの「進む」", reload: "再読み込み", offline: "通信を切る", online: "通信を戻す" } as const;
 
 /**
  * 戻る・進むで着いた画面を確かめる正規表現（テストの toHaveURL）。アプリの画面はパスだけで比べ（BASE_URL を変えても通る）、
@@ -2273,6 +2681,8 @@ interface Layers {
   hidden: LayerPart[];
   /** role=dialog の無い、画面の中央で前面に出ている部品（div だけのモーダル・お知らせ） */
   front?: LayerPart;
+  /** 中が見えない部品（閉じた Shadow DOM のカスタム要素。見えていて大きさがあるのに、子も文字も無い）のタグ名 */
+  opaque?: string[];
 }
 
 /**
@@ -2282,7 +2692,7 @@ interface Layers {
  * 文字列で渡す（関数で渡すと、tsx が足す __name(...) がブラウザに無くて動かない）
  */
 const LAYER_SCAN = `(() => {
-  const out = { frameset: !!document.querySelector("frameset"), hidden: [] };
+  const out = { frameset: !!document.querySelector("frameset"), hidden: [], opaque: [] };
   if (out.frameset || !document.body) return out;
   const CLICK = 'button,a[href],input:not([type=hidden]),select,textarea,[role=button],[role=link],[onclick]';
   const DIALOG = '[role=dialog],[role=alertdialog],dialog';
@@ -2316,6 +2726,13 @@ const LAYER_SCAN = `(() => {
     if (!vis(box)) continue;
     const found = items(box, true);
     if (found.length) out.hidden.push({ text: text(box).slice(0, 120), items: found });
+  }
+  // 閉じた Shadow DOM（attachShadow({ mode: "closed" })）は外から shadowRoot が見えない。大きさのあるカスタム要素に子も文字も無ければ、それとみなす
+  for (const el of document.querySelectorAll("*")) {
+    if (out.opaque.length >= 3) break;
+    if (!el.tagName.includes("-") || el.shadowRoot || el.children.length || (el.textContent || "").trim()) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width >= 40 && r.height >= 40 && vis(el)) out.opaque.push(el.tagName.toLowerCase());
   }
   // 画面の中央と、その少し上・下（上寄せのモーダル、小さいモーダル）で、いちばん手前にある部品を見る
   let layer = null;
@@ -2351,8 +2768,12 @@ function layerNotes(l: Layers): string[] {
   return [
     ...(l.front ? part(LAYER_FRONT, l.front) : []),
     ...l.hidden.flatMap((p) => part(LAYER_HIDDEN, p)),
+    ...(l.opaque ?? []).map((tag) => `- ${LAYER_OPAQUE.replace("<tag>", `<${tag}>`)}`),
   ];
 }
+const LAYER_OPAQUE =
+  "（中が見えない部品 <tag>。閉じた Shadow DOM の中は snapshot に出ず、locator も届かない。開いた直後に中の入力欄にフォーカスがあれば、" +
+  "act type --value <文字>（locator なし）で打ち、act press --value Enter で選べることがある。表示されていないと判断しない）";
 const LAYER_FRONT = "（role=dialog の無い前面の部品。下の画面の操作を遮っていることがある。中の要素はふつうに指定できる）";
 const LAYER_HIDDEN = '（画面に見えているが aria-hidden="true" の部品。上の一覧には出ず、role では指定できない。text=… か css=… で指定する）';
 
@@ -2603,9 +3024,11 @@ function describeOp(name: string, input: Record<string, unknown>): string {
     case "act": {
       // 対象なしの press（フォーカスのある所にキーを送る）
       if (!t && input.action === "press") return `${String(input.value ?? "")} キーを押す`;
+      if (!t && input.action === "type") return `${v}を打つ`;
       const verbs: Record<string, string> = {
         click: `${label(t)}を押す`,
         dblclick: `${label(t)}をダブルクリック`,
+        rightclick: `${label(t)}を右クリック`,
         fill: `${label(t)}に${v}を入力`,
         type: `${label(t)}で${v}を打つ`,
         press: `${label(t)}で ${String(input.value ?? "")} キーを押す`,

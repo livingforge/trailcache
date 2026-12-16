@@ -280,6 +280,7 @@ function describeCall(c: ToolCall): string {
     name?: string;
     close?: boolean;
     not?: boolean;
+    user?: string;
   };
   const tgt = i.target ? ` ${toCode(i.target)}` : "";
   const val = i.value !== undefined ? ` value=${JSON.stringify(i.value)}` : "";
@@ -294,7 +295,7 @@ function describeCall(c: ToolCall): string {
         : c.name === "check"
           ? `check ${i.kind}${i.not ? " --not" : ""}${tgt}${val}${i.expected ? ` (期待結果${i.expected})` : ""}`
           : c.name === "tab"
-            ? `tab ${i.name ?? ""}${i.close ? " close" : ""}`
+            ? `tab ${i.name ?? ""}${i.close ? " close" : ""}${i.user ? ` --user ${String(i.user)}` : ""}`
             : c.name;
   return `[手順${i.step ?? 0}] ${clip(i.intent ?? "", 40)} — ${clip(body, 200)}`;
 }

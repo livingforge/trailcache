@@ -5,7 +5,7 @@ import { FALLBACK_BETA, config } from "./config.ts";
 let _client: Anthropic | undefined;
 
 const MISSING_SDK =
-  "Claude API 直結（explore・generate・pipeline、仕様からの LLM でのシナリオ抽出）には @anthropic-ai/sdk が必要です。プロジェクトに入れてください: npm install -D @anthropic-ai/sdk";
+  "Claude API 直結（explore・generate・pipeline、仕様からの LLM でのシナリオ抽出、TypeScript の API で Claude に任せる仕事）には @anthropic-ai/sdk が必要です。プロジェクトに入れてください: npm install -D @anthropic-ai/sdk";
 
 function missingSdk(e: unknown): never {
   if ((e as { code?: string })?.code === "ERR_MODULE_NOT_FOUND") throw new Error(MISSING_SDK);
@@ -24,10 +24,13 @@ export function zodHelpers(): Promise<typeof import("@anthropic-ai/sdk/helpers/b
   return import("@anthropic-ai/sdk/helpers/beta/zod").catch(missingSdk);
 }
 
-/** テスト用: API を呼ばない差し替えのクライアント（scripts/smoke.ts で台本どおりに応答させる） */
-export function setClientForTest(c: Anthropic | undefined): void {
+/** 使うクライアントを差し替える（API の anthropic オプション。テストでは台本どおりに応答させるクライアント） */
+export function setClient(c: Anthropic | undefined): void {
   _client = c;
 }
+
+/** テスト用（scripts/smoke.ts）: setClient と同じ */
+export const setClientForTest = setClient;
 
 /** 全リクエスト共通: モデル + 拒否時のサーバ側フォールバック */
 export function common() {

@@ -1,5 +1,5 @@
 import type { Frame, Page, Request } from "@playwright/test";
-import { config } from "./config.ts";
+import { appLocation, config, hashRoute } from "./config.ts";
 import { loadScreenMap, saveScreenMap, urlPattern, type AuthGate } from "./screen-map.ts";
 
 /**
@@ -16,7 +16,7 @@ const appOrigin = () => new URL(config.baseURL).origin;
 export function screenKey(href: string): string {
   try {
     const u = new URL(href);
-    return u.origin === appOrigin() ? u.pathname + u.search : u.origin + u.pathname + u.search;
+    return u.origin === appOrigin() ? appLocation(u) : u.origin + appLocation(u);
   } catch {
     return href;
   }
@@ -39,8 +39,10 @@ export function stableUrl(href: string): string {
     const u = new URL(href, config.baseURL);
     u.pathname = u.pathname.replace(/;[^/]*/g, "");
     u.search = "";
+    // ハッシュで画面を切り替えるアプリは、ハッシュも場所に含める（中のクエリは外す）
+    const route = hashRoute(u.hash, false);
     u.hash = "";
-    return isAppUrl(u.href) ? u.pathname : u.origin + u.pathname;
+    return isAppUrl(u.href) ? u.pathname + route : u.origin + u.pathname + route;
   } catch {
     return href;
   }

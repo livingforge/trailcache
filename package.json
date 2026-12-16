@@ -5,6 +5,13 @@
   "author": "R.S.",
   "license": "MIT",
   "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
   "bin": {
     "trailcache": "bin/trailcache.mjs"
   },

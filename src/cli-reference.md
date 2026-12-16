@@ -9,10 +9,11 @@
 ```
 trailcache begin    <SID>@<RUN> [--no-replay] [--part N]            # 最初に1回。過去に成功した操作があれば先に再生する（全部通れば finish 不要）
 trailcache goto     <SID>@<RUN> <path> [--direct] --step N             # 開始画面を開く。手順の途中は画面のリンクで移る（同じ行き先のリンクがあると断られる。仕様が URL を開くと書く手順だけ --direct）
-trailcache nav      <SID>@<RUN> back|forward|reload --step N       # ブラウザの戻る・進む・再読み込み（画面の中の「戻る」ボタンは act click）
+trailcache nav      <SID>@<RUN> back|forward|reload|offline|online --step N   # ブラウザの戻る・進む・再読み込み（画面の中の「戻る」ボタンは act click）・通信を切る / 戻す
 trailcache act      <SID>@<RUN> <action> <locator> [--value V] [--within "<locator>"] [--frame "<locator>"] [--dialog accept|dismiss] [--prompt "入力"] --step N
-             # action: click | dblclick | fill | type | press | select | check | uncheck | hover | upload | drag | seek（画面マップの canvas の穴に使い方）
-             #   press は locator を省略するとフォーカスのある所にキーを送る。upload の --value は複数ならカンマ区切り。drag は --to "<locator>"
+             # action: click | dblclick | rightclick | fill | type | press | select | check | uncheck | hover | upload | drag | seek（画面マップの canvas の穴に使い方）
+             #   rightclick は右クリック（編集・削除などが右クリックのメニューにだけあるアプリ。カーソルを合わせて出るボタンに無ければ試す）
+             #   press・type は locator を省略するとフォーカスのある所にキーを送る・文字を打つ（中が見えない部品。snapshot の注記を見る）。upload の --value は複数ならカンマ区切り。drag は --to "<locator>"
 trailcache check    <SID>@<RUN> <kind> [<locator>] [--value V] [--within "<locator>"] [--frame "<locator>"] --step N [--expected K]
              # kind: visible | hidden | contains_text | has_text | has_value | count | url_contains | title_contains
              #       dialog_message（--value: 直前のダイアログの文言に含まれる文字列） | page_closed（--value: 閉じたはずのページ名 page1 など）
@@ -21,6 +22,8 @@ trailcache check    <SID>@<RUN> <kind> [<locator>] [--value V] [--within "<locat
 trailcache snapshot <SID>@<RUN> [<locator>] [--frame "<locator>"]   # locator で範囲を絞る（省略時 body。iframe の中も載る）
 trailcache probe    <SID>@<RUN> <locator> [--frame "<locator>"]     # 一致件数と候補を見る（操作しない。全フレームを横断して探す）
 trailcache tab      <SID>@<RUN> [<page>] [--close]                 # ページの一覧 / <page> に切り替え / --close で閉じる
+trailcache tab      <SID>@<RUN> --user <seed> --step N             # 別のブラウザ（ログイン状態を共有しない）でその利用者としてログインし、そのページに切り替える
+             #   2 人の利用者を同時に動かす手順（一方の画面を開いたまま、もう一方が操作する）で使う。同じブラウザの新しいタブは同じ利用者になる
 trailcache undo     <SID>@<RUN> [N]                                # 直近 N 件（既定1）を記録から外す（ブラウザの状態は戻らない）
 trailcache resume-replay <SID>@<RUN> [SKIP]                        # 引き継ぎ中: 代わりの操作が成功したら、前回の残りを LLM なしで再生（SKIP: 残りの先頭を自分で済ませた件数）
 trailcache use-seed  <SID>@<RUN> <name> [--step N]                 # seed を再生する。--step N は手順の途中（テストには await seeds['<name>'](page); と記録される）
@@ -53,6 +56,16 @@ nth=0  （複数一致時の最後の手段）     title=配送日時の指定
   先に `$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` を実行する（しないと日本語が ? になり、CLI は受け付けない）
 - ログインすると業務の画面が別ウィンドウで開くアプリでは、そのウィンドウを操作中のまま save-seed する。再生の後はそのウィンドウが最初のページ（page）になる
   （テストには page = await seeds['<name>'](page); と記録される）
+## 秘密の値（env:NAME）
+
+値に `env:NAME` と書くと、環境変数 NAME への参照になる（利用者の JSON の password・seed-login --password・act --value・仕様の文面）。
+
+- 入力する瞬間だけ環境変数の中身を入れる。記録（探索の結果・seed・リプレイ）には `env:NAME` のまま、テストのコードは `process.env.NAME!` になる
+- 画面のスナップショット（入力欄の中身が出る）・コマンドの出力・ログ・テストの出力に中身が出たら `env:NAME` に置き換える
+- 秘密の値を入力したセッションのトレースは残さない。trailcache が実行する生成テストもトレースを取らない（--trace=off）
+- CLI は使った環境変数（名前を知識の置き場所の secret-names.json に覚える）を毎回サーバーに渡す。サーバーの起動後に設定・変えた値も使える
+- 設定されていなければ入力せず「環境変数 NAME が設定されていません」を返す。生成テストを自分で実行するとき（npx playwright test）も同じ環境変数が要る
+
 ## 二段階認証
 
 TRAILCACHE_OTP（確認コードの取得元）が設定されていて、シナリオが確認コードを扱うときは、begin にこの使い方が出る。
@@ -70,12 +83,12 @@ trailcache otp <SID>@<RUN> fill <宛先> --step N    # 押した後の確認コ�
 ```
              # --intent "..." は省略できる（操作の内容から自動で付く）
 trailcache act      <SID>@<RUN> <action> <locator> [--value V] [--within "<locator>"] [--frame "<locator>"] [--dialog accept|dismiss] [--prompt "入力"] --step N
-             # action: click | dblclick | fill | type（--value の文字を 1 文字ずつ打つ） | press | select | check | uncheck | hover | upload（--value ファイル） | drag（--to "<locator>"）
+             # action: click | dblclick | rightclick | fill | type（--value の文字を 1 文字ずつ打つ） | press | select | check | uncheck | hover | upload（--value ファイル） | drag（--to "<locator>"）
 trailcache check    <SID>@<RUN> <kind> [<locator>] [--value V] [--within "<locator>"] [--frame "<locator>"] --step N [--expected K]
              # kind: visible | hidden | contains_text | has_text | has_value | count | url_contains | title_contains | dialog_message | page_closed
              #       | download_name | download_contains
              # --not: 否定（含まれない・一致しない）。contains_text / has_text / has_value / url_contains / title_contains / download_* で使える
-trailcache nav      <SID>@<RUN> back|forward|reload --step N       # ブラウザの戻る・進む・再読み込み（画面の中の「戻る」ボタンは act click）
+trailcache nav      <SID>@<RUN> back|forward|reload|offline|online --step N   # ブラウザの戻る・進む・再読み込み（画面の中の「戻る」ボタンは act click）・通信を切る / 戻す
 trailcache tab      <SID>@<RUN> [<page>] [--close]                 # ページ（タブ・ウィンドウ）の一覧 / 切り替え / クローズ
 trailcache probe    <SID>@<RUN> <locator>                          # 一致件数と候補を見る（操作しない。全フレームを横断して探す）
 trailcache snapshot <SID>@<RUN> [<locator>]                        # 範囲を絞って画面を見る
@@ -127,6 +140,7 @@ trailcache plan   <RUN> [--users -]           # LLM なし: 共通操作の計�
                                        # 今の状態から決めた探索の順番（seed を作るシナリオを先に。リプレイが複数失敗していれば 1 件だけ先に）を表示
                                        # テストユーザーが読み取れていない・違うときは JSON で渡して作り直す:
                                        #   [{"name":"sato","user":"sato@example.com","password":"…","labels":["佐藤"],"covers":"佐藤でログイン済み"}]
+                                       # パスワードをファイルに残さないときは "password":"env:SATO_PASSWORD"（環境変数への参照。「秘密の値」の節）
 trailcache prepare <RUN>                      # LLM なし: 探索の前に機械で済むことをまとめて行う
                                        #   仕分け（triage）→ リプレイ（replay）→ テストユーザーごとのログインの seed（seed-login）→ 画面マップ（crawl）→ 探索の順番
                                        # 画面マップができると、行き先の候補が複数ある手順（似た名前のリンクが同じ画面・フレームに並び、行き先が違う）を出す。
@@ -153,6 +167,7 @@ trailcache replay <RUN> [--only S1,S3]        # LLM なし: 過去に成功し�
                                        # 仕分けで kept / fixme のもの、この run で探索済みのものは飛ばす（--only で指定すれば再生する）
                                        # 失敗したシナリオは begin が失敗した操作の手前まで再生し、失敗した操作の修復だけを探索担当に任せる
 trailcache seed-login <name> --user <id> --password <pw> [--covers "佐藤でログイン済み"] [--path /] [--run <RUN>]
+                                       # --password env:SATO_PASSWORD: 環境変数の参照（「秘密の値」の節）。中身は seed・テストに残らない
                                        # 終わりのログアウト: 既定では、探索・クロール・seed の確認・生成テストはログアウトせずにブラウザを閉じる。
                                        #   同じ ID の同時ログインを断るアプリでは TRAILCACHE_LOGOUT=1 にすると、seed でログインした処理の終わり（と、ログインし直す前・
                                        #   手順の途中で利用者を切り替える前）にログアウトしてから閉じる。生成テストは afterEach でログアウトする（失敗した後も）。
