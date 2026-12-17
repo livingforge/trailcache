@@ -1,3 +1,4 @@
+import { appUseKey, enterApp, leaveApp } from "./app-reset.ts";
 import type { Healed } from "./heal.ts";
 import fs from "node:fs";
 import path from "node:path";
@@ -162,7 +163,7 @@ export const UndoInput = z.object({
   intent: Intent,
 });
 
-function toInputSchema(schema: z.ZodType): Anthropic.Beta.Messages.BetaTool.InputSchema {
+export function toInputSchema(schema: z.ZodType): Anthropic.Beta.Messages.BetaTool.InputSchema {
   const json = z.toJSONSchema(schema) as Record<string, unknown>;
   delete json.$schema;
   return json as Anthropic.Beta.Messages.BetaTool.InputSchema;
@@ -233,14 +234,14 @@ export const browserToolSpecs = [
     name: "resume-replay",
     schema: ResumeReplayInput,
     description:
-      "リプレイからの引き継ぎ中だけ使える。失敗した操作の代わりが成功した後に呼ぶと、前回の残りの操作を LLM なしで再生する（成功したものは記録される）。" +
+      "リプレイからの引き継ぎ中と edit の後だけ使える。失敗した操作の代わり（差し替え・挿入する操作）が成功した後に呼ぶと、前回の残りの操作を LLM なしで再生する（成功したものは記録される）。" +
       "途中で失敗したらそこで止まり、失敗した操作と今の画面を返す（その代わりを済ませたら、もう一度呼ぶ）。",
   },
   {
     name: "undo",
     schema: UndoInput,
     description:
-      "直近に記録された操作・検証を記録から外す（試行錯誤で行った誤った操作をテストに残さないため）。ブラウザの状態は戻らない。",
+      "直近に記録された操作・検証を記録から外す（試行錯誤で行った誤った操作をテストに残さないため）。ブラウザの状態は戻らない。途中の操作だけを直すときは edit を使う。",
   },
 ] as const;
 
@@ -380,7 +381,7 @@ export class BrowserSession {
   /** リプレイ中に LLM なしで対象を置き換えて成功した操作（src/heal.ts） */
   readonly healed: Healed[] = [];
   /** 引き継ぎ中の残りの操作の再生（src/replay.ts が設定する）。残りが無くなったら undefined */
-  resume?: { remaining(): number; run(skip: number): Promise<ToolOutcome> };
+  resume?: { remaining(): number; /** まだ再生していない操作（代わりが済んでいない操作を含む） */ pending(): ToolCall[]; /** 残りを再生（または skip）するまで、実現可能で finish させない */ mustFinish?: boolean; run(skip: number): Promise<ToolOutcome> };
   /**
    * ページの変数名 → undo で記録から外した操作でだけ開いた画面（URL パターン）。外した画面移動はブラウザの履歴に残るが、
    * テストとリプレイは記録した操作だけを行うので、その画面を通らない。戻る・進むでここに着いたら、テストでは戻り先が変わる
@@ -485,6 +486,8 @@ export class BrowserSession {
       this.adopt(p, `page${++this.pageSeq}`);
       this.openedDuringOp.push(p);
     });
+    // このブラウザが開いている間は、ほかの処理がアプリのデータを初期化しない（初期化の途中なら、終わるのを待つ）
+    await enterApp(this, { key: appUseKey(this.opts.runDir, this.opts.scenarioId), label: `${this.opts.scenarioId}@${path.basename(this.opts.runDir)}` });
   }
 
   /**
@@ -609,6 +612,7 @@ export class BrowserSession {
     if (!this.secretUsed) await this.context.tracing.stop({ path: this.tracePath }).catch(() => {});
     for (const c of this.extraContexts.splice(0)) await c.close().catch(() => {});
     await this.context.close().catch(() => {});
+    leaveApp(this);
   }
 
   /** 実行イベントの記録先（画面マップの更新を map_update として記録する） */
@@ -816,7 +820,7 @@ export class BrowserSession {
     out.text = scrub(out.text);
     // 引き継ぎ中は、失敗した操作の代わりが成功したら残りを再生できることを思い出させる
     if (out.ok && (name === "act" || name === "check") && this.resume && this.resume.remaining() > 0)
-      out.text += `\n（引き継ぎ中: 失敗した操作の代わりが済んだら resume-replay で前回の残り ${this.resume.remaining()} 件を LLM なしで再生できる）`;
+      out.text += `\n（引き継ぎ中: 失敗した操作の代わり（edit 中は差し替え・挿入）が済んだら resume-replay で前回の残り ${this.resume.remaining()} 件を LLM なしで再生できる）`;
     return out;
   }
 
@@ -854,7 +858,7 @@ export class BrowserSession {
           return await this.saveSeed(SaveSeedInput.parse(rawInput));
         case "resume-replay": {
           const input = ResumeReplayInput.parse(rawInput);
-          if (!this.resume) return { ok: false, text: "リプレイからの引き継ぎ中ではないか、再生する残りの操作がありません" };
+          if (!this.resume) return { ok: false, text: "引き継ぎ中・edit 中ではないか、再生する残りの操作がありません" };
           return await this.resume.run(input.skip);
         }
         default:

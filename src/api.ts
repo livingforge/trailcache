@@ -63,6 +63,8 @@ export interface TrailcacheOptions {
   logoutOnEnd?: boolean;
   /** 同じ利用者を同時に 1 つの処理だけが使う */
   exclusiveLogin?: boolean;
+  /** 探索・再生の前に、仕様に書かれた方法でデータを初期状態に戻す。既定 true */
+  resetBeforeReplay?: boolean;
   /** 使う Claude のモデル。既定 claude-opus-5-5 */
   model?: string;
   explorerEffort?: "low" | "medium" | "high" | "xhigh" | "max";
@@ -302,6 +304,7 @@ function configure(o: TrailcacheOptions): void {
     TRAILCACHE_OTP_PATTERN: o.otpPattern,
     TRAILCACHE_LOGOUT: o.logoutOnEnd === undefined ? undefined : o.logoutOnEnd ? "1" : "0",
     TRAILCACHE_EXCLUSIVE_LOGIN: o.exclusiveLogin === undefined ? undefined : o.exclusiveLogin ? "1" : "0",
+    TRAILCACHE_RESET: o.resetBeforeReplay === undefined ? undefined : o.resetBeforeReplay ? "1" : "0",
     TRAILCACHE_MODEL: o.model,
     TRAILCACHE_EXPLORER_EFFORT: o.explorerEffort,
     TRAILCACHE_GENERATOR_EFFORT: o.generatorEffort,

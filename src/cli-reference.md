@@ -8,6 +8,7 @@
 
 ```
 trailcache begin    <SID>@<RUN> [--no-replay] [--part N]            # 最初に1回。過去に成功した操作があれば先に再生する（全部通れば finish 不要）
+                                       # 仕様に初期化の方法があれば、先にアプリのデータを初期状態に戻す（ほかの探索・テストの使用中は行わない。結果は「アプリのデータ」に出る）
 trailcache goto     <SID>@<RUN> <path> [--direct] --step N             # 開始画面を開く。手順の途中は画面のリンクで移る（同じ行き先のリンクがあると断られる。仕様が URL を開くと書く手順だけ --direct）
 trailcache nav      <SID>@<RUN> back|forward|reload|offline|online --step N   # ブラウザの戻る・進む・再読み込み（画面の中の「戻る」ボタンは act click）・通信を切る / 戻す
 trailcache act      <SID>@<RUN> <action> <locator> [--value V] [--within "<locator>"] [--frame "<locator>"] [--dialog accept|dismiss] [--prompt "入力"] --step N
@@ -25,6 +26,8 @@ trailcache tab      <SID>@<RUN> [<page>] [--close]                 # ページ�
 trailcache tab      <SID>@<RUN> --user <seed> --step N             # 別のブラウザ（ログイン状態を共有しない）でその利用者としてログインし、そのページに切り替える
              #   2 人の利用者を同時に動かす手順（一方の画面を開いたまま、もう一方が操作する）で使う。同じブラウザの新しいタブは同じ利用者になる
 trailcache undo     <SID>@<RUN> [N]                                # 直近 N 件（既定1）を記録から外す（ブラウザの状態は戻らない）
+trailcache steps    <SID>@<RUN>                                    # 記録した操作の一覧（番号は edit で使う）
+trailcache edit     <SID>@<RUN> replace N[-M] | insert N | delete N[-M]   # 途中の操作だけ直す。手前まで再生して止まるので、変える操作を act / check で行い resume-replay（delete は残りも再生）
 trailcache resume-replay <SID>@<RUN> [SKIP]                        # 引き継ぎ中: 代わりの操作が成功したら、前回の残りを LLM なしで再生（SKIP: 残りの先頭を自分で済ませた件数）
 trailcache use-seed  <SID>@<RUN> <name> [--step N]                 # seed を再生する。--step N は手順の途中（テストには await seeds['<name>'](page); と記録される）
 trailcache save-seed <SID>@<RUN> <name> --covers "ログイン済み"       # 前提（step 0）を満たした今の状態を保存（covers は「、」かカンマ区切り）
@@ -97,6 +100,7 @@ trailcache tab      <SID>@<RUN> [<page>] [--close]                 # ページ�
 trailcache probe    <SID>@<RUN> <locator>                          # 一致件数と候補を見る（操作しない。全フレームを横断して探す）
 trailcache snapshot <SID>@<RUN> [<locator>]                        # 範囲を絞って画面を見る
 trailcache undo     <SID>@<RUN> [N]                                # 直近 N 件の記録を外す
+trailcache edit     <SID>@<RUN> replace|insert|delete N  # 途中の操作だけ直す（番号は steps <SID>@<RUN>）
 trailcache resume-replay <SID>@<RUN> [SKIP]                        # 前回の残りを再生（SKIP: 自分で済ませた「前回の残り」の件数。失敗した操作の代わりは数えない）
 trailcache use-seed <SID>@<RUN> <name> --step N                    # 手順の途中のログインを seed の再生で行う
 trailcache finish   <SID>@<RUN> <feasibility> --summary "要約"      # 最後に1回（標準入力は使わない）。結果は記録から埋まる。ok でないものだけ

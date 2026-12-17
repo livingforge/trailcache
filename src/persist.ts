@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { emitMapUpdate, type BrowserSession } from "./browser-tools.ts";
+import { removeDraft } from "./draft-trail.ts";
 import { recordSubstitutions } from "./heal.ts";
 import { loadReplayCache, saveReplayCache, type ReplayCache } from "./replay-cache.ts";
 import { recordSteps } from "./screen-map.ts";
@@ -25,7 +26,8 @@ export function persistExploration(runDir: string, report: ExplorationReport, se
   try {
     keepPrevious(runDir, report);
     learnSubstitutions(runDir, report);
-    saveReplayCache(report, `${path.basename(runDir)}/${report.scenario.id}`);
+    // 実現可能で終わったら、途中の記録は要らない（次からはキャッシュを再生する）。それ以外の判定では残し、次の begin が続きから始める
+    if (saveReplayCache(report, `${path.basename(runDir)}/${report.scenario.id}`)) removeDraft(report.scenario);
   } catch (err) {
     console.error(`replay キャッシュの保存に失敗: ${(err as Error).message}`);
   }

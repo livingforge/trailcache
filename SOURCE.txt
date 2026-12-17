@@ -1,5 +1,5 @@
 trailcache 1.0.0
-commit: 315ed288a337f472aa8f6ed404ddf61d3766bf09
+commit: 816f46dcac0e600559ef24f697ec5396d983280e
 dirty: false
 Contents are the listed files as committed (package.json keeps only the build scripts). SHA256SUMS identifies their exact bytes.
 Dependencies (node_modules, browsers) are downloaded separately.

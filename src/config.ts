@@ -68,6 +68,11 @@ const fromEnv = () => ({
    * seed ごとに knowledge/seeds/<name>.json の exclusive（true / false）で上書きできる
    */
   exclusiveLogin: process.env.TRAILCACHE_EXCLUSIVE_LOGIN === "1",
+  /**
+   * 探索・リプレイ・途中からの再開・編集の前に、仕様に書かれた方法でデータを初期状態に戻す（src/app-reset.ts）。
+   * 既定で行う（生成テストの beforeEach と同じ呼び出し）。TRAILCACHE_RESET=0 で行わない
+   */
+  resetBeforeReplay: process.env.TRAILCACHE_RESET !== "0",
   /** crawl で同時にたどる利用者（seed）の数 */
   crawlConcurrency: Math.max(1, Number(process.env.TRAILCACHE_CRAWL_CONCURRENCY ?? 3)),
   /** 仕分け（triage）で既存のテストを実行するときの、操作 1 つの待ち時間（ミリ秒）。0 で制限なし */
@@ -179,6 +184,7 @@ export const envKey = () =>
     process.env.TRAILCACHE_ALLOWED_ORIGINS ?? "",
     config.logoutOnEnd,
     config.exclusiveLogin,
+    config.resetBeforeReplay,
     process.env.TRAILCACHE_LOGIN_PATH ?? "",
     process.env.TRAILCACHE_OTP ?? "",
     process.env.TRAILCACHE_OTP_PATTERN ?? "",

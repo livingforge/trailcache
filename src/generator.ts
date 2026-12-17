@@ -8,6 +8,7 @@ import { q } from "./locator.ts";
 import { GENERATOR_RULES } from "./prompts.ts";
 import { GeneratedTestSchema, type ExplorationReport } from "./schema.ts";
 import { getSeed, seedCallCode, seedsImportPath, seedsModulePath, USES_OTP } from "./seeds.ts";
+import { whileUsingApp } from "./app-reset.ts";
 import { parseReset, type Plan } from "./plan.ts";
 import { pomImportPath, pomRewrite, type PageClass, type PomModel } from "./pom.ts";
 import { recordTest } from "./test-index.ts";
@@ -229,6 +230,9 @@ export function ensurePlaywrightConfig(): string {
 /** Playwright の出力（スクリーンショット・トレースなど）の置き場所。捨ててよい */
 const testResultsDir = (name: string) => path.resolve(".trailcache", "test-results", name);
 
+/** テストの実行中は、探索・再生の側でアプリのデータを初期化しない（src/app-reset.ts） */
+const whileTesting = <T>(label: string, fn: () => Promise<T>) => whileUsingApp({ key: label, label }, fn);
+
 /** 1ファイルだけ実行。出力先をシナリオごとに分け、error-context.md を拾う */
 export async function runPlaywright(file: string, sid: string): Promise<{ passed: boolean; output: string; errorContext?: string }> {
   const outDir = testResultsDir(`gen-${sid}`);
@@ -236,13 +240,13 @@ export async function runPlaywright(file: string, sid: string): Promise<{ passed
   const secrets = secretCheck([file]);
   if (secrets.missing) return { passed: false, output: secrets.missing };
   const cmd = `npx playwright test --config="${rel(ensurePlaywrightConfig())}" "${rel(file)}" --reporter=line --output="${rel(outDir)}"${secrets.used ? " --trace=off" : ""}`;
-  const output = await new Promise<{ code: number; text: string }>((resolve) => {
+  const output = await whileTesting(`テスト ${sid}`, () => new Promise<{ code: number; text: string }>((resolve) => {
     const p = spawn(cmd, { shell: true, windowsHide: true, env: { ...process.env, FORCE_COLOR: "0" } });
     let text = "";
     p.stdout.on("data", (d) => (text += d));
     p.stderr.on("data", (d) => (text += d));
     p.on("close", (code) => resolve({ code: code ?? 1, text }));
-  });
+  }));
   if (secrets.used) scrubResults(outDir);
   const ctxFile = findFile(outDir, "error-context.md");
   return {
@@ -278,13 +282,13 @@ export async function runPlaywrightSuite(
     return { output: secrets.missing!, results, errorContexts: new Map() };
   }
   const cmd = `npx playwright test --config="${rel(ensurePlaywrightConfig())}" ${files.map((f) => `"${rel(f)}"`).join(" ")} --workers=1 --reporter=line,json --output="${rel(outDir)}"${secrets.used ? " --trace=off" : ""}`;
-  const raw = await new Promise<string>((resolve) => {
+  const raw = await whileTesting("テストの通し実行", () => new Promise<string>((resolve) => {
     const p = spawn(cmd, { shell: true, windowsHide: true, env: { ...process.env, FORCE_COLOR: "0", PLAYWRIGHT_JSON_OUTPUT_NAME: json, ...(o.actionTimeoutMs ? { TRAILCACHE_ACTION_TIMEOUT: String(o.actionTimeoutMs) } : {}) } });
     let text = "";
     p.stdout.on("data", (d) => (text += d));
     p.stderr.on("data", (d) => (text += d));
     p.on("close", () => resolve(text));
-  });
+  }));
   if (secrets.used) scrubResults(outDir);
   const output = scrub(raw);
   const results = new Map<string, SuiteFileResult>();

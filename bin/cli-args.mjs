@@ -3,7 +3,7 @@
 // 起動を速くするため、このファイルは TypeScript を使わない（型は cli-args.d.mts）。
 import fs from "node:fs";
 
-const BROWSER_CMDS = new Set(["goto", "nav", "act", "check", "snapshot", "probe", "tab", "undo", "use-seed", "save-seed", "resume-replay", "otp"]);
+const BROWSER_CMDS = new Set(["goto", "nav", "act", "check", "snapshot", "probe", "tab", "undo", "use-seed", "save-seed", "resume-replay", "otp", "steps", "edit"]);
 const VALUE_FLAGS = new Set([
   "wait",
   "value",
@@ -234,6 +234,15 @@ function browserArgs(cmd, rest, flags) {
       return { ...common, name: rest[0], ...(flags.fresh ? { fresh: true } : {}), ...(flags.step !== undefined ? { step: num(flags.step) } : {}) };
     case "save-seed":
       return { ...common, name: rest[0], covers: list(flags.covers) };
+    case "steps":
+      return {};
+    case "edit": {
+      // edit replace 5 / replace 5-7 / insert 5 / delete 5-7（番号は steps の一覧）
+      const m = String(rest[1] ?? "").match(/^(\d+)(?:-(\d+))?$/);
+      if (!["replace", "insert", "delete"].includes(rest[0]) || !m || rest.length > 2)
+        throw new Error("edit <SID>@<RUN> replace N[-M] | insert N | delete N[-M] の形で指定してください（変える操作は、その後に act / check などで行う）");
+      return { op: rest[0], from: Number(m[1]), ...(m[2] ? { to: Number(m[2]) } : {}) };
+    }
     case "resume-replay":
       return { ...common, skip: rest[0] === undefined ? 0 : Number(rest[0]) };
     case "otp": {

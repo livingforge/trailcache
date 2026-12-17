@@ -49,8 +49,21 @@ const TARGETS = {
 };
 
 // 捨ててよいものは .trailcache/ にまとめる（実行結果・サーバーの状態・Playwright の出力）。知識はコミットするが、
-// 画面のサムネイル（<knowledgeDir>/screens/）は crawl で撮り直せるので除く
-const ignoresFor = (knowledgeDir) => [".trailcache/", `${knowledgeDir.replace(/\\/g, "/").replace(/\/$/, "")}/screens/`];
+// 画面のサムネイル（<knowledgeDir>/screens/）は crawl で撮り直せるので、途中の探索の記録（<knowledgeDir>/drafts/）は一時的なものなので除く
+const ignoresFor = (knowledgeDir) => {
+  const dir = knowledgeDir.replace(/\\/g, "/").replace(/\/$/, "");
+  return [".trailcache/", `${dir}/screens/`, `${dir}/drafts/`];
+};
+
+/** ツール（claude など）向けのスキルとエージェントのファイル。readTemplate(name) は templates/<name>.md の中身を返す */
+export function renderAgentFiles(target, readTemplate, cli) {
+  const t = TARGETS[target];
+  const body = (name) => readTemplate(name).replace(/\r\n/g, "\n").replaceAll("{{cli}}", cli);
+  return [
+    { file: t.skill, template: "skill", text: frontmatter({ name: "trailcache", description: SKILL_DESCRIPTION }) + body("skill") },
+    ...Object.entries(AGENTS).map(([template, a]) => ({ file: t.agent(a), template, text: t.renderAgent(a, body(template)) })),
+  ];
+}
 
 function flag(argv, name) {
   const i = argv.indexOf(name);
@@ -78,18 +91,16 @@ export function init({ root, pkgRoot, argv, CONFIG_FILE, cli }) {
     if (!same) fs.writeFileSync(file, text);
     written.push(`${same ? "  同じ" : "  書いた"}: ${rel}`);
   };
-  const template = (name) => fs.readFileSync(path.join(pkgRoot, "templates", `${name}.md`), "utf8").replace(/\r\n/g, "\n").replaceAll("{{cli}}", cli);
+  const template = (name) => fs.readFileSync(path.join(pkgRoot, "templates", `${name}.md`), "utf8");
 
   for (const key of agents) {
-    const t = TARGETS[key];
-    write(t.skill, frontmatter({ name: "trailcache", description: SKILL_DESCRIPTION }) + template("skill"));
+    const skillDir = path.posix.dirname(TARGETS[key].skill);
+    for (const f of renderAgentFiles(key, template, cli)) write(f.file, f.text);
     // 導入・設定・注意点の参照（スキルの本文から必要なときに読む）
-    const skillDir = path.posix.dirname(t.skill);
-    write(path.posix.join(skillDir, "setup.md"), template("setup"));
+    write(path.posix.join(skillDir, "setup.md"), template("setup").replace(/\r\n/g, "\n").replaceAll("{{cli}}", cli));
     // 本体の README（仕組み・CLI・制約の全体のリファレンス）と LICENSE（MIT の著作権・許諾表示）もスキルと一緒に置く。
     // スキルのフォルダーだけを別のリポジトリへ写しても、表示が付いて回るようにするため
     for (const doc of ["README.md", "LICENSE"]) write(path.posix.join(skillDir, doc), fs.readFileSync(path.join(pkgRoot, doc), "utf8").replace(/\r\n/g, "\n"));
-    for (const [tpl, a] of Object.entries(AGENTS)) write(t.agent(a), t.renderAgent(a, template(tpl)));
   }
 
   // このリポジトリ自身（開発用）では、設定ファイルなどは作らない

@@ -3,6 +3,7 @@ import { protectSpecText } from "./spec-secrets.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { chromium, type Browser } from "@playwright/test";
+import { withCleanApp } from "./app-reset.ts";
 import { ensureApp } from "./app.ts";
 import { writeSourceHints } from "./briefing.ts";
 import { CLI, config } from "./config.ts";
@@ -10,6 +11,7 @@ import { EventLog, makeRunId } from "./events.ts";
 import { exploreScenario } from "./explorer.ts";
 import { generateTest } from "./generator.ts";
 import { buildPom, writePom } from "./pom.ts";
+import { parseReset } from "./plan.ts";
 import { loadReplayCache } from "./replay-cache.ts";
 import { runReplay } from "./replay.ts";
 import { renderMarkdown } from "./report.ts";
@@ -73,7 +75,7 @@ async function explore(specPath: string, opts: { only?: string[]; heuristic: boo
         const cache = opts.replay ? loadReplayCache(scenario) : undefined;
         if (!opts.llm) {
           if (cache) {
-            const r = await runReplay({ browser: b, scenario, cache, runDir, events });
+            const r = await withCleanApp({ reset: parseReset(specContext), runDir, sid: scenario.id, events }, () => runReplay({ browser: b, scenario, cache, runDir, events }));
             if (r.ok) return r.report;
             console.log(`[${scenario.id}] リプレイ失敗 → LLM 探索が必要: ${r.reason}`);
           }
@@ -81,7 +83,7 @@ async function explore(specPath: string, opts: { only?: string[]; heuristic: boo
           return undefined;
         }
         // LLM で探索。リプレイが途中で失敗した場合は、失敗した操作から先だけを LLM が引き継ぐ
-        return await exploreScenario({ browser: b, scenario, specContext, runDir, events, replay: cache, log: (m) => console.log(m) });
+        return await exploreScenario({ browser: b, scenario, specContext, runDir, events, replay: cache, resumeDraft: opts.replay, log: (m) => console.log(m) });
       } catch (err) {
         events.emit("scenario_error", { error: String((err as Error)?.stack ?? err) }, scenario.id);
         return undefined;

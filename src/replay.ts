@@ -20,13 +20,13 @@ export type ReplayResult =
   /** failedAt: 失敗した cache.calls の位置（seed の適用で失敗したら -1）。output: 失敗したツールの出力全文 */
   | { ok: false; reason: string; failedAt: number; output: string };
 
-type Exec = (name: string, input: Record<string, unknown>) => Promise<ToolOutcome>;
+export type Exec = (name: string, input: Record<string, unknown>) => Promise<ToolOutcome>;
 
 /**
  * 記録した操作を再生するときの入力。手順の途中の goto は、探索担当が使うと「画面のリンクで移る」よう断られるが、
  * 記録済みの goto（以前の探索で記録したもの・仕様が URL を開くと書く手順）は記録どおりに再生する
  */
-const replayInput = (name: string, input: Record<string, unknown>) => (name === "goto" ? { ...input, direct: true } : input);
+export const replayInput = (name: string, input: Record<string, unknown>) => (name === "goto" ? { ...input, direct: true } : input);
 
 /** キャッシュのツール呼び出しを順に実行する。exec はイベント記録付きの実行関数（呼び出し側が用意） */
 export async function replayScenario(cache: ReplayCache, exec: Exec): Promise<ReplayResult> {
@@ -111,7 +111,7 @@ export async function replayInSession(o: {
   session.handedOff = true;
   for (const s of session.steps) session.replayedSeqs.add(s.seq);
   const replayed = session.steps.length;
-  if (result.failedAt >= 0) session.resume = resumer(session, o.cache, result.failedAt, exec, events, sid);
+  if (result.failedAt >= 0) session.resume = resumer(session, { open: [o.cache.calls[result.failedAt]], rest: o.cache.calls.slice(result.failedAt + 1) }, o.cache, exec, events, sid);
   const snap = await exec("snapshot", { intent: "リプレイが失敗した時点の画面を確認（引き継ぎ用）" });
   events.emit("replay_handoff", { reason: result.reason, replayed }, sid);
   return { ok: false, reason: result.reason, handoff: { replayed, reason: result.reason, text: renderHandoff(o.cache, result, session, snap.text) } };
@@ -120,16 +120,31 @@ export async function replayInSession(o: {
 /**
  * 部分修復: 探索担当が失敗した操作の代わりを済ませた後、前回の残りの操作を LLM なしで再生する（resume-replay ツール）。
  * また失敗したらそこで止まり、その操作を新しい「失敗した操作」として返す（代わりを済ませたら、もう一度呼べる）。
+ * 記録の途中の編集（src/trail-edit.ts）でも、変えた後の残りの再生に使う。
+ * @param todo open: 探索担当が代わりを行う操作（失敗した操作・差し替える操作）、rest: その後に再生する操作
+ * @param cache 前回の結果（途中の記録からの再開・編集では無い）
  */
-function resumer(session: BrowserSession, cache: ReplayCache, failedAt: number, exec: Exec, events: EventLog, sid: string): NonNullable<BrowserSession["resume"]> {
-  let pending = cache.calls.slice(failedAt); // 先頭は失敗した操作（探索担当が代わりを行う）
+export function resumer(
+  session: BrowserSession,
+  todo: { open: ToolCall[]; rest: ToolCall[] },
+  cache: ReplayCache | undefined,
+  exec: Exec,
+  events: EventLog,
+  sid: string,
+): NonNullable<BrowserSession["resume"]> {
+  let { open, rest: left } = todo;
+  let mark = session.steps.length;
+  const previous = cache ? `\n\n### 前回の結果（参考）\n${previousResult(cache)}` : "";
+  const next = cache ? "結果を確かめて finish を呼んでください" : "まだ確かめていない手順・期待結果があれば続け、済んだら finish を呼んでください";
   return {
-    remaining: () => Math.max(0, pending.length - 1),
+    remaining: () => left.length,
+    // 代わりの操作をまだ記録していなければ、元の操作も残りに数える（ここで中断しても記録から消えないように）
+    pending: () => [...(session.steps.length <= mark ? open : []), ...left],
     run: async (skip) => {
-      const rest = pending.slice(1 + skip);
+      const rest = left.slice(skip);
       if (!rest.length) {
         session.resume = undefined;
-        return { ok: true, text: `再生する前回の操作は残っていません。結果を確かめて finish を呼んでください。\n\n### 前回の結果（参考）\n${previousResult(cache)}` };
+        return { ok: true, text: `再生する前回の操作は残っていません。${next}。${previous}` };
       }
       for (const [j, call] of rest.entries()) {
         const before = session.steps.length;
@@ -138,10 +153,12 @@ function resumer(session: BrowserSession, cache: ReplayCache, failedAt: number, 
           for (const s of session.steps.slice(before)) session.replayedSeqs.add(s.seq);
           continue;
         }
-        pending = rest.slice(j);
+        open = [call];
+        left = rest.slice(j + 1);
+        mark = session.steps.length;
         const snap = await exec("snapshot", { intent: "再生が失敗した時点の画面を確認（引き継ぎ用）" });
         events.emit("replay_resume", { replayed: j, failed: describeCall(call) }, sid);
-        const after = pending.slice(1);
+        const after = left;
         return {
           ok: false,
           text: [
@@ -159,14 +176,13 @@ function resumer(session: BrowserSession, cache: ReplayCache, failedAt: number, 
           ].join("\n"),
         };
       }
-      pending = [];
       session.resume = undefined;
       events.emit("replay_resume", { replayed: rest.length }, sid);
       return {
         ok: true,
         text:
-          `前回の残りの操作 ${rest.length} 件をすべて再生しました（LLM 不使用・記録済み）。シナリオの最後の操作まで終わっています。\n` +
-          `結果を確かめて finish を呼んでください（手順ごと・期待結果ごとの結果は記録から埋まる）。\n\n### 前回の結果（参考）\n${previousResult(cache)}`,
+          `前回の残りの操作 ${rest.length} 件をすべて再生しました（LLM 不使用・記録済み）。${cache ? "シナリオの最後の操作まで終わっています。" : ""}\n` +
+          `${next}（手順ごと・期待結果ごとの結果は記録から埋まる）。${previous}`,
       };
     },
   };
@@ -256,15 +272,15 @@ function renderHandoff(cache: ReplayCache, r: Extract<ReplayResult, { ok: false 
 }
 
 /** 再生中に機械が対象を置き換えた操作（探索担当が、失敗の原因が置き換えの誤りでないか判断できるように） */
-function healedNote(session: BrowserSession): string[] {
+export function healedNote(session: BrowserSession): string[] {
   if (!session.healed.length) return [];
   return [``, `### 再生中に LLM なしで対象を置き換えた操作（成功して記録済み。誤りなら undo してやり直す）`, ...renderHealed(session.healed)];
 }
 
-const SNAPSHOT_MAX = 2500;
+export const SNAPSHOT_MAX = 2500;
 
 /** キャッシュのツール呼び出しを 1 行で（例: [手順3] カート画面を開く — act click page.getByRole('link', { name: 'カート' })） */
-function describeCall(c: ToolCall): string {
+export function describeCall(c: ToolCall): string {
   const i = c.input as {
     step?: number;
     intent?: string;
@@ -300,4 +316,4 @@ function describeCall(c: ToolCall): string {
   return `[手順${i.step ?? 0}] ${clip(i.intent ?? "", 40)} — ${clip(body, 200)}`;
 }
 
-const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
+export const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);

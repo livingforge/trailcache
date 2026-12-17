@@ -12,6 +12,9 @@ import { chromium, type Browser } from "@playwright/test";
 import { z } from "zod";
 import { ensureApp } from "./app.ts";
 import { briefingSections, writeSourceHints } from "./briefing.ts";
+import { withCleanApp, type ResetResult } from "./app-reset.ts";
+import { loadDraft, saveDraft, trailOf } from "./draft-trail.ts";
+import { editError, EditInput, editTrail, renderTrail, reopenTrail } from "./trail-edit.ts";
 import { BrowserSession, browserToolSpecs, emitMapUpdate, executeLogged, undeclaredText, undeclaredUses } from "./browser-tools.ts";
 import { fileURLToPath } from "node:url";
 import { CLI, config, entryPath, loginEntry } from "./config.ts";
@@ -34,7 +37,7 @@ import { buildPlan, findPrefixTrail, readPlan, renderPlan, renderScenarioPlan, s
 import { renderMarkdown } from "./report.ts";
 import { addNote, DECISION_LABEL, DECISIONS, generationBlockedReason, readNotes, readReview, writeReview, type Decision, type ReviewEntry } from "./review.ts";
 import { destinationChoices, renderChoices } from "./destinations.ts";
-import { FinishShape, ScenarioSchema, type ExplorationReport, type FinishInput, type Scenario } from "./schema.ts";
+import { FinishShape, ScenarioSchema, type ExplorationReport, type FinishInput, type Scenario, type ToolCall } from "./schema.ts";
 import { deleteSeed, getSeed, listSeeds, saveSeed, SEED_NAME, seedCallCode, seedsModulePath, writeSeedsModule, type Seed } from "./seeds.ts";
 import { loginKey } from "./login-lock.ts";
 import { parseSpecDetailed, readSpecText, specPreamble } from "./spec-parser.ts";
@@ -166,6 +169,8 @@ const schemas: Record<string, z.ZodType> = {
     all: z.boolean().optional(),
     nav: z.boolean().optional(),
   }),
+  steps: IdsZ,
+  edit: EditInput.extend(Ids),
   note: z.object({ ...Ids, text: z.string().optional() }),
   review: z.object({
     run_id: z.string(),
@@ -177,6 +182,9 @@ const schemas: Record<string, z.ZodType> = {
   }),
   ...Object.fromEntries(browserToolSpecs.map((t) => [t.name, (t.schema as z.ZodObject).extend(Ids)])),
 };
+
+/** 記録を変えないブラウザ操作 */
+const READ_ONLY = new Set(["snapshot", "probe"]);
 
 export const COMMANDS = Object.keys(schemas);
 
@@ -314,6 +322,10 @@ export class TrailcacheService {
           return this.paged(await this.begin(args.run_id, args.scenario_id, args.no_replay), args.run_id, args.scenario_id);
         case "finish":
           return await this.finish(args);
+        case "steps":
+          return this.listSteps(args.run_id, args.scenario_id);
+        case "edit":
+          return await this.edit(args.run_id, args.scenario_id, { op: args.op, from: args.from, to: args.to });
         case "report":
           return this.report(args.run_id);
         case "status":
@@ -804,6 +816,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
    * 探索の開始。リプレイのキャッシュがあれば、まず LLM なしで再生する:
    * - 全部通れば探索は完了（サブエージェントは finish 不要）
    * - 途中で失敗したら、そこまでの記録とブラウザの状態を残したまま、失敗した操作からの続きをサブエージェントに任せる
+   * 前の探索が途中で終わっていれば（失敗・中断・blocked）、その記録を再生して続きから任せる（src/draft-trail.ts）。
    * レビューで「再探索」と判断されたシナリオ、--no-replay 指定時は再生せず最初から探索する。
    */
   private async begin(runId: string, sid: string, noReplay = false): Promise<CmdResult> {
@@ -816,6 +829,16 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
     const prev = this.live.get(key);
     this.live.delete(key);
     await prev?.session.stop(); // やり直し時は前のセッションを破棄
+    await this.getBrowser(); // 対象アプリが起動していなければ起動する（初期化を呼べるように）
+    return withCleanApp({ reset: this.planOf(run).reset, runDir: run.dir, sid, events: run.events }, (reset) => this.beginScenario(run, scenario, noReplay, reset));
+  }
+
+  /** begin の本体（データの初期化を済ませてから呼ぶ） */
+  private async beginScenario(run: Run, scenario: Scenario, noReplay: boolean, reset: ResetResult): Promise<CmdResult> {
+    const runId = run.id;
+    const sid = scenario.id;
+    const key = `${runId}/${sid}`;
+    const resetText = reset.text ? `## アプリのデータ\n${reset.text}` : "";
     const browser = await this.getBrowser();
     const newSession = async () => {
       const s = new BrowserSession(browser, { runDir: run.dir, scenarioId: sid, events: run.events, baseURL: config.baseURL });
@@ -823,9 +846,21 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
       return s;
     };
     const started = Date.now();
-    let session = await newSession();
+    const review = readReview(run.dir)[sid];
+    const reexplore = review?.decision === "reexplore";
+    let cache = noReplay || reexplore ? undefined : loadReplayCache(scenario);
+    // 途中の記録は、キャッシュ・再探索の指示より新しいときだけ使う（再探索の指示の後に中断したものは、続きから）
+    const draft = noReplay ? undefined : loadDraft(scenario, cache?.savedAt, reexplore ? review.at : undefined);
+    let draftText = "";
+    let session: BrowserSession;
+    if (draft) {
+      cache = undefined;
+      run.events.emit("scenario_start", { title: scenario.title }, sid);
+      const r = await reopenTrail({ newSession, trail: draft, scenario, runDir: run.dir, events: run.events, ref: `${sid}@${runId}` });
+      session = r.session;
+      draftText = r.text;
+    } else session = await newSession();
     let handoffText = "";
-    const cache = noReplay || readReview(run.dir)[sid]?.decision === "reexplore" ? undefined : loadReplayCache(scenario);
     if (cache) {
       run.events.emit("scenario_start", { title: scenario.title, mode: "replay" }, sid);
       let r: Awaited<ReturnType<typeof replayInSession>>;
@@ -841,7 +876,8 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
         return ok(
           `探索は完了しました（finish 不要）。過去に成功した操作 ${r.report.steps.length} 件をリプレイで再生し、すべて通りました（LLM 不使用）。\n` +
             `${sid}: ${r.report.feasibility} — ${r.report.summary}` +
-            (r.report.healed?.length ? `\n対象を置き換えた操作（LLM なし。最後まで通ったので採用）:\n${renderHealed(r.report.healed).join("\n")}` : ""),
+            (r.report.healed?.length ? `\n対象を置き換えた操作（LLM なし。最後まで通ったので採用）:\n${renderHealed(r.report.healed).join("\n")}` : "") +
+            (reset.text ? `\n${reset.text}` : ""),
         );
       }
       if (r.handoff) handoffText = r.handoff.text;
@@ -850,10 +886,10 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
         session = await newSession();
         run.events.emit("scenario_start", { title: scenario.title }, sid);
       }
-    } else run.events.emit("scenario_start", { title: scenario.title }, sid);
+    } else if (!draft) run.events.emit("scenario_start", { title: scenario.title }, sid);
     // 同じ手順で始まるシナリオを先に探索してあれば、その手順までの検証済みの操作を LLM なしで再生してから渡す
     let prefixText = "";
-    if (!handoffText && !noReplay && readReview(run.dir)[sid]?.decision !== "reexplore") {
+    if (!draft && !handoffText && !noReplay && !reexplore) {
       const trail = findPrefixTrail(scenario);
       if (trail) {
         const r = await replayPrefix({ session, scenario, trail, runDir: run.dir, events: run.events }).catch((err) => {
@@ -878,6 +914,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
         [
           BEGIN_PREFACE,
           `## シナリオ\n${JSON.stringify(scenario)}`,
+          resetText,
           handoffText,
           b.review,
           b.context,
@@ -889,15 +926,18 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
           .join("\n\n"),
       );
     }
-    const commons = renderScenarioPlan(this.planOf(run), scenario, { prefixReplayed: !!prefixText });
+    const commons = renderScenarioPlan(this.planOf(run), scenario, { prefixReplayed: !!prefixText || !!draft });
     const b = briefingSections({ runDir: run.dir, scenario, context: run.context, commons });
     return ok(
       [
         BEGIN_PREFACE,
         `## シナリオ\n${JSON.stringify(scenario, null, 2)}`,
+        resetText,
+        draftText,
         prefixText,
         b.commons,
         b.review,
+        this.reeditHint(run, sid, reexplore && !draft),
         b.choices,
         b.context,
         b.origins,
@@ -1157,7 +1197,84 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
     const l = this.getLive(run_id, scenario_id);
     l.toolCalls++;
     const out = await executeLogged(l.session, run.events, scenario_id, name, input);
+    // 探索がどこで止まっても続きから始められるように、操作のたびに残す（ログイン・分類の仕事は対象外）
+    if (!l.login && !READ_ONLY.has(name)) saveDraft(l.session, l.scenario, `${run.id}/${scenario_id}`);
     return { text: out.text, isError: !out.ok };
+  }
+
+  /**
+   * シナリオの今の記録: 探索中ならその記録、そうでなければこの run の探索結果と途中の記録のうち新しいほう。
+   * 始めたばかりで何も記録していない探索中も、後の 2 つを見る（再探索で、前回の記録の一部だけを直せるように）
+   */
+  private currentTrail(run: Run, sid: string): { seed?: string; calls: ToolCall[]; done?: number; from: string } | undefined {
+    const scenario = run.scenarios.find((s) => s.id === sid);
+    if (!scenario) throw new Error(`シナリオが見つかりません: ${sid}`);
+    const l = this.live.get(`${run.id}/${sid}`);
+    if (l) {
+      const t = trailOf(l.session);
+      if (!t) throw new Error(`${sid} の記録に、再生できない操作が含まれています`);
+      if (t.calls.length) return { ...t, from: "探索中" };
+    }
+    const file = path.join(run.dir, "exploration", `${sid}.json`);
+    const at = fs.existsSync(file) ? fs.statSync(file).mtime.toISOString() : undefined;
+    const draft = loadDraft(scenario, at);
+    if (draft) return { seed: draft.seed, calls: draft.calls, from: `途中の記録（${draft.source}）` };
+    if (!at) return undefined;
+    const rep = this.readReport(run, sid);
+    if (!rep.steps.length || rep.steps.some((s) => !s.call)) return undefined;
+    return { seed: rep.seed, calls: rep.steps.map((s) => s.call!), from: "探索の結果" };
+  }
+
+  private listSteps(runId: string, sid: string): CmdResult {
+    const t = this.currentTrail(this.getRun(runId), sid);
+    if (!t) return ok(`${sid} の記録はまだありません`);
+    return ok(`${sid} の操作 ${t.calls.length} 件（${t.from}）:\n${renderTrail(t)}\n途中だけ直す: ${CLI} edit ${sid}@${runId} replace N[-M] | insert N | delete N[-M]`);
+  }
+
+  /** 再探索の begin に添える、前回の記録の一部だけを直す方法 */
+  private reeditHint(run: Run, sid: string, show: boolean): string {
+    const n = show ? (this.currentTrail(run, sid)?.calls.length ?? 0) : 0;
+    if (!n) return "";
+    return (
+      `## 前回の記録を使う\n前回の探索の操作が ${n} 件残っている。レビューのコメントが一部の操作だけのことなら、最初から操作せず、` +
+      `steps ${sid}@${run.id} で番号を見て edit ${sid}@${run.id} replace N | insert N | delete N で直す。`
+    );
+  }
+
+  /** 記録の途中の操作だけを差し替える・挿入する・削除する。finish 済みのシナリオにも使える（直したら、もう一度 finish する） */
+  private async edit(runId: string, sid: string, e: EditInput): Promise<CmdResult> {
+    const run = this.getRun(runId);
+    const scenario = run.scenarios.find((s) => s.id === sid);
+    if (!scenario) return fail(`edit はシナリオの記録だけに使えます: ${sid}`);
+    const key = `${runId}/${sid}`;
+    const l = this.live.get(key);
+    l?.session.flushLatePages();
+    const trail = this.currentTrail(run, sid);
+    const bad = editError(trail?.calls ?? [], e);
+    if (bad || !trail) return fail(bad ?? "");
+    const browser = await this.getBrowser();
+    if (!l) run.events.emit("scenario_start", { title: scenario.title }, sid);
+    this.live.delete(key);
+    await l?.session.stop();
+    return withCleanApp({ reset: this.planOf(run).reset, runDir: run.dir, sid, events: run.events }, async (reset) => {
+      const { session, out } = await editTrail({
+        newSession: async () => {
+          const s = new BrowserSession(browser, { runDir: run.dir, scenarioId: sid, events: run.events, baseURL: config.baseURL });
+          await s.start();
+          return s;
+        },
+        prev: l?.session,
+        trail,
+        edit: e,
+        reset,
+        runDir: run.dir,
+        events: run.events,
+        sid,
+      });
+      this.live.set(key, { session, scenario, started: l?.started ?? Date.now(), toolCalls: (l?.toolCalls ?? 0) + 1 });
+      saveDraft(session, scenario, `${runId}/${sid}`);
+      return { text: out.text, isError: !out.ok };
+    });
   }
 
   private async finish(a: Record<string, any>): Promise<CmdResult> {
@@ -1170,6 +1287,13 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
     const undeclared = undeclaredUses(l.session.steps);
     if (undeclared.length && finish.feasibility !== "blocked")
       return fail(`finish を受け付けませんでした（探索は続いています）: ${undeclaredText(undeclared)}`);
+    // edit・途中からの再開で再生していない残りがあると、その操作が記録から落ちる
+    const left = l.session.resume?.mustFinish ? l.session.resume.remaining() : 0;
+    if (left && (finish.feasibility === "feasible" || finish.feasibility === "feasible_with_assumptions"))
+      return fail(
+        `finish を受け付けませんでした（探索は続いています）: まだ再生していない操作が ${left} 件あります。resume-replay で再生してください` +
+          `（もう要らない操作なら resume-replay ${scenario_id}@${run_id} ${left} で全部飛ばす）`,
+      );
     // 「実現可能」と言うには、全手順の操作と全期待結果の検証が記録されている必要がある（機械で確かめる）
     const { unverified } = completeFinish(l.scenario, l.session.steps, finish);
     if (unverified.length && (finish.feasibility === "feasible" || finish.feasibility === "feasible_with_assumptions"))
@@ -1195,7 +1319,10 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
     if (readReview(run.dir)[scenario_id]) writeReview(run.dir, scenario_id, undefined);
     run.events.emit("scenario_end", { feasibility: report.feasibility, summary: report.summary, report }, scenario_id);
     return ok(
-      `saved: ${scenario_id} → ${report.feasibility}（記録された操作・検証 ${report.steps.length} 件${report.replayed !== undefined ? `、うちリプレイ ${report.replayed} 件` : ""}${report.seed ? `、seed: ${report.seed}` : ""}）`,
+      `saved: ${scenario_id} → ${report.feasibility}（記録された操作・検証 ${report.steps.length} 件${report.replayed !== undefined ? `、うちリプレイ ${report.replayed} 件` : ""}${report.seed ? `、seed: ${report.seed}` : ""}）` +
+        (report.feasibility === "blocked" || report.feasibility === "ambiguous"
+          ? `\n記録は残っています。続きから: begin ${scenario_id}@${run_id} / 途中の操作だけ直す: edit ${scenario_id}@${run_id} replace|insert|delete N`
+          : ""),
     );
   }
 
@@ -1207,6 +1334,8 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
     const lines: string[] = [];
     const need: string[] = [];
     const triage = readTriage(run.dir).results;
+    /** 再生の前のデータの初期化の結果 → シナリオ（同じ説明は 1 行にまとめる） */
+    const resets = new Map<string, string[]>();
     for (const s of targets) {
       const tri = triage[s.id]?.state;
       // 仕分けで「既存のテストをそのまま使う」と決まったものは再生しない（テストが通ることのほうが強い確認）
@@ -1229,7 +1358,10 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
         lines.push(`${s.id}: skip（探索中）`);
         continue;
       }
-      const r = await runReplay({ browser, scenario: s, cache, runDir: run.dir, events: run.events });
+      const r = await withCleanApp({ reset: this.planOf(run).reset, runDir: run.dir, sid: s.id, events: run.events }, (reset) => {
+        if (reset.text) resets.set(reset.text, [...(resets.get(reset.text) ?? []), s.id]);
+        return runReplay({ browser, scenario: s, cache, runDir: run.dir, events: run.events });
+      });
       if (r.ok) {
         if (readReview(run.dir)[s.id]) writeReview(run.dir, s.id, undefined);
         const healed = r.report.healed ?? [];
@@ -1245,6 +1377,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
     const failedNow = lines.filter((l) => l.includes(": replay-failed")).map((l) => l.split(":")[0]);
     const prevState = readReplayState(run.dir);
     if (!only?.length) fs.writeFileSync(path.join(run.dir, "replay.json"), JSON.stringify({ runs: prevState.runs + 1, failed: failedNow }, null, 2));
+    for (const [text, ids] of resets) lines.push(`（${ids.join(", ")}: ${text}）`);
     return ok(`${lines.join("\n")}\n探索が必要: ${need.length ? need.join(", ") : "なし"}`);
   }
 

@@ -70,6 +70,7 @@ function loadConfig() {
     dashboardPort: "DASHBOARD_PORT",
     logoutOnEnd: "TRAILCACHE_LOGOUT",
     exclusiveLogin: "TRAILCACHE_EXCLUSIVE_LOGIN",
+    resetBeforeReplay: "TRAILCACHE_RESET",
   };
   for (const [key, env] of Object.entries(map)) {
     const v = c[key];
@@ -146,6 +147,7 @@ const envKey = () => {
     // 終わりにログアウトするか・同じ利用者を同時に 1 つに絞るか（サーバーが起動時に読むので、変えたら再起動する）
     process.env.TRAILCACHE_LOGOUT === "1",
     process.env.TRAILCACHE_EXCLUSIVE_LOGIN === "1",
+    process.env.TRAILCACHE_RESET !== "0",
     process.env.TRAILCACHE_LOGIN_PATH ?? "",
     process.env.TRAILCACHE_OTP ?? "",
     process.env.TRAILCACHE_OTP_PATTERN ?? "",

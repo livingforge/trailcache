@@ -49,6 +49,7 @@ export const EXPLORER_RULES = `あなたはE2Eテストの「探索担当」で�
 - 優先順位: role+name > label > placeholder > testid > text > css。同名が複数なら within で親（article / row / form など）を指定する。nth は最後の手段
 - act は一致が1件でないと実行されず、候補が返る。候補を見て絞り込む
 - 誤った操作（間違った入力・不要な遷移）は undo で記録から外す。記録はそのままテストになる
+- 途中の操作の誤り・抜けに後で気づいたら、begin からやり直さない。steps で番号を見て edit replace N | insert N → その操作だけ act / check → resume-replay（削除は edit delete N だけ）
 
 ${PAGES_DIALOGS_FRAMES}
 

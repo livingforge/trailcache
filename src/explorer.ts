@@ -1,17 +1,22 @@
+import path from "node:path";
 import { scrub } from "./secrets.ts";
 import type Anthropic from "@anthropic-ai/sdk";
 import type { Browser } from "@playwright/test";
-import { BrowserSession, browserToolDefs, executeLogged, undeclaredText, undeclaredUses } from "./browser-tools.ts";
+import { withCleanApp, type ResetResult } from "./app-reset.ts";
+import { BrowserSession, browserToolDefs, executeLogged, toInputSchema, undeclaredText, undeclaredUses, type ToolOutcome } from "./browser-tools.ts";
 import { explorerBriefing } from "./briefing.ts";
 import { config } from "./config.ts";
+import { loadDraft, saveDraft, trailOf } from "./draft-trail.ts";
 import type { EventLog } from "./events.ts";
 import { addUsage, client, common, type Usage } from "./llm.ts";
 import { buildReport } from "./build-report.ts";
 import { persistExploration } from "./persist.ts";
 import { EXPLORER_RULES, HANDOFF_GUIDE } from "./prompts.ts";
+import { parseReset, type Plan } from "./plan.ts";
 import type { ReplayCache } from "./replay-cache.ts";
 import { replayInSession, type Handoff, type ReplayOutcome } from "./replay.ts";
 import type { ExplorationReport, FinishInput, Scenario } from "./schema.ts";
+import { EDIT_DESCRIPTION, editError, EditInput, editTrail, renderTrail, reopenTrail } from "./trail-edit.ts";
 
 type MessageParam = Anthropic.Beta.Messages.BetaMessageParam;
 type ToolResult = Anthropic.Beta.Messages.BetaToolResultBlockParam;
@@ -55,7 +60,13 @@ const finishTool: Anthropic.Beta.Messages.BetaTool = {
   },
 };
 
-export async function exploreScenario(opts: {
+/** 記録の一覧と途中の編集。セッションを差し替えるので、ブラウザのツール（browserToolDefs）とは別に扱う */
+const trailTools: Anthropic.Beta.Messages.BetaTool[] = [
+  { name: "steps", description: "記録した操作の一覧を番号付きで見る（edit で使う番号）。", input_schema: { type: "object", properties: {} } },
+  { name: "edit", description: EDIT_DESCRIPTION, input_schema: toInputSchema(EditInput) },
+];
+
+interface ExploreOptions {
   browser: Browser;
   scenario: Scenario;
   /** 仕様の共通情報（対象URL・テストユーザーなど） */
@@ -64,9 +75,19 @@ export async function exploreScenario(opts: {
   events: EventLog;
   /** 過去に成功した操作のキャッシュ。あれば先に LLM なしで再生し、全部通れば LLM を使わない。途中で失敗したらそこから LLM が引き継ぐ */
   replay?: ReplayCache;
+  /** 前の探索の途中の記録があれば、そこから続ける */
+  resumeDraft?: boolean;
   /** 進捗の表示（CLI 出力用） */
   log?: (msg: string) => void;
-}): Promise<ExplorationReport> {
+}
+
+/** シナリオを探索する。仕様にデータの初期化の方法があれば、先に初期化する（ほかのシナリオが使用中なら行わない） */
+export function exploreScenario(opts: ExploreOptions): Promise<ExplorationReport> {
+  const reset = parseReset(opts.specContext ?? "");
+  return withCleanApp({ reset, runDir: opts.runDir, sid: opts.scenario.id, events: opts.events }, (r) => explore(opts, reset, r));
+}
+
+async function explore(opts: ExploreOptions, reset: Plan["reset"], first: ResetResult): Promise<ExplorationReport> {
   const { scenario, events } = opts;
   const sid = scenario.id;
   const started = Date.now();
@@ -76,9 +97,19 @@ export async function exploreScenario(opts: {
     await s.start();
     return s;
   };
-  let session = await newSession();
+  const source = `${path.basename(opts.runDir)}/${sid}`;
+  const draft = opts.resumeDraft ? loadDraft(scenario, opts.replay?.savedAt) : undefined;
+  let draftText = "";
+  let session: BrowserSession;
+  if (draft) {
+    events.emit("scenario_start", { title: scenario.title }, sid);
+    const r = await reopenTrail({ newSession, trail: draft, scenario, runDir: opts.runDir, events });
+    session = r.session;
+    draftText = r.text;
+    opts.log?.(`[${sid}] 前の探索の途中の記録 ${session.steps.length} 件を再生 → 続きから探索`);
+  } else session = await newSession();
   let handoff: Handoff | undefined;
-  if (opts.replay) {
+  if (!draft && opts.replay) {
     events.emit("scenario_start", { title: scenario.title, mode: "replay" }, sid);
     let r: ReplayOutcome;
     try {
@@ -99,7 +130,25 @@ export async function exploreScenario(opts: {
       session = await newSession();
       events.emit("scenario_start", { title: scenario.title }, sid);
     }
-  } else events.emit("scenario_start", { title: scenario.title }, sid);
+  } else if (!draft) events.emit("scenario_start", { title: scenario.title }, sid);
+
+  /** steps / edit（edit はセッションを差し替える） */
+  const trailTool = async (name: string, input: unknown): Promise<ToolOutcome> => {
+    session.flushLatePages();
+    const trail = trailOf(session);
+    if (!trail) return { ok: false, text: "記録に、再生できない操作が含まれています" };
+    if (name === "steps") return { ok: true, text: trail.calls.length ? scrub(renderTrail(trail)) : "記録はまだありません" };
+    const parsed = EditInput.safeParse(input);
+    const bad = parsed.success ? editError(trail.calls, parsed.data) : `入力が不正: ${parsed.error.message}`;
+    if (bad || !parsed.success) return { ok: false, text: bad ?? "" };
+    const prev = session;
+    await prev.stop();
+    const r = await withCleanApp({ reset, runDir: opts.runDir, sid, events }, (done) =>
+      editTrail({ newSession, prev, trail, edit: parsed.data, reset: done, runDir: opts.runDir, events, sid }),
+    );
+    session = r.session;
+    return { ...r.out, text: scrub(r.out.text) };
+  };
 
   const messages: MessageParam[] = [
     {
@@ -107,7 +156,9 @@ export async function exploreScenario(opts: {
       content: scrub(
         `次のシナリオを探索してください。\n\n${explorerBriefing({ runDir: opts.runDir, scenario, context: opts.specContext ?? "", handoff: !!handoff })}\n\n` +
         `## シナリオ\n${JSON.stringify(scenario, null, 2)}` +
-        (handoff ? `\n\n${HANDOFF_GUIDE}\n\n${handoff.text}` : ""),
+        (first.text ? `\n\n## アプリのデータ\n${first.text}` : "") +
+        (handoff ? `\n\n${HANDOFF_GUIDE}\n\n${handoff.text}` : "") +
+        (draftText ? `\n\n${draftText}` : ""),
       ),
     },
   ];
@@ -133,7 +184,7 @@ export async function exploreScenario(opts: {
         output_config: { effort: config.explorerEffort },
         cache_control: { type: "ephemeral" }, // 会話の接頭辞を自動キャッシュ（毎ターンの再送コストを削減）
         system: SYSTEM,
-        tools: [...browserToolDefs, finishTool],
+        tools: [...browserToolDefs, ...trailTools, finishTool],
         messages,
       });
       addUsage(usage, res.usage);
@@ -181,7 +232,11 @@ export async function exploreScenario(opts: {
           results.push({ type: "tool_result", tool_use_id: tu.id, content: "ok" });
           continue;
         }
-        const out = await executeLogged(session, events, sid, tu.name, tu.input as Record<string, unknown>);
+        const out =
+          tu.name === "steps" || tu.name === "edit"
+            ? await trailTool(tu.name, tu.input)
+            : await executeLogged(session, events, sid, tu.name, tu.input as Record<string, unknown>);
+        saveDraft(session, scenario, source);
         results.push({ type: "tool_result", tool_use_id: tu.id, content: out.text, ...(out.ok ? {} : { is_error: true }) });
       }
       if (finish) break;
