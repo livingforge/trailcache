@@ -216,8 +216,9 @@ async function runTool(service: TrailcacheService, allowed: Set<string>, name: s
     }
     if (name === "edit_file") {
       const file = writablePath(String(input.path));
-      const text = fs.readFileSync(file, "utf8");
-      const oldText = String(input.old_text);
+      // read_file と同じく、平文の秘密の値を参照に置き換えた内容と照合する（見えている文字列で編集できるように）
+      const text = scrubCode(fs.readFileSync(file, "utf8"));
+      const oldText = scrubCode(String(input.old_text));
       const n = oldText ? text.split(oldText).length - 1 : 0;
       if (n !== 1) return { text: `error: old_text がファイルの中に ${n} 回あります（1 回だけ現れる文字列にしてください）`, isError: true };
       fs.writeFileSync(file, scrubCode(text.replace(oldText, () => String(input.new_text))));
