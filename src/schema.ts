@@ -95,7 +95,8 @@ export interface ExplorationReport {
     failedAttempts: number;
     durationMs: number;
   };
-  evidence: { trace: string; screenshotsDir: string };
+  /** trace: 秘密の値を入力した探索では残さないので、無い */
+  evidence: { trace?: string; screenshotsDir: string };
 }
 
 const StepStatusZ = z.enum(["ok", "blocked", "ambiguous", "not_checked"]);

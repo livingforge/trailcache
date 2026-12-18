@@ -771,6 +771,9 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
     });
     for (const [sid, t] of Object.entries(run.loginTasks))
       lines.push(`${sid}: login-seed=${this.live.has(`${run.id}/${sid}`) ? "exploring" : t.status}（seed '${t.name}'${t.note ? `。${t.note}` : ""}）`);
+    // トレースは、秘密の値（パスワードなど）を入力した探索では残らない。残っているものだけを案内する
+    for (const s of run.scenarios)
+      if (fs.existsSync(path.join(run.dir, "traces", `${s.id}.zip`))) lines.push(`trace: npx playwright show-trace ${path.relative(process.cwd(), run.dir).replace(/\\/g, "/")}/traces/${s.id}.zip`);
     return ok(lines.join("\n"));
   }
 
@@ -1481,7 +1484,8 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
   private draftWithPom(run: Run, report: ExplorationReport): { draft: string; pomNote: string } {
     const reset = this.planOf(run).reset;
     // seed の関数（tests/seeds/index.ts）は save-seed のときに書き出す。生成物の置き場所を変えた後などで無ければ、知識から書き出し直す
-    if (!fs.existsSync(seedsModulePath())) writeSeedsModule();
+    // 以前の版が書き出したもの（here の無い形）も書き出し直す
+    if (!fs.existsSync(seedsModulePath()) || !fs.readFileSync(seedsModulePath(), "utf8").includes("here?: boolean")) writeSeedsModule();
     if (!config.pom) return { draft: draftTest(report, { reset }), pomNote: "" };
     const model = buildPom();
     writePom(model);

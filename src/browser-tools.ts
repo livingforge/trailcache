@@ -10,7 +10,7 @@ import { LocatorZ, q, toCli, toCode, toLocator, type LocatorSpec } from "./locat
 import type { EventLog } from "./events.ts";
 import type { DialogRecord, RecordedStep, ToolCall } from "./schema.ts";
 import { ID_SEGMENT, isScreenUrl, loadScreenMap, recordSteps, urlPattern, type MapDiff } from "./screen-map.ts";
-import { closeWithin, getSeed, interruptClicks, interruptTrigger, type Interrupt, listSeeds, saveSeed, SEED_NAME, seedCallCode, seedLogsOut, type Seed } from "./seeds.ts";
+import { closeWithin, getSeed, interruptClicks, interruptTrigger, type Interrupt, listSeeds, saveSeed, SEED_NAME, seedCallCode, seedLoginHere, seedLogsOut, type Seed } from "./seeds.ts";
 import { findLogout, pressLogout } from "./logout.ts";
 import { isLoginScreen } from "./auth-gate.ts";
 import { acquireLogin, loginKey, loginLabel, releaseLogin, seedIsExclusive } from "./login-lock.ts";
@@ -391,6 +391,10 @@ export class BrowserSession {
   private seq = 0;
   private shotSeq = 0;
   readonly tracePath: string;
+  /** トレースを残すか（秘密の値を入力したセッションは残さない） */
+  get keepsTrace(): boolean {
+    return !this.secretUsed;
+  }
   /** 秘密の値（env:NAME）を入力した。トレースは、その時点で止めて残さない */
   private secretUsed = false;
   readonly shotsDir: string;
@@ -1758,7 +1762,7 @@ export class BrowserSession {
    * 待たないと、ログインの通信が終わる前に次の goto でログインが打ち切られ、未ログインのまま進んでしまう
    * （ボタンを押した直後は画面遷移がまだ始まっておらず、settle の domcontentloaded はすぐ満たされる）
    */
-  private async replaySeedSteps(seed: Seed): Promise<ToolOutcome> {
+  private async replaySeedSteps(seed: Seed, o: { here?: { skip: number; leave: string } } = {}): Promise<ToolOutcome> {
     // 手順の途中で別の利用者に切り替える: 設定で選ばれていれば、前の利用者をログアウトしてから（ログインしたまま残さない）
     const switching = !!this.loginSeed && this.loginSeed !== seed.name;
     if (switching) await this.logout().catch(() => {});
@@ -1790,7 +1794,7 @@ export class BrowserSession {
       const sw = await this.execute("tab", { name: name ?? "page", intent: "seed を記録したときと同じページに切り替える" });
       return sw.ok ? undefined : fail(`${after}の後、ページ ${name ?? "page"} に切り替えられません（記録したときは別ウィンドウが開いた。アプリが変わった可能性）\n${sw.text}`);
     };
-    for (const st of seed.steps) {
+    for (const st of seed.steps.slice(o.here?.skip ?? 0)) {
       const out = await this.execute(st.call.name, st.call.input);
       if (!out.ok) return fail(`${st.code}（アプリが変わった可能性）\n${out.text}`);
       const lost = await follow(st.on, st.code);
@@ -1802,7 +1806,11 @@ export class BrowserSession {
       const lost = await follow(seed.endPage, "最後の操作");
       if (lost) return lost;
     }
-    if (seed.endPath) {
+    if (o.here) {
+      // ログイン後にどの画面へ移るかはアプリに任せる（元の画面に戻る・ホームに移る）
+      if (!(await this.leavePath(o.here.leave))) return fail(`最後の操作の後、15 秒待ってもログイン画面のままです${await this.whereNow()}`);
+      await this.page.waitForLoadState("networkidle", { timeout: 3_000 }).catch(() => {});
+    } else if (seed.endPath) {
       if (!(await this.reachPath(seed.endPath))) return notReached("最後の操作", seed.endPath);
       // 最後の操作の通信（カートに追加など）が終わるのを待つ。ポーリングするアプリでは静かにならないので上限付き
       await this.page.waitForLoadState("networkidle", { timeout: 3_000 }).catch(() => {});
@@ -1822,18 +1830,25 @@ export class BrowserSession {
     if (this.pageVar !== "page")
       return { ok: false, text: `手順の途中の use-seed は最初のページ（page）で使ってください（tab page で戻る）。\n${this.pageList()}` };
     const from = this.urlPath();
-    const replayed = await this.replaySeedSteps(seed);
+    // ログイン画面が出ていれば、そこに入力する。入口を開き直すと、ログインの後で元の画面に戻るアプリの戻り先が失われる。
+    // 利用者の切り替えでログアウトする設定のときは、その操作で画面が変わるので、これまでどおり入口から
+    const can = seedLoginHere(seed);
+    const logsOut = !!this.loginSeed && this.loginSeed !== seed.name && seedLogsOut(getSeed(this.loginSeed));
+    const here = can && !logsOut && (await this.reachPath(can.from, 1_000)) && (await isLoginScreen(this.page)) ? can : undefined;
+    const replayed = await this.replaySeedSteps(seed, { here });
     if (!replayed.ok)
       return {
         ok: false,
         text: `${replayed.text}\n（別の利用者でログイン中なら、先に画面のログアウトを act で操作してから use-seed してください）`,
       };
     // 別ウィンドウで終わる seed は、そのウィンドウを page として受け取る（page = await seeds['<name>'](page);）
-    const code = seedCallCode(seed.name);
+    // いつもの画面に着いたなら、入口から始めても同じなので、テストの書き方は変えない
+    const elsewhere = !!here && !(seed.endPath && (await this.reachPath(seed.endPath, 100)));
+    const code = seedCallCode(seed.name, elsewhere);
     this.record({ specStep: step, intent, kind: "goto", code, from });
     return {
       ok: true,
-      text: `seed '${seed.name}' の操作 ${seed.steps.length} 件を再生しました（現在 ${this.urlPath()}）: ${seed.covers.join("、")}\nrecorded: ${code}`,
+      text: `${here ? "出ていたログイン画面にそのまま入力して、" : ""}seed '${seed.name}' の操作 ${seed.steps.length - (here?.skip ?? 0)} 件を再生しました（現在 ${this.urlPath()}）: ${seed.covers.join("、")}\nrecorded: ${code}`,
     };
   }
 
@@ -1846,6 +1861,14 @@ export class BrowserSession {
     const at = (u: URL) =>
       p.startsWith("/") ? u.origin === app && urlPattern(u.pathname + hashRoute(u.hash, false)) === urlPattern(p) : u.host + u.pathname.replace(/;[^/]*/g, "") === p;
     return this.page.waitForURL(at, { timeout }).then(
+      () => true,
+      () => false,
+    );
+  }
+
+  /** 画面 p を離れるまで待つ（ログイン画面から、どこかの画面に移る） */
+  private async leavePath(p: string, timeout = 15_000): Promise<boolean> {
+    return this.page.waitForURL((u) => urlPattern(u.pathname + hashRoute(u.hash, false)) !== urlPattern(p), { timeout }).then(
       () => true,
       () => false,
     );

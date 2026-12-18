@@ -47,7 +47,7 @@ export function renderMarkdown(runId: string, reports: ExplorationReport[], unex
     if (r.assumptions.length) out.push("", "**置いた前提**", ...r.assumptions.map((a) => `- ${a}`));
     if (r.openQuestions.length) out.push("", "**確認したいこと**", ...r.openQuestions.map((a) => `- [ ] ${a}`));
     out.push("", "<details><summary>検証済みの操作</summary>", "", "```ts", ...r.steps.map((st) => st.code), "```", "</details>");
-    out.push("", `trace: \`npx playwright show-trace .trailcache/runs/${runId}/${r.evidence.trace}\``);
+    out.push("", r.evidence.trace ? `trace: \`npx playwright show-trace .trailcache/runs/${runId}/${r.evidence.trace}\`` : "trace: なし（ログインのパスワードなど、秘密の値を入力した探索では残さない）");
   }
   return out.join("\n") + "\n";
 }

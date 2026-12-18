@@ -73,6 +73,11 @@ const fromEnv = () => ({
    * 既定で行う（生成テストの beforeEach と同じ呼び出し）。TRAILCACHE_RESET=0 で行わない
    */
   resetBeforeReplay: process.env.TRAILCACHE_RESET !== "0",
+  /**
+   * 初期化の前に、ほかの処理（並列の探索・テストの実行）がアプリを使い終わるのを待つ時間（ミリ秒）。TRAILCACHE_RESET_WAIT_SEC で秒を指定。
+   * 待つのは、前の初期化の後にそのシナリオ自身がアプリを使っていたとき（再探索・編集）だけ。過ぎたら初期化を見送る
+   */
+  resetWaitMs: Math.max(0, Number(process.env.TRAILCACHE_RESET_WAIT_SEC ?? 180)) * 1000,
   /** crawl で同時にたどる利用者（seed）の数 */
   crawlConcurrency: Math.max(1, Number(process.env.TRAILCACHE_CRAWL_CONCURRENCY ?? 3)),
   /** 仕分け（triage）で既存のテストを実行するときの、操作 1 つの待ち時間（ミリ秒）。0 で制限なし */

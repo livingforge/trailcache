@@ -86,7 +86,26 @@ export const SEED_NAME = /^[A-Za-z0-9][\w-]{0,40}$/;
 /** seed の終わりで操作するページが、始めのページと違う（別ウィンドウで終わる）。テストは page = await seeds['<name>'](page) で受け取る */
 export const seedSwitchesPage = (seed: Seed | undefined): boolean => !!seed && (!!seed.endPage || seed.steps.some((s) => !!s.rebind));
 /** テストに書く seed の呼び出し（1 行） */
-export const seedCallCode = (name: string): string => `${seedSwitchesPage(getSeed(name)) ? "page = " : ""}await seeds[${q(name)}](page);`;
+export const seedCallCode = (name: string, here = false): string => `${seedSwitchesPage(getSeed(name)) ? "page = " : ""}await seeds[${q(name)}](page${here ? ", { here: true }" : ""});`;
+
+/**
+ * 手順の途中で、いま出ているログイン画面にそのまま入力できる seed（here）。
+ * 未ログインで開いた画面からログイン画面に移されたとき、入口を開き直すと「元の画面に戻る」情報（/login?next=… など）が失われるので、
+ * 最初の入力の手前まで（入口を開く・「ログイン」のリンクを押す）を省き、ログイン後の画面も決めつけない（ログイン画面を離れるのだけ待つ）。
+ * 別ウィンドウ・別ドメインのログインや、ログインの後に別の画面を開く seed・ほかの seed に積んだ seed は対象にしない
+ */
+export function seedLoginHere(seed: Seed): { skip: number; from: string; leave: string } | undefined {
+  const skip = seed.steps.findIndex((s) => s.call.name === "act" && (s.call.input.action === "fill" || s.call.input.action === "type"));
+  if (skip < 1 || seed.base || seedSwitchesPage(seed)) return undefined;
+  const rest = seed.steps.slice(skip);
+  if (rest.some((s) => s.on || s.kind === "goto") || rest.at(-1)!.waitAfter) return undefined;
+  const lead = seed.steps[skip - 1];
+  // 手前の操作で移った画面。分からなければ（入口以外の操作で、行き先を覚えていない）空になり、対象にしない
+  const from = lead.waitAfter ?? (lead.kind === "goto" ? String(lead.call.input.path ?? "").replace(/\?[^#]*/, "") : "");
+  // ID とパスワードの画面が分かれていれば、最後の画面を離れるのを待つ
+  const leave = rest.reduce((p, s) => s.waitAfter ?? p, from);
+  return from.startsWith("/") && leave.startsWith("/") ? { skip, from, leave } : undefined;
+}
 
 /** この seed でログインした処理（探索・クロールなど）の終わりにログアウトするか（操作を覚えていて、設定で選ばれているとき） */
 export const seedLogsOut = (seed: Seed | undefined): boolean => !!seed?.logout && (seed.logoutOnEnd ?? config.logoutOnEnd);
@@ -130,7 +149,7 @@ export function deleteSeed(name: string): void {
   fs.rmSync(path.join(seedsDir(), `${name}.json`), { force: true });
   if (writeSeedsModule()) return;
   if (fs.existsSync(seedsModulePath()))
-    fs.writeFileSync(seedsModulePath(), `// 自動生成（trailcache save-seed）。seed はありません。\nimport type { Page } from '@playwright/test';\n\nexport const seeds: Record<string, (page: Page) => Promise<Page>> = {};\n\nexport async function logoutAll(): Promise<void> {}\n`);
+    fs.writeFileSync(seedsModulePath(), `// 自動生成（trailcache save-seed）。seed はありません。\nimport type { Page } from '@playwright/test';\n\nexport const seeds: Record<string, (page: Page, opts?: { here?: boolean }) => Promise<Page>> = {};\n\nexport async function logoutAll(): Promise<void> {}\n`);
 }
 
 /**
@@ -165,11 +184,12 @@ export function writeSeedsModule(): string | undefined {
     `  for (const logout of pending.splice(0).reverse()) await logout().catch(() => {});`,
     `}`,
     ``,
-    `export const seeds: Record<string, (page: Page) => Promise<Page>> = {`,
+    `// here: いま出ているログイン画面にそのまま入力する（入口を開き直さない。ログイン後の画面はアプリに任せる）`,
+    `export const seeds: Record<string, (page: Page, opts?: { here?: boolean }) => Promise<Page>> = {`,
     ...seeds.flatMap((seed) => [
       `  /** 満たす前提: ${seed.covers.join("、")} */`,
-      `  ${q(seed.name)}: async (page) => {`,
-      ...seed.steps.flatMap((s) => [
+      `  ${q(seed.name)}: async (page${usesHere(seed) ? ", opts" : ""}) => {`,
+      ...seed.steps.flatMap((s, i) => hereLines(seed, i, [
         ...s.code.split("\n").map((l) => `    ${l}`),
         // 別ウィンドウで終わる seed の上に積んだ分は、そのウィンドウを page として記録してある
         ...(s.rebind ? [`    page = ${s.rebind};`] : []),
@@ -180,11 +200,11 @@ export function writeSeedsModule(): string | undefined {
                 : `    await ${pageAfter(s)}.waitForURL((u) => u.host + u.pathname.replace(/;[^/]*/g, '') === ${q(s.waitAfter)});`,
             ]
           : []),
-      ]),
+      ])),
       // 別ウィンドウで終わる seed は、そのウィンドウを返す
       ...(seed.endPage ? [`    page = ${seed.endPage};`] : []),
       // 画面遷移（ログイン後のリダイレクトなど）が終わるのを待つ
-      ...(seed.endPath ? [`    await page.waitForURL((u) => u.pathname${hashPart(seed.endPath)} === ${q(seed.endPath)});`] : []),
+      ...(seed.endPath ? [`    ${usesHere(seed) ? "if (!opts?.here) " : ""}await page.waitForURL((u) => u.pathname${hashPart(seed.endPath)} === ${q(seed.endPath)});`] : []),
       ...interruptLines(seed),
       ...logoutLines(seed),
       `    return page;`,
@@ -195,6 +215,24 @@ export function writeSeedsModule(): string | undefined {
   ];
   fs.writeFileSync(file, scrubCode(out.join("\n")));
   return file;
+}
+
+const usesHere = (seed: Seed): boolean => !!seedLoginHere(seed);
+
+/** seed の i 番目の操作のコードを、here（seedLoginHere）のときは「入口を開かない・ログイン後の画面を決めつけない」ように分ける */
+function hereLines(seed: Seed, i: number, lines: string[]): string[] {
+  const here = seedLoginHere(seed);
+  if (!here) return lines;
+  const when = (cond: string, body: string[]) => (body.length ? [`    if (${cond}) {`, ...body.map((l) => `  ${l}`), `    }`] : []);
+  if (i < here.skip) return when("!opts?.here", lines);
+  if (i < seed.steps.length - 1) return lines;
+  // 最後の操作に付いている、ログイン後の画面（ホームなど）の確認
+  const after = lines.filter((l) => /^\s*await expect\(/.test(l));
+  return [
+    ...lines.filter((l) => !after.includes(l)),
+    ...when("opts?.here", [`    await page.waitForURL((u) => u.pathname.replace(/;[^/]*/g, '')${hashPart(here.leave)} !== ${q(here.leave)});`]),
+    ...when("!opts?.here", after),
+  ];
 }
 
 /**

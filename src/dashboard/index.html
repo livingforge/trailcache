@@ -541,7 +541,7 @@ function previewHtml(s) {
     ${t?.summary ? `<div class="sec"><div class="sec-h">${t.ok === false ? "失敗内容" : "ツール結果"}<span class="aside">LLM が見た内容</span></div><pre class="snippet">${esc(t.summary)}</pre></div>` : ""}
     ${r ? `<div class="sec"><div class="sec-h">記録</div>
       <div class="links"><a href="${runUrl(`exploration/${encodeURIComponent(s.id)}.json`)}" target="_blank">${icon("file", "sm")} 中間表現（JSON）</a><a href="${runUrl("report.md")}" target="_blank">${icon("file", "sm")} report.md</a></div>
-      <pre class="snippet">npx playwright show-trace .trailcache/runs/${esc(currentRun)}/${esc(r.evidence.trace)}</pre></div>` : ""}`;
+      ${r.evidence.trace ? `<pre class="snippet">npx playwright show-trace .trailcache/runs/${esc(currentRun)}/${esc(r.evidence.trace)}</pre>` : `<div class="note">トレースなし（パスワードなど秘密の値を入力した探索では残しません）</div>`}</div>` : ""}`;
 }
 
 document.addEventListener("click", (e) => {

@@ -128,5 +128,5 @@
 
 `{{cli}} status <RUN>` で状況を確認し、ユーザーに表で示す: シナリオ / 探索の判定 / テスト結果（通し実行での passed・failed・fixme）/ ファイル。
 失敗したものは理由を1文で添え、`npx playwright test -c trailcache/playwright.config.ts` で全体を再実行できること（通し実行と同じく1ワーカーで順に実行される。CI でも同じコマンド）、
-`npx playwright show-trace .trailcache/runs/<RUN>/traces/<SID>.zip` で探索の様子を再生できることを伝える。
+探索の様子は、status に `trace:` の行が出たシナリオだけ、そのコマンドで再生できることを伝える（パスワードなど秘密の値を入力した探索のトレースは残らないので、案内しない）。
 不要になったら `{{cli}} server stop`（使われなければ30分で自動終了する）。

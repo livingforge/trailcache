@@ -73,7 +73,7 @@ export function buildReport(o: {
     steps: session.steps,
     stats: { ...o.stats, failedAttempts: session.failedAttempts },
     evidence: {
-      trace: relative(o.runDir, session.tracePath),
+      ...(session.keepsTrace ? { trace: relative(o.runDir, session.tracePath) } : {}),
       screenshotsDir: relative(o.runDir, session.shotsDir),
     },
   };
