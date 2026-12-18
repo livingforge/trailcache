@@ -10,7 +10,7 @@ import { LocatorZ, q, toCli, toCode, toLocator, type LocatorSpec } from "./locat
 import type { EventLog } from "./events.ts";
 import type { DialogRecord, RecordedStep, ToolCall } from "./schema.ts";
 import { ID_SEGMENT, isScreenUrl, loadScreenMap, recordSteps, urlPattern, type MapDiff } from "./screen-map.ts";
-import { closeWithin, getSeed, interruptClicks, interruptTrigger, type Interrupt, listSeeds, saveSeed, SEED_NAME, seedCallCode, seedLoginHere, seedLogsOut, type Seed } from "./seeds.ts";
+import { closeWithin, getSeed, interruptClicks, interruptTrigger, type Interrupt, listSeeds, saveSeed, SEED_NAME, seedCallCode, seedClash, seedIsUser, seedLoginHere, seedLogsOut, type Seed } from "./seeds.ts";
 import { findLogout, pressLogout } from "./logout.ts";
 import { isLoginScreen } from "./auth-gate.ts";
 import { acquireLogin, loginKey, loginLabel, releaseLogin, seedIsExclusive } from "./login-lock.ts";
@@ -1916,9 +1916,24 @@ export class BrowserSession {
       // ログアウトの操作: この画面から名前で見つける（無ければ base のもの）。押して確かめるのは seed-login・seed の確認のとき
       ...(logout ? { logout } : {}),
       ...(previous?.logoutOnEnd !== undefined ? { logoutOnEnd: previous.logoutOnEnd } : {}),
+      // ログインする利用者: base の上に積んだなら base のもの（無ければ入力した値から推す。src/seeds.ts の seedLoginId）
+      ...(base?.user ? { user: base.user } : {}),
       createdAt: new Date().toISOString(),
       createdBy: `${path.basename(this.opts.runDir)}/${this.opts.scenarioId}`,
     };
+    // 同じ名前の seed があれば、同じ利用者・同じ前提の作り直しだけ認める。利用者か前提が違う seed で上書きすると、
+    // それを使うほかのシナリオ・生成テスト（seeds['<name>'](page)）が黙って別の状態から始まる。
+    // 並列の探索が同じ名前を同時に保存しても後から来た方が断られるよう、読み直しから保存までの間に await を挟まない
+    const current = getSeed(input.name);
+    const clash = current && seedClash(current, seed);
+    if (clash)
+      return {
+        ok: false,
+        text:
+          `save-seed できません: seed '${input.name}' はすでにあり、${clash}。` +
+          `上書きすると、この seed を使うほかのシナリオ・テストが別の状態から始まります。別の名前で save-seed してください（記録した操作はそのまま残っています）`,
+      };
+    if (!seed.user && current?.user && seedIsUser(seed, current.user) === true) seed.user = current.user;
     saveSeed(seed);
     this.loginSeed = seed.name;
     // 手でログインして作った seed: 以後この利用者を使っている扱いにする（すでにログイン済みなので待たない。取れなくてもそのまま）

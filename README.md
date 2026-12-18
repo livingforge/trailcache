@@ -249,7 +249,7 @@ trailcache act S3@<RUN> click role=button name=カートに追加 --within "role
 trailcache check S3@<RUN> has_text testid=cart-count --value 3 --step 2 --expected 1 --intent "件数を確認"
 trailcache save-seed S3@<RUN> login --covers ログイン済み --intent "ログイン状態を保存"
 trailcache use-seed S4@<RUN> login                        # --intent は省略できる（操作の内容から自動で付く）
-trailcache use-seed R05@<RUN> suzuki --step 3             # 手順の途中の「鈴木でログインし…」を seed の再生で済ませる（テストには await seeds['suzuki'](page)）
+trailcache use-seed R05@<RUN> suzuki --step 3             # 手順の途中の「鈴木でログインし…」を seed の再生で済ませる（テストには await seeds['suzuki'](page)。出ていたログイン画面にそのまま入力したときは (page, { here: true })）
 trailcache finish S4@<RUN> feasible --summary "…"         # 手順・期待結果ごとの結果は記録から埋まる。ok でないものだけ --step-result "2:blocked:理由"
 trailcache act S6@<RUN> click role=button name=削除 --dialog accept --step 2 --intent "削除して OK を選ぶ"
 trailcache check S6@<RUN> dialog_message --value 削除しますか --step 2 --expected 1 --intent "確認ダイアログの文言"
@@ -377,6 +377,9 @@ LLM が本当に必要なのは「仕様の自然文 → 具体的な操作」�
   再生・生成テストのたびに新しいコードを取る（trailcache/tests/seeds/index.ts にコードを取る関数 `otp` も書き出す）。取得元が無ければ失敗し、設定を案内する。
   確認コードを入れること自体がシナリオの手順のとき（「二段階認証でログインする」など）は、探索担当も同じ操作（`otp mark` / `otp fill`）で入れる。受信箱を開いて読む操作はテストに残らず、生成テストは `otp` を import して使う。
   seed は入口を開くところから記録し（毎回変わる `state`・`jsessionid` を含む URL を直接開かない）、ログイン画面に移るのを待つ操作も入れる。
+  ただし手順の途中の `use-seed` で、未ログインで開いた画面からログイン画面に移されていたときは、入口を開き直さずにそのログイン画面へ入力し、ログイン後にどの画面へ移るかはアプリに任せる
+  （`/login?next=…` のような戻り先が消えて「ログイン後に元の画面へ戻る」シナリオを誤って実現不可にしないため）。テストには `seeds['<name>'](page, { here: true })` と記録される。
+  別ドメイン・別ウィンドウのログイン、ほかの seed の上に積んだ seed、利用者の切り替えでログアウトする設定のときは、これまでどおり入口から始める。
   見つけたログイン画面の場所は画面マップ（`authGate`）に覚え、crawl が「ログインが要る画面」「ログインが失われた」を判断するのに使う。推定できなければ、`--run` を付けたときはその run にログインの仕事（`LOGIN-<name>`）を用意し、探索担当（LLM）がログインして save-seed する。finish でサーバーが新しいブラウザで seed を再生し、ログインできなければ seed を残さない（LLM が判断し、機械が確かめる）
 - **クローラー**（`trailcache crawl`）: リンクをたどって画面と要素を集める。ボタンは、押している間だけ書き込みの要求（GET・HEAD・OPTIONS 以外。GraphQL の query は除く）を止めて押す。データが変わりそうな名前（削除・保存・ログアウトなど）は機械の規則で押さない。それ以外は押した結果で決める。書き込みを送ろうとした・確認ダイアログ（confirm / prompt）が出たら side_effect、送らなければ safe とし、`trailcache/knowledge/buttons.json` に覚える。止めた要求は送られないので、判断を誤ってもデータは変わらない。押せずに判断が残ったものだけ探索担当が `MAP@<RUN>` で分類する。押した結果の画面遷移・新しいタブ・出てきた要素とリンクを足す。押して出たボタン（メニューの項目・タブの中のボタン）は、開くボタンを先に押してから 1 段だけ押す。role の無い押せる要素（`cursor: pointer` の div のタブなど）も、文字で 1 つに決まれば要素にして押す。共通ナビのボタンは 1 回の crawl で 1 回だけ押す。
   画面を読む前に、入力欄の無い前面のお知らせ（`role=dialog`）を「閉じる」「OK」などで閉じる。行の多い一覧（画面全体で 300 行超）は一覧ごとに先頭 30 行だけを読む。それでも 5 秒で読めなければ本文（`main`）だけを読む。
@@ -530,6 +533,9 @@ src/
   crawler.ts        リンクをたどり、書き込みを止めてボタンを押すクローラー（LLM なし）
   buttons.ts        ボタンの判断（機械の規則・探索担当の分類・押した結果）
   replay-cache.ts / replay.ts   リプレイ用キャッシュと再生（LLM なし）。途中で失敗したら失敗箇所から探索担当に引き継ぐ
+  trail-edit.ts     記録の途中の差し替え・挿入・削除（edit）と、途中の記録からの再開（begin）
+  draft-trail.ts    途中の記録（knowledge/drafts。探索が失敗・中断しても次の begin が続きから始める）
+  app-reset.ts      探索・再生・編集の前のデータの初期化（仕様に書かれた方法で。ほかの処理の使用中は行わない）
   persist.ts        探索終了時の保存（中間表現・画面マップ・キャッシュ・探索し直す前の操作の退避）
   heal.ts           リプレイの自己修復（置き換え表・推定）
   patch.ts          既存のテストに操作の差分だけを当てる（LLM なし）

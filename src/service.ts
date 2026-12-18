@@ -33,12 +33,12 @@ import { buildPom, rewriteRenamedMembers, writePom } from "./pom.ts";
 import { EXPLORER_RULES, GENERATOR_RULES, HANDOFF_RULES, loginTaskRules, mapTaskRules } from "./prompts.ts";
 import { loadReplayCache, scenarioKey } from "./replay-cache.ts";
 import { replayInSession, replayPrefix, runReplay } from "./replay.ts";
-import { buildPlan, findPrefixTrail, readPlan, renderPlan, renderScenarioPlan, seedForScenario, seedOfUser, wavesOf, writePlan, type Plan, type PlanUser } from "./plan.ts";
+import { buildPlan, findPrefixTrail, loginSeedName, readPlan, renderPlan, renderScenarioPlan, seedForScenario, seedOfUser, wavesOf, writePlan, type Plan, type PlanUser } from "./plan.ts";
 import { renderMarkdown } from "./report.ts";
 import { addNote, DECISION_LABEL, DECISIONS, generationBlockedReason, readNotes, readReview, writeReview, type Decision, type ReviewEntry } from "./review.ts";
 import { destinationChoices, renderChoices } from "./destinations.ts";
 import { FinishShape, ScenarioSchema, type ExplorationReport, type FinishInput, type Scenario, type ToolCall } from "./schema.ts";
-import { deleteSeed, getSeed, listSeeds, saveSeed, SEED_NAME, seedCallCode, seedsModulePath, writeSeedsModule, type Seed } from "./seeds.ts";
+import { deleteSeed, getSeed, listSeeds, saveSeed, SEED_NAME, seedCallCode, seedIsUser, seedLoginId, seedsModulePath, writeSeedsModule, type Seed } from "./seeds.ts";
 import { loginKey } from "./login-lock.ts";
 import { parseSpecDetailed, readSpecText, specPreamble } from "./spec-parser.ts";
 import { readTestIndex, recordTest } from "./test-index.ts";
@@ -508,7 +508,7 @@ export class TrailcacheService {
       if (pre) keys.add(loginKey(pre));
       for (const l of plan.scenarios[sid]?.logins ?? []) {
         const u = plan.users.find((x) => x.name === l.user);
-        const sd = getSeed(l.user);
+        const sd = u ? seedOfUser(u, seeds) : undefined;
         keys.add(sd ? loginKey(sd) : `id:${u?.user ?? l.user}`);
       }
       return keys;
@@ -614,7 +614,9 @@ export class TrailcacheService {
     const lines: string[] = [];
     at("ログインの seed");
     for (const u of users) {
-      const sid = loginSid(u.name);
+      // 利用者名の seed がほかの仕様の別の利用者のものなら、上書きせずに別の名前（sato_2 など）で作る
+      const name = loginSeedName(u);
+      const sid = loginSid(name);
       const task = run.loginTasks[sid];
       if (task && (task.status === "pending" || task.status === "exploring")) {
         waiting.push(sid);
@@ -631,7 +633,7 @@ export class TrailcacheService {
         st.logins[u.name] = "ok";
         continue;
       }
-      const r = await this.seedLogin({ name: u.name, user: u.user, password: u.password, covers: u.covers, run_id: runId });
+      const r = await this.seedLogin({ name, user: u.user, password: u.password, covers: u.covers, run_id: runId });
       if (seedOfUser(u) && !run.loginTasks[sid]) st.logins[u.name] = "ok";
       else if (run.loginTasks[sid]?.status === "pending") waiting.push(sid);
       lines.push(`- ${u.name}: ${r.text.split("\n")[0]}`);
@@ -930,7 +932,7 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
       );
     }
     const commons = renderScenarioPlan(this.planOf(run), scenario, { prefixReplayed: !!prefixText || !!draft });
-    const b = briefingSections({ runDir: run.dir, scenario, context: run.context, commons });
+    const b = briefingSections({ runDir: run.dir, scenario, context: run.context, commons, users: this.planOf(run).users.map((u) => u.user) });
     return ok(
       [
         BEGIN_PREFACE,
@@ -989,7 +991,15 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
         throw err;
       }
     }
-    const covers = a.covers ?? `${a.name}でログイン済み`;
+    // 同じ名前の seed が別の利用者のもの（ほかの仕様・run で作った）なら上書きしない: それを使うテストが別の利用者で動くようになる
+    const existing = getSeed(a.name);
+    if (existing && seedIsUser(existing, a.user) === false)
+      return fail(
+        `seed '${a.name}' は別の利用者（${existing.user ?? seedLoginId(existing)}）でログインする seed として、すでにあります（ほかの仕様・run で作ったもの）。` +
+          `上書きすると、それを使うテストが別の利用者で動くので、別の名前（--name）で作ってください`,
+      );
+    // 作り直し（同じ利用者）で --covers が無ければ、今の文言を引き継ぐ（文言を変えると、その文言で seed を探すシナリオが見失う）
+    const covers = a.covers ?? (existing && !existing.base && existing.covers.length === 1 ? existing.covers[0] : `${a.name}でログイン済み`);
     const run = a.run_id ? this.getRun(a.run_id) : undefined;
     const sid = loginSid(a.name);
     if (run && this.live.has(`${run.id}/${sid}`)) return fail(`${sid}@${run.id} は探索担当がログイン中です（終わるまで待ってください）`);
@@ -1090,6 +1100,9 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
     } else {
       const v = await this.verifySeed(t.name);
       if (v.ok) {
+        // ログインした利用者を覚える（ほかの仕様の同じ名前・同じ文言の seed と取り違えないように）
+        const sd = getSeed(t.name);
+        if (sd && !sd.user) saveSeed({ ...sd, user: t.user });
         t.status = "done";
         t.note = "探索担当が作成し、再生で確認";
         result = ok(`seed '${t.name}' を作成しました（探索担当がログインし、新しいブラウザでの再生でもログインできることを確認）。次: crawl --run ${run.id} --seed ${t.name}`);

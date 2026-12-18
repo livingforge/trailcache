@@ -20,7 +20,7 @@ export function explorerBriefing(o: BriefingInput): string {
   return [s.context, s.origins, s.commons, s.seeds, s.review, s.choices, s.source, s.map].filter(Boolean).join("\n\n");
 }
 
-type BriefingInput = { runDir: string; scenario: Scenario; context: string; handoff?: boolean; /** このシナリオの共通操作（src/plan.ts） */ commons?: string };
+type BriefingInput = { runDir: string; scenario: Scenario; context: string; handoff?: boolean; /** このシナリオの共通操作（src/plan.ts） */ commons?: string; /** 仕様の利用者のログイン ID（ほかの利用者でログインする seed を一覧に出さない） */ users?: string[] };
 
 /**
  * 事前知識を節ごとに返す（無い節は空文字）。CLI の begin は、出力が長くて途中で切られても困らないよう、
@@ -56,7 +56,7 @@ export function briefingSections(o: BriefingInput): Record<"context" | "origins"
       `ほかのシナリオと共通する操作は seed（検証済みの操作の再生）で行う。自分で1つずつ操作しない。\n${o.commons}`;
 
   // リプレイからの引き継ぎでは、seed は適用済みで今の画面も渡すので、seed・ソースのヒント・画面マップは省く（トークン削減）
-  const seeds = o.handoff ? "" : renderSeeds(scenario.preconditions);
+  const seeds = o.handoff ? "" : renderSeeds(scenario.preconditions, o.users);
   if (seeds)
     out.seeds =
       `## 利用できる seed（前提条件を満たした保存済みの状態）\n` +

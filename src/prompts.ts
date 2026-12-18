@@ -115,7 +115,8 @@ export const GENERATOR_RULES = `あなたは Playwright テストの実装担当
 - 探索で検証できなかった手順・期待結果は // TODO: コメントで残す
 - feasibility が blocked の場合は test.fixme にする
 - ドラフトの seed の呼び出し（await seeds['<name>'](page)。tests/seeds/index.ts。前提のほか、手順の途中の利用者の切り替えにも使う。
-  page = await seeds['<name>'](page) の形は、ログイン後の画面が別ウィンドウで開くアプリで、そのウィンドウを page として受け取るもの。形を変えない）と Page Object（tests/pages。自動生成・編集禁止）の使い方はそのまま残す。Page Object に無い要素は検証済みのロケーターを直接書く
+  page = await seeds['<name>'](page) の形は、ログイン後の画面が別ウィンドウで開くアプリで、そのウィンドウを page として受け取るもの。
+  seeds['<name>'](page, { here: true }) は、手順の途中で出たログイン画面にそのまま入力するもの（入口を開き直すと、ログイン後に元の画面へ戻る情報が消える）。どちらも形を変えない）と Page Object（tests/pages。自動生成・編集禁止）の使い方はそのまま残す。Page Object に無い要素は検証済みのロケーターを直接書く
 - テストは単独でも、ほかのテストの後に続けて実行しても同じ結果になるようにする。ほかのテストが作ったデータや変えた状態に頼らない
   - 「仕様の共通事項」にデータを初期状態に戻す方法（API など）があり、シナリオがデータを作る・変える場合は、test.beforeEach で呼ぶ（page.request.post など。URL は共通事項のとおり）
   - 申請番号・注文番号など、実行のたびに変わり得る値は探索時の値を書き写さない。画面から読み取って変数に入れ、後の操作・検証で使う（例: const id = (await page.getByRole('heading').textContent())?.match(/TR-\\d+/)?.[0]）

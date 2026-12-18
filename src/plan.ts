@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { listReplayCaches, type ReplayCache } from "./replay-cache.ts";
-import { listSeeds, SEED_NAME, type Seed } from "./seeds.ts";
+import { listSeeds, SEED_NAME, seedIsUser, type Seed } from "./seeds.ts";
 import type { Scenario, ToolCall } from "./schema.ts";
 import { scrubDeep } from "./secrets.ts";
 
@@ -89,12 +89,44 @@ export const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
  *   テストユーザー: demo@example.com / password123
  *   テストユーザー（パスワードはすべて password123）:
  *   - 申請者: sato@example.com（佐藤 花子・営業1課）、ito@example.com（伊藤 健・営業2課）
+ * Markdown の表（見出しの行と区切りの行があるもの）は、列の見出しで読み取る:
+ *   | 氏名 | メールアドレス | パスワード | 権限 |
+ *   パスワードの列が無い・空なら「パスワードはすべて …」を使う。権限は、その利用者だけの値なら呼び方に足す（管理者 など）。
  * 読み取れない書き方（ログイン ID がメールアドレスでないなど）は、親が plan --users で渡す。
  */
+const tableCells = (line: string): string[] | undefined =>
+  /^\s*\|/.test(line)
+    ? line.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim().replace(/^`(.*)`$/, "$1").trim())
+    : undefined;
+const isTableRule = (line: string | undefined): boolean => /^\s*\|[\s:|-]+$/.test(line ?? "") && /-/.test(line ?? "");
+/** 氏名から呼び方を作る（佐藤 花子 → 佐藤・佐藤 花子・佐藤花子） */
+const namesOf = (full: string | undefined): string[] => (full ? [...new Set([full.split(/\s+/)[0], full, full.replace(/\s+/g, "")])] : []);
+
 export function parseUsers(context: string): PlanUser[] {
   const common = context.match(/パスワードは(?:すべて|全員|全て|共通で|共通)?\s*[「`"']?([^\s「」`"'）)、。]+)/)?.[1];
   const found: { email: string; password?: string; names: string[]; role?: string }[] = [];
-  for (const line of context.split(/\r?\n/)) {
+  const lines = context.split(/\r?\n/);
+  /** いま読んでいる表の列（パスワード・氏名・権限）。表の外では undefined */
+  let cols: { password: number; name: number; role: number } | undefined;
+  const fromTable: { email: string; role: string }[] = [];
+  for (const [n, line] of lines.entries()) {
+    const cells = tableCells(line);
+    if (!cells) cols = undefined;
+    else if (isTableRule(line)) continue;
+    else if (isTableRule(lines[n + 1])) {
+      const col = (re: RegExp) => cells.findIndex((c) => re.test(c) && !/メール|mail/i.test(c));
+      cols = { password: col(/パスワード|password|passwd|^pw$/i), name: col(/氏名|名前|ユーザー名|利用者|担当|^name$|user\s*name/i), role: col(/権限|役割|ロール|役職|区分|role/i) };
+      continue;
+    } else if (cols) {
+      const email = cells.map((c) => c.match(new RegExp(EMAIL.source))?.[0]).find(Boolean);
+      if (!email) continue;
+      const cell = (i: number) => (i >= 0 ? cells[i] || undefined : undefined);
+      found.push({ email, password: cell(cols.password)?.split(/\s/)[0], names: namesOf(cell(cols.name)?.replace(/[（(].*$/, "").trim()) });
+      // 権限は説明のかっこを外して覚え、表を読み終えてから、その利用者だけの値を呼び方にする
+      const role = cell(cols.role)?.replace(/[（(].*$/, "").trim();
+      if (role) fromTable.push({ email, role });
+      continue;
+    }
     const emails = [...line.matchAll(EMAIL)];
     if (!emails.length) continue;
     // 行頭の「- 申請者: 」のような見出し（その行の利用者が 1 人だけなら呼び方に使う）
@@ -105,9 +137,13 @@ export function parseUsers(context: string): PlanUser[] {
       const paren = rest.match(/^\s*[（(]([^）)]*)[）)]/)?.[1];
       // かっこの中の最初の区切りまでを氏名とみなす（佐藤 花子・営業1課 → 佐藤 花子）
       const full = paren?.split(/[・,、/]/)[0]?.trim();
-      const names = full ? [...new Set([full.split(/\s+/)[0], full, full.replace(/\s+/g, "")])] : [];
+      const names = namesOf(full);
       found.push({ email: m[0], password, names, role: emails.length === 1 && role && !/テスト|ユーザー|user|アカウント/i.test(role) ? role : undefined });
     }
+  }
+  for (const t of fromTable) {
+    const f = found.find((x) => x.email === t.email);
+    if (f && !f.role && t.role.length <= 20 && fromTable.filter((x) => x.role === t.role).length === 1) f.role = t.role;
   }
   const users: PlanUser[] = [];
   const single = found.length === 1;
@@ -240,18 +276,37 @@ export function seedCovering(pre: string[], seeds: Seed[] = listSeeds()): Seed |
     .sort((a, b) => a.covers.length - b.covers.length || a.steps.length - b.steps.length)[0];
 }
 
-/** 利用者のログインの seed（その利用者の文言を満たす既存の seed があればそれ。無ければ利用者名の seed） */
+/**
+ * 利用者のログインの seed（利用者名の seed → その利用者の文言を満たす seed）。
+ * seed は仕様・run をまたいで共有されるので、別の利用者でログインすると分かる seed は使わない（ほかの仕様の sato、利用者 1 人の仕様どうしの「ログイン済み」など）。
+ * 名前が違う seed は、同じ利用者だと分かるときだけ使う
+ */
 export function seedOfUser(u: PlanUser, seeds: Seed[] = listSeeds()): Seed | undefined {
-  return seeds.find((s) => s.name === u.name) ?? seeds.filter((s) => !s.base && s.covers.length === 1 && norm(s.covers[0]) === norm(u.covers))[0];
+  return (
+    seeds.find((s) => s.name === u.name && seedIsUser(s, u.user) !== false) ??
+    seeds.find((s) => !s.base && s.covers.length === 1 && norm(s.covers[0]) === norm(u.covers) && seedIsUser(s, u.user) === true)
+  );
+}
+
+/**
+ * 利用者のログインの seed を作るときの名前。利用者名の seed が別の利用者のもの（ほかの仕様で作った）なら、
+ * 上書きせずに _2, _3 … を付けた名前にする（作った seed は seedOfUser が文言と利用者で見つける）
+ */
+export function loginSeedName(u: PlanUser, seeds: Seed[] = listSeeds()): string {
+  const taken = (n: string) => seeds.some((s) => s.name === n && seedIsUser(s, u.user) === false);
+  let name = u.name;
+  for (let i = 2; taken(name) && i < 100; i++) name = `${u.name.slice(0, 36)}_${i}`;
+  return name;
 }
 
 /** シナリオの前提を満たす seed（前提そのものを満たす seed → ログインだけの前提なら利用者の seed） */
 export function seedForScenario(plan: Plan, sid: string, seeds: Seed[] = listSeeds()): Seed | undefined {
   const sp = plan.scenarios[sid];
   if (!sp?.pre.length) return undefined;
-  const exact = seedCovering(sp.pre, seeds);
-  if (exact) return exact;
   const u = plan.users.find((x) => x.name === sp.preUser);
+  // 前提の文言が同じでも、別の利用者でログインする seed（ほかの仕様で作った「ログイン済み」など）は使わない
+  const exact = seedCovering(sp.pre, u ? seeds.filter((s) => seedIsUser(s, u.user) !== false) : seeds);
+  if (exact) return exact;
   return sp.pre.length === 1 && u ? seedOfUser(u, seeds) : undefined;
 }
 

@@ -30,6 +30,8 @@ trailcache steps    <SID>@<RUN>                                    # 記録し�
 trailcache edit     <SID>@<RUN> replace N[-M] | insert N | delete N[-M]   # 途中の操作だけ直す。手前まで再生して止まるので、変える操作を act / check で行い resume-replay（delete は残りも再生）
 trailcache resume-replay <SID>@<RUN> [SKIP]                        # 引き継ぎ中: 代わりの操作が成功したら、前回の残りを LLM なしで再生（SKIP: 残りの先頭を自分で済ませた件数）
 trailcache use-seed  <SID>@<RUN> <name> [--step N]                 # seed を再生する。--step N は手順の途中（テストには await seeds['<name>'](page); と記録される）
+             #   手順の途中でログイン画面が出ていれば、入口を開き直さずにそこへ入力する（ログイン後の画面はアプリに任せる。元の画面に戻るアプリの戻り先を保つ）。
+             #   テストには await seeds['<name>'](page, { here: true }); と記録される（ログイン後にいつもの画面に着いたときは here を付けない）
 trailcache save-seed <SID>@<RUN> <name> --covers "ログイン済み"       # 前提（step 0）を満たした今の状態を保存（covers は「、」かカンマ区切り）
 trailcache batch    <SID>@<RUN> <<'EOF'                             # 1行1コマンド（SID@RUN は省略）。最初の失敗で止まる
 act fill label=メールアドレス --value demo@example.com --step 0

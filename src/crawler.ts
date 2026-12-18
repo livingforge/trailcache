@@ -1722,8 +1722,10 @@ export async function seedLogin(
     const r = await session.execute("save-seed", { name: opts.name, covers: [opts.covers ?? `${opts.name}でログイン済み`], intent: "ログイン済みの状態を seed にする" });
     if (!r.ok) return fail(r.text);
     const saved = getSeed(opts.name);
-    if (saved && waits.size) {
+    if (saved) {
       for (const [i, p] of waits) if (saved.steps[i]) saved.steps[i].waitAfter = p;
+      // ログインした利用者を覚える（ほかの仕様の同じ名前・同じ文言の seed と取り違えないように。src/plan.ts の seedOfUser）
+      saved.user = opts.user;
       saveSeed(saved);
     }
     // ログイン画面の場所を覚える（crawl・アクセス確認が、別ドメインや /auth/…/login.jsp のような場所でもログイン画面と分かるように）。

@@ -4,7 +4,7 @@ import { config } from "./config.ts";
 import { q, toCode, type LocatorSpec } from "./locator.ts";
 import { OTP_HELPER, otpSource } from "./otp.ts";
 import type { RecordedStep, ToolCall } from "./schema.ts";
-import { scrubCode, scrubDeep } from "./secrets.ts";
+import { resolveSecret, scrubCode, scrubDeep } from "./secrets.ts";
 
 /**
  * seed = 前提条件（ログイン済み・カートに商品がある など）を満たした状態の再利用。
@@ -77,6 +77,11 @@ export interface Seed {
    * 探索担当が seed の直後に閉じた操作から覚える。seed の関数は「出たら閉じる」（addLocatorHandler）を登録し、探索の seed の再生は出ていれば閉じる
    */
   interrupts?: Interrupt[];
+  /**
+   * この seed でログインする利用者（ログイン ID。env:NAME のこともある）。seed-login・ログインの仕事で作った seed と、その上に積んだ seed が持つ。
+   * 無い seed は、記録した入力（ID 欄に入れたメールアドレス）から推す（seedLoginId）
+   */
+  user?: string;
   createdAt: string;
   createdBy: string;
 }
@@ -105,6 +110,67 @@ export function seedLoginHere(seed: Seed): { skip: number; from: string; leave: 
   // ID とパスワードの画面が分かれていれば、最後の画面を離れるのを待つ
   const leave = rest.reduce((p, s) => s.waitAfter ?? p, from);
   return from.startsWith("/") && leave.startsWith("/") ? { skip, from, leave } : undefined;
+}
+
+// ---- seed の利用者と、同じ名前の seed の置き換え ----------------------------------------------
+// knowledge/seeds は仕様・run をまたいで共有される。名前（sato）や前提の文言（ログイン済み）が同じでも、
+// ほかの仕様の別の利用者の seed のことがあるので、利用者を比べてから使う・置き換える。
+
+const EMAIL_VALUE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+/** 比べるための値（env:NAME は中身。中身が分からなければ undefined） */
+const plainOf = (v: string): string | undefined => {
+  try {
+    return resolveSecret(v).trim().toLowerCase() || undefined;
+  } catch {
+    return undefined;
+  }
+};
+/** seed の操作で入力した値 */
+const typedValues = (seed: Seed): string[] =>
+  seed.steps
+    .flatMap((s) =>
+      s.call.name === "act" && (s.call.input.action === "fill" || s.call.input.action === "type") && typeof s.call.input.value === "string" ? [plainOf(s.call.input.value)] : [],
+    )
+    .filter((v): v is string => !!v);
+
+/** seed でログインする利用者（比べるための値）。user があればそれ、無ければ入力したメールアドレス（最初のもの）。分からなければ undefined */
+export function seedLoginId(seed: Seed): string | undefined {
+  if (seed.user) return plainOf(seed.user);
+  return typedValues(seed).find((v) => EMAIL_VALUE.test(v));
+}
+
+/**
+ * seed がこの利用者（ログイン ID）でログインするか。true: 同じ / false: 別の利用者 / undefined: 分からない。
+ * user の無い seed は、入力した値にその ID があれば同じ。無くてメールアドレスを入れていれば別の利用者（会社コードなど、ID 以外の入力だけでは決めない）
+ */
+export function seedIsUser(seed: Seed, user: string): boolean | undefined {
+  const want = plainOf(user);
+  if (!want) return undefined;
+  if (seed.user) {
+    const have = plainOf(seed.user);
+    return have === undefined ? undefined : have === want;
+  }
+  const typed = typedValues(seed);
+  if (typed.includes(want)) return true;
+  return typed.some((v) => EMAIL_VALUE.test(v)) ? false : undefined;
+}
+
+const normCover = (s: string) => s.replace(/[\s、。・「」『』"'`]/g, "").toLowerCase();
+const sameCovers = (a: string[], b: string[]): boolean => {
+  const x = new Set(a.map(normCover));
+  const y = new Set(b.map(normCover));
+  return x.size === y.size && [...x].every((c) => y.has(c));
+};
+
+/**
+ * 同じ名前の seed（prev）を next で置き換えてはいけない理由（よければ undefined）。同じ利用者・同じ前提での作り直しはよい。
+ * 利用者か前提が違うと、prev を使っているほかのシナリオ・生成テスト（seeds['<name>'](page)）が、黙って別の状態から始まるようになる
+ */
+export function seedClash(prev: Seed, next: Seed): string | undefined {
+  const who = seedLoginId(prev);
+  if (who && seedIsUser(next, who) === false) return `別の利用者（${prev.user ?? who}）でログインする seed です`;
+  if (!sameCovers(prev.covers, next.covers)) return `満たす前提が違います（既存: ${prev.covers.join("、")}／今回: ${next.covers.join("、")}）`;
+  return undefined;
 }
 
 /** この seed でログインした処理（探索・クロールなど）の終わりにログアウトするか（操作を覚えていて、設定で選ばれているとき） */
@@ -311,8 +377,12 @@ function removeLegacySetupFiles(): void {
 /** 前提に一致しない seed を説明付きで並べる数。これを超えた分は名前だけ（seed が増えても begin の出力が長くなりすぎないように） */
 const SEEDS_DETAILED = 10;
 
-export function renderSeeds(preconditions: string[]): string {
-  const seeds = listSeeds();
+/**
+ * users: 仕様の利用者のログイン ID。どの利用者でもないと分かる seed（ほかの仕様で作った別の利用者の seed）は載せない。
+ * 前提の文言（ログイン済み）が同じでも、それを使うと仕様と違う利用者で探索・テストすることになる
+ */
+export function renderSeeds(preconditions: string[], users: string[] = []): string {
+  const seeds = listSeeds().filter((s) => !users.length || users.some((u) => seedIsUser(s, u) !== false));
   if (!seeds.length) return "";
   const line = (s: Seed, match: boolean) =>
     `- ${s.name}${match ? "（このシナリオの前提に一致しそう）" : ""}: ${s.covers.join("、")}（${s.steps.length} 操作${s.base ? `、${s.base} の上に構築` : ""}）`;
