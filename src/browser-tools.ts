@@ -283,6 +283,29 @@ async function visibleHeadings(page: Page): Promise<Heading[]> {
  * サーバーが受け付けた結果ではなく仮の表示を見てしまうので、操作の直後に出て後で消えたものを待つ
  */
 const BUSY_TEXT = /^(?:送信中|保存中|読み込み中|処理中|更新中|アップロード中|削除中|sending|saving|loading|processing|uploading|updating|deleting)(?![a-z])/i;
+/**
+ * 押す（Enter を送る）と必ず新しいタブ・ウィンドウを開く要素か: target="_blank" のリンク、formtarget / target が _blank のフォームの送信。
+ * 新しいページは押した直後に作られるが、負荷が高いと操作の後の短い待ちに間に合わないことがある（開いたページに切り替わらず、
+ * 「少し後に開いた」扱いになる）。こう分かる要素だけ、開くのを待つ。名前付きの target（frameset のフレームなど）は、
+ * 既にある枠に開くことがあるので含めない
+ */
+/** 探索・再生でのページの既定の待ち時間 */
+const PAGE_TIMEOUT_MS = 5_000;
+
+async function opensNewWindow(loc: Locator): Promise<boolean> {
+  return loc
+    .evaluate((el) => {
+      const blank = (t: string | null | undefined) => (t ?? "").trim().toLowerCase() === "_blank";
+      const link = el.closest("a[href], area[href]");
+      if (link) return blank(link.getAttribute("target"));
+      const submit = el.closest("button, input");
+      if (!(submit instanceof HTMLButtonElement || submit instanceof HTMLInputElement) || !submit.form) return false;
+      if (!["submit", "image"].includes(submit.type)) return false;
+      return blank(submit.getAttribute("formtarget") ?? submit.form.getAttribute("target"));
+    }, undefined, { timeout: 2_000 })
+    .catch(() => false);
+}
+
 async function busyStatusTexts(page: Page): Promise<string[]> {
   if (page.isClosed()) return [];
   const texts = await page
@@ -683,7 +706,7 @@ export class BrowserSession {
 
   private adopt(p: Page, name: string): void {
     this.names.set(p, name);
-    p.setDefaultTimeout(5_000);
+    p.setDefaultTimeout(PAGE_TIMEOUT_MS);
     p.on("popup", (child) => this.popups.add(child));
     p.on("download", (download) => this.downloadsDuringOp.push({ page: p, download }));
     void p.opener().then((o) => o && this.openers.set(p, o), () => {});
@@ -721,8 +744,12 @@ export class BrowserSession {
     return this.openPages();
   }
 
-  /** 操作の後に呼ぶ。画面が落ち着くのを待ち、開いたページに切り替える（操作したページが閉じたら元のページに戻る） */
-  private async endOp(openBefore: Page[]): Promise<OpEffects & { switched?: "opened" | "closed" }> {
+  /**
+   * 操作の後に呼ぶ。画面が落ち着くのを待ち、開いたページに切り替える（操作したページが閉じたら元のページに戻る）。
+   * expectPage: 新しいページを開くと分かっている操作（opensNewWindow）。開くまで待つ（ページの既定の待ち時間まで。開かなければそのまま進む）
+   */
+  private async endOp(openBefore: Page[], expectPage = false): Promise<OpEffects & { switched?: "opened" | "closed" }> {
+    for (const until = Date.now() + PAGE_TIMEOUT_MS; expectPage && !this.openedDuringOp.length && Date.now() < until; ) await new Promise((r) => setTimeout(r, 50));
     await this.settle();
     const opened = this.openedDuringOp.splice(0);
     for (const p of opened) await p.waitForLoadState("domcontentloaded").catch(() => {});
@@ -1247,6 +1274,7 @@ export class BrowserSession {
     // seed の直後に出ていた案内の中のボタンか（押して案内が消えたら、seed の案内として覚える）
     const watching = this.afterSeed.get(this.page);
     const inDialog = clickLike && watching && watching.actions === 0 ? await dialogAround(loc) : null;
+    const opensWindow = clickLike || (input.action === "press" && v === "Enter") ? await opensNewWindow(loc) : false;
     const openBefore = this.beginOp(input.dialog, input.prompt_text);
     try {
       switch (input.action) {
@@ -1340,7 +1368,7 @@ export class BrowserSession {
     // 押した直後の文言（同じ要素のまま「送信中…」「ログイン中…」に変わったか）
     if (handle) labelDuring = await labelOf(handle);
     const busyDuring = sends ? await busyStatusTexts(actedOn) : [];
-    const fx = await this.endOp(openBefore);
+    const fx = await this.endOp(openBefore, opensWindow);
     const waitGone = [
       await this.waitAfterClick({ clickLike, actedOn, urlBefore, fx, loc, locCode, spec, pv, headsBefore, labelBefore, labelDuring }),
       this.page === actedOn ? await this.busyWaits(actedOn, pv, busyBefore, busyDuring) : "",
