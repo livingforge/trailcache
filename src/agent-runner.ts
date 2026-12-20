@@ -256,21 +256,26 @@ async function runCommand(service: TrailcacheService, allowed: Set<string>, comm
   const req = buildRequest(cmd, argv, io, CLI);
   if (req.batch) {
     const outputs: string[] = [];
+    const rules: string[] = []; // 途中の行で要るようになったルールは切らずに、最後にまとめて出す
+    const joined = () => [outputs.join("\n"), ...rules].join("\n\n");
     const lines = req.batch.lines;
     for (const [i, l] of lines.entries()) {
       const one = batchLine(req.batch.ids, l);
-      const r = await service.dispatch(one.cmd, one.args, { waitSec: 0 });
       const last = i === lines.length - 1;
+      // 途中の行の画面は表示しないので、「見せた画面」として覚えさせない（quiet）
+      const r = await service.dispatch(one.cmd, last ? one.args : { ...one.args, quiet: true }, { waitSec: 0 });
       outputs.push(`$ ${l}\n${r.isError || last ? r.text : r.text.split("\n").slice(0, 2).join("\n")}`);
+      if (r.rules) rules.push(r.rules);
       if (r.isError) {
         outputs.push(`(batch 中断: ${lines.length} 行中 ${i + 1} 行目で失敗。以降は未実行)`);
-        return { text: outputs.join("\n"), isError: true };
+        return { text: joined(), isError: true };
       }
     }
-    return { text: outputs.join("\n"), isError: false };
+    return { text: joined(), isError: false };
   }
   // 同じプロセスなので、時間のかかるコマンドも最後まで待つ（RUNNING で区切らない）
-  return service.dispatch(req.cmd, req.args, { waitSec: 0 });
+  const r = await service.dispatch(req.cmd, req.args, { waitSec: 0 });
+  return r.rules ? { text: `${r.text}\n\n${r.rules}`, isError: r.isError } : r;
 }
 
 function helpText(section?: string): string {

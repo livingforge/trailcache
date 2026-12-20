@@ -12,8 +12,8 @@ import type { Scenario } from "./schema.ts";
 export interface TestEntry {
   /** シナリオ内容のハッシュ（src/replay-cache.ts の scenarioKey） */
   key: string;
-  /** passed: 通ったテスト / fixme: 実現不可（blocked）で test.fixme にしたもの */
-  status: "passed" | "fixme";
+  /** passed: 通ったテスト / fixme: 実現不可（blocked）で test.fixme にしたもの / mismatch: 仕様との食い違いを test.fail として残したもの */
+  status: "passed" | "fixme" | "mismatch";
   at: string;
 }
 

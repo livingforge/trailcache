@@ -9,6 +9,9 @@
 ```
 trailcache begin    <SID>@<RUN> [--no-replay] [--part N]            # 最初に1回。過去に成功した操作があれば先に再生する（全部通れば finish 不要）
                                        # 仕様に初期化の方法があれば、先にアプリのデータを初期状態に戻す（ほかの探索・テストの使用中は行わない。結果は「アプリのデータ」に出る）
+                                       # begin に載るルール・コマンドは、どのシナリオにも要るものと、シナリオの文面から要ると分かるものだけ。
+                                       #   残り（新しいタブ・ダイアログ・iframe・ブラウザの戻る など）は、必要になった時点でコマンドの結果の末尾に「## ルール」として 1 回だけ付く
+trailcache begin    <SID>@<RUN> --rules <名前,…|all>               # begin に載せていないルール・コマンドの説明を表示する（表示するだけ。名前は begin の「ほかのルール・コマンド」）
 trailcache goto     <SID>@<RUN> <path> [--direct] --step N             # 開始画面を開く。手順の途中は画面のリンクで移る（同じ行き先のリンクがあると断られる。仕様が URL を開くと書く手順だけ --direct）
 trailcache nav      <SID>@<RUN> back|forward|reload|offline|online --step N   # ブラウザの戻る・進む・再読み込み（画面の中の「戻る」ボタンは act click）・通信を切る / 戻す
 trailcache act      <SID>@<RUN> <action> <locator> [--value V] [--within "<locator>"] [--frame "<locator>"] [--dialog accept|dismiss] [--prompt "入力"] --step N
@@ -33,6 +36,10 @@ trailcache use-seed  <SID>@<RUN> <name> [--step N]                 # seed を再
              #   手順の途中でログイン画面が出ていれば、入口を開き直さずにそこへ入力する（ログイン後の画面はアプリに任せる。元の画面に戻るアプリの戻り先を保つ）。
              #   テストには await seeds['<name>'](page, { here: true }); と記録される（ログイン後にいつもの画面に着いたときは here を付けない）
 trailcache save-seed <SID>@<RUN> <name> --covers "ログイン済み"       # 前提（step 0）を満たした今の状態を保存（covers は「、」かカンマ区切り）
+             #   保存の前に、サーバーが seed の関数（tests/seeds/index.ts）をテストと同じく Playwright で 2 回続けて実行して確かめる。
+             #   前提を満たせなければ保存しない（記録した操作は残る）。1 回目で落ちる: 操作の後の待ちが足りない（探索の道具は待つが、テストのコードは待たない）か、
+             #   今のブラウザの状態（ログイン済み・前の操作で変わったデータ）に頼っている。2 回目で落ちる: 実行のたびにデータが変わる
+             #   （件数・合計を確かめている、同じものを 2 度は作れない）。TRAILCACHE_EXCLUSIVE_LOGIN=1（seed の exclusive）の利用者は確かめない
 trailcache batch    <SID>@<RUN> <<'EOF'                             # 1行1コマンド（SID@RUN は省略）。最初の失敗で止まる
 act fill label=メールアドレス --value demo@example.com --step 0
 act click role=button name=ログイン --step 0
@@ -55,7 +62,7 @@ nth=0  （複数一致時の最後の手段）     title=配送日時の指定
 
 - `name=` / `text=` / `label=` は既定で**部分一致**（大文字小文字を区別しない）。`exact` で完全一致。件数などで文言が変わる要素は部分一致のまま、値は check で確かめる
 - check の `has_text` は**ロケーターに当たった要素の文言全体**との完全一致、`contains_text` は部分一致。値を確かめるなら testid やその値だけを持つ要素を優先する
-- feasibility: feasible | feasible_with_assumptions | blocked | ambiguous　status: ok | blocked | ambiguous | not_checked
+- status（--step-result / --expected-result）: ok | blocked | ambiguous | not_checked | mismatch
 - batch は手順が確実なとき（同じ画面の入力欄を続けて埋めるなど）だけ。途中の画面を確かめたいときは1コマンドずつ
 - PowerShell では `<<'EOF'` が使えない。日本語を含む入力は UTF-8 のファイルで渡す（`--scenarios <file>` / `--users <file>`、classify・batch は `--file <file>`）か、
   先に `$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` を実行する（しないと日本語が ? になり、CLI は受け付けない）
@@ -197,8 +204,11 @@ trailcache seed-login <name> --user <id> --password <pw> [--covers "佐藤でロ
                                        #   別オリジンの URL なら、そのオリジンへの通信も許可される
                                        # 推定できないときは、--run があればその run にログインの仕事 LOGIN-<name> を用意する
                                        #   （trailcache-explorer を「LOGIN-<name>@<RUN> を探索してください。」で起動。begin にやり方が出る）。
-                                       #   探索担当が save-seed して finish すると、サーバーが新しいブラウザで seed を再生して確かめる
+                                       #   探索担当が save-seed して finish すると、サーバーが seed の関数を Playwright で 2 回実行して確かめる
                                        #   （ログインできなければ seed を残さない）。--run が無ければ失敗を返す
+                                       # 作った seed は、seed の関数（tests/seeds/index.ts）をテストと同じく Playwright で 2 回続けて実行して確かめる
+                                       #   （推定・ログインの仕事・prepare の既存の seed のどれも。通らなければ推定の失敗として扱い、seed を残さない）。
+                                       #   同じ利用者を同時に使わない設定の seed は、その利用者の番を取ってから実行し、毎回ログアウトさせる
 trailcache crawl  [--run <RUN>] [--seed sato,suzuki] [--start /products] [--max 20] [--no-probe] [--no-access]
                                        # 開始位置（--start）の既定は baseURL のパス（http://host/app/ なら /app/。サーバーの直下 / ではない）
                                        # --seed を付けた crawl は、seed の再生が終わった画面（ログイン後の画面）から始め、入口はその次にたどる

@@ -11,8 +11,24 @@ export const ScenarioSchema = z.object({
 export const ScenarioListSchema = z.object({ scenarios: z.array(ScenarioSchema) });
 export type Scenario = z.infer<typeof ScenarioSchema>;
 
-export type Feasibility = "feasible" | "feasible_with_assumptions" | "blocked" | "ambiguous";
-export type StepStatus = "ok" | "blocked" | "ambiguous" | "not_checked";
+/** mismatch: 操作はできたが、アプリの挙動が仕様（手順・期待結果）と違う。仕様の誤りかアプリの不具合かは人が決める */
+export type Feasibility = "feasible" | "feasible_with_assumptions" | "blocked" | "ambiguous" | "mismatch";
+export type StepStatus = "ok" | "blocked" | "ambiguous" | "not_checked" | "mismatch";
+
+/** 仕様とアプリの食い違い 1 件（finish で mismatch とした手順・期待結果） */
+export interface Mismatch {
+  target: "step" | "expected";
+  /** 手順番号・期待結果番号（1始まり） */
+  index: number;
+  /** 探索担当の説明（仕様は「…」、画面は「…」） */
+  note: string;
+  /** 仕様どおりの検証で、失敗したもの（期待結果だけ）。テストにそのまま残す */
+  code?: string;
+  /** その検証が失敗したときの実際の値（check の出力） */
+  actual?: string;
+  /** その検証を試した時点で、最後に記録されていた操作の seq（テストのどこに置くか） */
+  afterSeq?: number;
+}
 
 /** 探索中に「実際に成功した」操作・検証。code はそのまま Playwright テストに使える */
 export interface RecordedStep {
@@ -75,6 +91,8 @@ export interface ExplorationReport {
   expectedResults: { index: number; status: StepStatus; note: string }[];
   assumptions: string[];
   openQuestions: string[];
+  /** 仕様とアプリの食い違い（feasibility が mismatch のとき） */
+  mismatches?: Mismatch[];
   /** 前提条件を満たすために使った seed。生成テストは最初に seeds[name](page) を呼んで再利用する */
   seed?: string;
   mode?: ExploreMode;
@@ -99,11 +117,11 @@ export interface ExplorationReport {
   evidence: { trace?: string; screenshotsDir: string };
 }
 
-const StepStatusZ = z.enum(["ok", "blocked", "ambiguous", "not_checked"]);
+const StepStatusZ = z.enum(["ok", "blocked", "ambiguous", "not_checked", "mismatch"]);
 
 /** 探索の終了報告（API モードの finish ツール / CLI の finish で共通の内容） */
 export const FinishShape = {
-  feasibility: z.enum(["feasible", "feasible_with_assumptions", "blocked", "ambiguous"]),
+  feasibility: z.enum(["feasible", "feasible_with_assumptions", "blocked", "ambiguous", "mismatch"]),
   summary: z.string().describe("結果の要約（1〜2文）"),
   step_results: z
     .array(z.object({ step: z.number().int(), status: StepStatusZ, note: z.string().default("") }))

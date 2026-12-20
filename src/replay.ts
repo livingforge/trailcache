@@ -28,6 +28,16 @@ export type Exec = (name: string, input: Record<string, unknown>) => Promise<Too
  */
 export const replayInput = (name: string, input: Record<string, unknown>) => (name === "goto" ? { ...input, direct: true } : input);
 
+/** 記録済みの操作を 1 つ再生する（再生中の失敗は、同じ手順での失敗の回数に数えない） */
+export async function replayCall(session: BrowserSession, events: EventLog, sid: string, name: string, input: Record<string, unknown>): Promise<ToolOutcome> {
+  session.replaying = true;
+  try {
+    return await executeLogged(session, events, sid, name, replayInput(name, input));
+  } finally {
+    session.replaying = false;
+  }
+}
+
 /** キャッシュのツール呼び出しを順に実行する。exec はイベント記録付きの実行関数（呼び出し側が用意） */
 export async function replayScenario(cache: ReplayCache, exec: Exec): Promise<ReplayResult> {
   if (cache.seed) {
@@ -88,7 +98,7 @@ export async function replayInSession(o: {
   const { session, events } = o;
   const sid = o.scenario.id;
   // 対象が見つからない操作は、探索担当に引き継ぐ前に機械で代わりを試す（置き換え表・推定）
-  const exec: Exec = healing((name, input) => executeLogged(session, events, sid, name, replayInput(name, input)), session, { runDir: o.runDir, calls: o.cache.calls });
+  const exec: Exec = healing((name, input) => replayCall(session, events, sid, name, input), session, { runDir: o.runDir, calls: o.cache.calls });
   const result = await replayScenario(o.cache, exec);
   if (result.ok) {
     const report = buildReport({
@@ -196,7 +206,7 @@ export function resumer(
 export async function replayPrefix(o: { session: BrowserSession; scenario: Scenario; trail: PrefixTrail; runDir: string; events: EventLog }): Promise<{ replayed: number; text: string } | undefined> {
   const { session, trail, events } = o;
   const sid = o.scenario.id;
-  const exec: Exec = healing((name, input) => executeLogged(session, events, sid, name, replayInput(name, input)), session, { runDir: o.runDir, calls: trail.calls });
+  const exec: Exec = healing((name, input) => replayCall(session, events, sid, name, input), session, { runDir: o.runDir, calls: trail.calls });
   const result = await replayScenario({ seed: trail.seed, calls: trail.calls, feasibility: "feasible", summary: "", stepResults: [], expectedResults: [], assumptions: [] } as unknown as ReplayCache, exec);
   if (!result.ok && result.failedAt < 0) return undefined;
   session.handedOff = true;

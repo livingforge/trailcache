@@ -1457,6 +1457,34 @@ export async function extraAuthStep(page: Page): Promise<string> {
   return hit ? `画面に「${hit.trim().replace(/^- /, "").slice(0, 40)}」` : "";
 }
 
+/**
+ * 保存したログインの seed を、新しいブラウザ（ログイン状態・ページの状態を持たないコンテキスト）で探索の道具で再生して確かめる。
+ * ログインの seed の確認そのものは、テストと同じ seed の関数を Playwright で動かす（src/service.ts の verifyLoginSeed）。ここはログアウトの操作を押して確かめるのに使う。
+ * seed の操作がすべて通り、アプリの画面に着いていて、ログイン画面・二段階認証の入力のままでなければよい。
+ * checkLogout: ログアウトの操作をまだ確かめていなければ、再生の後に押して確かめる。
+ */
+export async function verifySeedReplay(browser: Browser, name: string, o: { checkLogout?: boolean } = {}): Promise<{ ok: boolean; reason?: string }> {
+  const checkLogout = !!o.checkLogout;
+  const dir = path.resolve(".trailcache", "seed-verify");
+  const s = new BrowserSession(browser, { runDir: dir, scenarioId: `verify-${name}`, events: new EventLog(dir, true), baseURL: config.baseURL, loginWaitMs: 10 * 60_000 });
+  await s.start();
+  try {
+    const r = await s.execute("use-seed", { name, intent: "保存した seed を新しいブラウザで再生できるか確かめる" });
+    if (!r.ok) return { ok: false, reason: r.text.split("\n")[0] };
+    if (!isAppUrl(s.page.url())) return { ok: false, reason: `再生後の画面がアプリの外（${stableUrl(s.page.url())}。ログインが済んでいない）` };
+    if (await isLoginScreen(s.page)) return { ok: false, reason: `再生後の画面 ${new URL(s.page.url()).pathname} がログイン画面のまま` };
+    // 確認コードを打った記録は、次の再生では通らない（コードが毎回変わる）。その手前の入力画面で止まる seed も同じ
+    const extra = await extraAuthStep(s.page);
+    if (extra) return { ok: false, reason: `再生後の画面 ${new URL(s.page.url()).pathname} が二段階認証の入力（${extra}）。確認コードは毎回変わるので seed にできない` };
+    // ログアウトの操作をまだ確かめていなければ、ここで押して確かめる（このセッションはどのみち閉じる）
+    const seed = getSeed(name);
+    if (checkLogout && seed?.logout && seed.logout.verified === undefined) await s.verifyLogout().catch(() => {});
+    return { ok: true };
+  } finally {
+    await s.stop();
+  }
+}
+
 /** 確認コードの画面で送るボタン（再送・戻るは除く） */
 const OTP_SUBMIT = /確認|認証|ログイン|送信|次へ|続行|verify|submit|continue|sign\s*in|log\s*in/i;
 const OTP_NOT_SUBMIT = /再送|もう一度|resend|戻る|back|cancel|キャンセル|別の方法/i;

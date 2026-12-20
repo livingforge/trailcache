@@ -37,9 +37,9 @@ trailcache/                       ← コミットする
 .trailcache/                      ← 捨ててよい（実行結果 runs/・サーバーの状態・Playwright の出力）
 ```
 
-ほかに、エージェント用のスキルとカスタムエージェント（`trailcache-explorer`・`trailcache-generator`）、`.gitignore` への追記（`.trailcache/` と `trailcache/knowledge/screens/`）。
-スキルのフォルダーには `SKILL.md`（手順）・`setup.md`（この文書）・`README.md`（仕組み・CLI・既知の制約を含む全体のリファレンス）・`LICENSE`（MIT の著作権・許諾表示）の 4 つが入る。
-**`README.md` と `LICENSE` は消さず、書き換えない**。スキルのフォルダーを別の場所やリポジトリへ写すときも、この 4 つを一緒に写す。
+ほかに、エージェント用のスキルとカスタムエージェント（`trailcache-explorer`・`trailcache-generator`）、`.gitignore` への追記（`.trailcache/`・`trailcache/knowledge/screens/`・`trailcache/knowledge/drafts/`・`trailcache/tests/_seed-check/`）。
+スキルのフォルダーには `SKILL.md`（手順）・`setup.md`（この文書）・`spec-format.md`（テスト仕様の書き方）・`README.md`（仕組み・CLI・既知の制約を含む全体のリファレンス）・`LICENSE`（MIT の著作権・許諾表示）の 5 つが入る。
+**`README.md` と `LICENSE` は消さず、書き換えない**。スキルのフォルダーを別の場所やリポジトリへ写すときも、この 5 つを一緒に写す。
 
 | ツール | スキル | カスタムエージェント |
 |---|---|---|

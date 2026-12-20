@@ -88,7 +88,7 @@ trailcache/                       ← コミットする
 | Codex | `.agents/skills/trailcache/` | `.codex/agents/trailcache-*.toml` |
 | GitHub Copilot | `.github/skills/trailcache/` | `.github/agents/trailcache-*.agent.md` |
 
-- `.gitignore` に `.trailcache/` と `trailcache/knowledge/screens/`（画面のサムネイル。撮り直せる）を足します。
+- `.gitignore` に `.trailcache/` と `trailcache/knowledge/screens/`（画面のサムネイル。撮り直せる）、`trailcache/knowledge/drafts/`（途中の探索の記録）、`trailcache/tests/_seed-check/`（seed を確かめる一時的なテスト。終わると消える）を足します。
 - スキル（`README.md`・`LICENSE` を含む）とカスタムエージェントは init を実行するたびに、入っている版の内容で上書きします。`trailcache.config.json` と `trailcache/playwright.config.ts` は、無いときだけ作ります。
 - プロジェクトの既存の設定ファイル（`playwright.config.*`・`vitest.config.*`・`tsconfig.json` など）には触れません。ぶつかりそうなものは init が案内を出します（下の「注意点」）。
 
@@ -123,7 +123,7 @@ trailcache/                       ← コミットする
 - **TypeScript**: 生成テストは拡張子付きの import（`'../pages/index.ts'`）を使います。プロジェクトの `tsconfig.json` の `exclude` に `trailcache` を足してください。
 - **`@playwright/test` が 1.66 未満**だと npm が ERESOLVE で止まります。`--force` などで押し切らず、Playwright を上げてよいか確かめてください。
 - **テストユーザーのパスワード**は、決まった書き方なら自動で `env:` の参照に置き換わりますが、文章に埋もれた値は見つけられず、知識と生成テスト（どちらもコミットする）に平文で残ることがあります。確実に隠すには `env:NAME` で渡してください（下の「パスワードをファイルに残さない」）。CI で生成テストを実行するときは、テストが読む環境変数（`process.env.NAME!`）を設定してください。どちらにしてもテスト専用のアカウントを使ってください。
-- **データの共有**: 生成テストはテストユーザーとサーバー側のデータを共有するので、既定は1ワーカーで順に実行します。探索は最大3並列で同じアプリを操作します（下の「既知の制約」）。
+- **データの共有**: 生成テストはテストユーザーとサーバー側のデータを共有するので、既定は1ワーカーで順に実行します。探索は最大5並列で同じアプリを操作します（下の「既知の制約」）。
 - **Codex・GitHub Copilot**: 置き場所と書式は 2026-12 時点の公式ドキュメントに基づきますが、実機での動作は未確認です。Codex はカスタムエージェントごとのツール制限を書けないので、文面の指示だけで縛っています。
 
 ### 更新・削除
@@ -159,14 +159,17 @@ trailcache CLI ────┤
   │     trailcache begin（このシナリオの共通操作・seed・画面マップ・ソースのヒントが付く。リプレイが途中で失敗したシナリオは失敗した操作の手前まで、
   │     先に探索したシナリオと同じ手順で始まるシナリオはその手順まで再生済み）→ use-seed / goto / act / check / batch … → save-seed → trailcache finish
   ├─ trailcache report → 人間レビュー（ダッシュボードで承認・再探索・除外、確認事項に回答）→ trailcache review で読む
-  ├─ trailcache auto-gen（LLM なし）: blocked は test.fixme、仕分けで broken だったものは patch、ほかは記録から作ったドラフトを実行し、通ればそのまま確定
+  ├─ trailcache auto-gen（LLM なし）: blocked は test.fixme、mismatch（仕様との食い違い）は test.fail、仕分けで broken だったものは patch、ほかは記録から作ったドラフトを実行し、通ればそのまま確定
   ├─ trailcache-generator × N（並列。auto-gen で通らなかったものだけ）: trailcache gen-input（落ちた所だけの短い入力）→ Edit → trailcache test
   └─ trailcache test-all（全テストを1ワーカーで順に実行）→ 前のテストの影響で落ちたものは trailcache-generator で直す（test は前のテストと続けて実行して確かめる）
 ```
 
 - サブエージェントの使えるツールは、探索担当が Bash のみ、生成担当が Bash / Read / Write / Edit です。
+  Claude Code では歯止めとして `maxTurns`（探索担当 80・生成担当 40）を付けています。届くと途中までの結果が親に返り、親が同じ `<SID>@<RUN>` で起動し直します（成功した操作の続きから始まる）。
   Claude Code で Bash の確認を省きたい場合は、ご自身で `.claude/settings.local.json` に
   `{"permissions": {"allow": ["Bash(node node_modules/trailcache/bin/trailcache.mjs:*)"]}}` を追加してください。
+- 会話が切れた・途中で止めた run は `/trailcache <run_id>` で続きから進めます（`status` で進み具合を見て、済んだ所を飛ばす。生成の状況は run のフォルダーの `gen-status.json` に残る）。
+- 仕様の書き方（LLM なしで読める書式・テストユーザー・データの初期化・シナリオの書き方）は、スキルのフォルダーの `spec-format.md`。スキルが必要なときだけ読みます。
 - 親のコンテキストを小さく保つため、シナリオの詳細や探索結果はサーバーから直接サブエージェントに渡り、サブエージェントの返答は1行に制限しています。
 - サブエージェントを起動できない環境では、スキルの手順どおり親が1シナリオずつ順に行います。
 - 人間も同じコマンドを叩いて再現・デバッグできます（`trailcache help`）。
@@ -251,6 +254,7 @@ trailcache save-seed S3@<RUN> login --covers ログイン済み --intent "ログ
 trailcache use-seed S4@<RUN> login                        # --intent は省略できる（操作の内容から自動で付く）
 trailcache use-seed R05@<RUN> suzuki --step 3             # 手順の途中の「鈴木でログインし…」を seed の再生で済ませる（テストには await seeds['suzuki'](page)。出ていたログイン画面にそのまま入力したときは (page, { here: true })）
 trailcache finish S4@<RUN> feasible --summary "…"         # 手順・期待結果ごとの結果は記録から埋まる。ok でないものだけ --step-result "2:blocked:理由"
+trailcache finish S3@<RUN> mismatch --summary "…" --expected-result "2:mismatch:仕様は ¥15,000、画面は ¥15,360"   # 仕様とアプリの食い違い（下の「仕様とアプリの食い違い」）
 trailcache act S6@<RUN> click role=button name=削除 --dialog accept --step 2 --intent "削除して OK を選ぶ"
 trailcache check S6@<RUN> dialog_message --value 削除しますか --step 2 --expected 1 --intent "確認ダイアログの文言"
 trailcache act S9@<RUN> click role=button name=メッセージを追加 --prompt お誕生日おめでとう --step 4 --intent "prompt に入力"
@@ -259,10 +263,10 @@ trailcache nav S3@<RUN> back --step 3                     # ブラウザの「�
 trailcache act S3@<RUN> dblclick text=受入数 --step 2      # ダブルクリック
 trailcache act S3@<RUN> press --value Escape --step 2     # locator なしの press: フォーカスのある所にキーを送る（モーダルを閉じる、ショートカット）
 trailcache tab S7@<RUN> page --intent "元のタブに戻る"      # 新しいタブ・ウィンドウは自動で切り替わる。tab で一覧・切り替え・--close
-trailcache triage <RUN>             # LLM なし: 既存のテストを実行して仕分ける（kept / fixme / broken / changed / new）
-trailcache replay <RUN>             # LLM なし: 過去に成功したシナリオを再生（仕分けで kept / fixme のものは飛ばす）
+trailcache triage <RUN>             # LLM なし: 既存のテストを実行して仕分ける（kept / fixme / mismatch / broken / changed / new）
+trailcache replay <RUN>             # LLM なし: 過去に成功したシナリオを再生（仕分けで kept / fixme / mismatch のものは飛ばす）
 trailcache patch S3@<RUN>           # LLM なし: 探索し直して変わった操作だけを既存のテストに当てて実行
-trailcache auto-gen <RUN>           # LLM なし: fixme / patch / ドラフトの実行をまとめて行い、通らなかったものだけ生成担当に回す
+trailcache auto-gen <RUN>           # LLM なし: fixme / test.fail / patch / ドラフトの実行をまとめて行い、通らなかったものだけ生成担当に回す
 trailcache seed-login sato --user sato@example.com --password pw --covers "佐藤でログイン済み" --run <RUN>   # まず LLM なし。できなければ LOGIN-sato を探索担当に
 trailcache crawl --run <RUN> --seed sato,suzuki # LLM なし: 利用者ごとに画面マップを作る（--run: ダッシュボードで進み具合を見る）
 trailcache map                      # 画面遷移図（Mermaid）。--focus /cart / --all / --nav、map S3@<RUN> でシナリオの順路
@@ -303,7 +307,7 @@ trailcache server start|stop|status
 
 | 仕組み | 何をするか | 置き場所 | LLM |
 |---|---|---|---|
-| **seed**（前提条件の共有） | 探索担当が前提（ログイン済み など）を満たした時点で `save-seed`。後続のシナリオは `use-seed` で seed の検証済み操作を LLM なしで再生して始める（前提の探索をしない）。seed の上に seed を積める（cart = login + カート投入）。生成テストは最初に `await seeds['<name>'](page)` を呼ぶ。ログイン状態（storageState）は使い回さず、探索・テストのたびにログインし直すので、あるテストのログアウトがほかのテスト・並列の探索を巻き添えにしない | 定義 `trailcache/knowledge/seeds/*.json`、関数 `trailcache/tests/seeds/index.ts` | 不要 |
+| **seed**（前提条件の共有） | 探索担当が前提（ログイン済み など）を満たした時点で `save-seed`。後続のシナリオは `use-seed` で seed の検証済み操作を LLM なしで再生して始める（前提の探索をしない）。seed の上に seed を積める（cart = login + カート投入）。`save-seed` は保存の前に、seed の関数をテストと同じく Playwright で 2 回続けて実行して確かめ（一時的なテスト `trailcache/tests/_seed-check/`。終わると消える）、前提を満たせなければ保存しない（操作の後の待ちが足りない操作、今のブラウザの状態に頼った操作、実行のたびにデータが変わる操作を seed にしない。同じ利用者を同時に 1 つの処理だけが使う設定の利用者は確かめない）。生成テストは最初に `await seeds['<name>'](page)` を呼ぶ。ログイン状態（storageState）は使い回さず、探索・テストのたびにログインし直すので、あるテストのログアウトがほかのテスト・並列の探索を巻き添えにしない | 定義 `trailcache/knowledge/seeds/*.json`、関数 `trailcache/tests/seeds/index.ts` | 不要 |
 | **ソースのヒント** | 対象アプリのソースからルート・`data-testid`・label・ボタン・見出し・新しいタブで開くリンク / `window.open`・ダイアログの文言・iframe・外部 URL を正規表現で抽出し、`begin` に載せる（例: 外部決済 URL があることや、クーポン欄が無いことが事前に分かる） | `.trailcache/runs/<run>/source.md` | 不要 |
 | **画面マップ** | 成功した操作・検証のロケーター（✓）と画面遷移（出所が探索かクロールか・通ったシナリオ・共通ナビかどうか）を画面ごとに蓄積。`begin` にはシナリオに関連する画面から上限付きで載せる。`crawl` で見つけただけの要素（・）も追加できる | `trailcache/knowledge/screen-map.json` | 不要 |
 | **ボタンの判断** | 画面ごとのボタンを押してよいか（safe / side_effect / needs_input / unknown）。機械の規則・crawl が書き込みを止めて押した結果・探索担当の分類（同じ名前のボタンはほかの画面に流用） | `trailcache/knowledge/buttons.json` | 分類だけ（`MAP@<RUN>`） |
@@ -322,6 +326,7 @@ trailcache server start|stop|status
 |---|---|---|
 | kept | 仕様が前回と同じで、テストが通る | 何もしない（探索・レビュー・生成とも不要。replay も飛ばす） |
 | fixme | 仕様が前回と同じで、前回 blocked の `test.fixme` のまま | 何もしない（実現できるようになったはずなら `begin` で探索し直す） |
+| mismatch | 仕様が前回と同じで、前回の食い違いが今もある（`test.fail` のテストが予想どおり失敗する） | 何もしない。アプリが仕様どおりになるとテストが「予想外に通った」と落ちて broken に、仕様を直すと changed になる |
 | broken | 仕様が前回と同じで、テストが落ちる | リプレイ → 失敗した操作だけ探索担当が直す（部分修復）→ `trailcache patch` |
 | changed / new | 仕様が前回と違う / テストが無い | 通常どおり探索・生成 |
 
@@ -380,7 +385,8 @@ LLM が本当に必要なのは「仕様の自然文 → 具体的な操作」�
   ただし手順の途中の `use-seed` で、未ログインで開いた画面からログイン画面に移されていたときは、入口を開き直さずにそのログイン画面へ入力し、ログイン後にどの画面へ移るかはアプリに任せる
   （`/login?next=…` のような戻り先が消えて「ログイン後に元の画面へ戻る」シナリオを誤って実現不可にしないため）。テストには `seeds['<name>'](page, { here: true })` と記録される。
   別ドメイン・別ウィンドウのログイン、ほかの seed の上に積んだ seed、利用者の切り替えでログアウトする設定のときは、これまでどおり入口から始める。
-  見つけたログイン画面の場所は画面マップ（`authGate`）に覚え、crawl が「ログインが要る画面」「ログインが失われた」を判断するのに使う。推定できなければ、`--run` を付けたときはその run にログインの仕事（`LOGIN-<name>`）を用意し、探索担当（LLM）がログインして save-seed する。finish でサーバーが新しいブラウザで seed を再生し、ログインできなければ seed を残さない（LLM が判断し、機械が確かめる）
+  見つけたログイン画面の場所は画面マップ（`authGate`）に覚え、crawl が「ログインが要る画面」「ログインが失われた」を判断するのに使う。推定できなければ、`--run` を付けたときはその run にログインの仕事（`LOGIN-<name>`）を用意し、探索担当（LLM）がログインして save-seed する。finish でサーバーが確かめ、ログインできなければ seed を残さない（LLM が判断し、機械が確かめる）。
+  作ったログインの seed は、推定・ログインの仕事・`prepare` の既存の seed のどれも、seed の関数（`trailcache/tests/seeds/index.ts`）を生成テストと同じく Playwright で 2 回続けて実行して確かめる（道具での再生は操作ごとに読み込みを待つので、テストのコードに足りない待ちを見逃す）
 - **クローラー**（`trailcache crawl`）: リンクをたどって画面と要素を集める。ボタンは、押している間だけ書き込みの要求（GET・HEAD・OPTIONS 以外。GraphQL の query は除く）を止めて押す。データが変わりそうな名前（削除・保存・ログアウトなど）は機械の規則で押さない。それ以外は押した結果で決める。書き込みを送ろうとした・確認ダイアログ（confirm / prompt）が出たら side_effect、送らなければ safe とし、`trailcache/knowledge/buttons.json` に覚える。止めた要求は送られないので、判断を誤ってもデータは変わらない。押せずに判断が残ったものだけ探索担当が `MAP@<RUN>` で分類する。押した結果の画面遷移・新しいタブ・出てきた要素とリンクを足す。押して出たボタン（メニューの項目・タブの中のボタン）は、開くボタンを先に押してから 1 段だけ押す。role の無い押せる要素（`cursor: pointer` の div のタブなど）も、文字で 1 つに決まれば要素にして押す。共通ナビのボタンは 1 回の crawl で 1 回だけ押す。
   画面を読む前に、入力欄の無い前面のお知らせ（`role=dialog`）を「閉じる」「OK」などで閉じる。行の多い一覧（画面全体で 300 行超）は一覧ごとに先頭 30 行だけを読む。それでも 5 秒で読めなければ本文（`main`）だけを読む。
   行（表・リスト）にカーソルを合わせて初めて出るボタン・リンク（`display: none` の「調整」「移動」など）は、一覧ごとに 1 行だけ合わせて見つけ、「行に合わせてから押す」要素として記録する（画面マップにも合わせる操作の案内を付ける）。
@@ -396,7 +402,8 @@ LLM が本当に必要なのは「仕様の自然文 → 具体的な操作」�
 ```jsonc
 {
   "scenario": { "id": "S3", "title": "...", "steps": ["..."], "expected": ["..."] },
-  "feasibility": "feasible",            // feasible | feasible_with_assumptions | blocked | ambiguous
+  "feasibility": "feasible",            // feasible | feasible_with_assumptions | blocked | ambiguous | mismatch
+                                        // mismatch のときは "mismatches": [{ "target": "expected", "index": 2, "note": "仕様は…、画面は…", "code": "失敗した仕様どおりの検証", "actual": "…" }] が付く
   "summary": "カート件数3、合計 ¥15,360 を確認。",
   "stepResults":     [{ "specStep": 1, "status": "ok", "note": "" }],
   "expectedResults": [{ "index": 1, "status": "ok", "note": "" }],
@@ -420,6 +427,19 @@ LLM が本当に必要なのは「仕様の自然文 → 具体的な操作」�
 Generator にはこのうち `scenario / feasibility / stepResults / expectedResults / assumptions / steps[].code` だけを渡します。
 `call`（元のツール呼び出し）はリプレイに、`from`（操作前の画面）は画面マップと Page Object に使います。
 `blocked` のシナリオは LLM を使わず `test.fixme` として残します。
+
+### 仕様とアプリの食い違い（mismatch）
+
+入力の仕様が正しいとは限りません。仕様の誤りも、アプリの不具合もあります。探索担当が「通るまで試す」ことにはまらないように、食い違いは正式な結果として扱います。
+
+- **判定 `mismatch`**: 操作はできたが、アプリの挙動・表示が仕様の手順・期待結果と違う。探索担当は、画面に合わせた検証に変えずに
+  `finish … mismatch --expected-result "K:mismatch:仕様は「…」、画面は「…」"` で終える。期待結果の mismatch には、仕様どおりの `check --expected K` が失敗した記録が要る（申告だけでは受け付けない）。
+- **試行錯誤の上限（機械で止める）**: 同じ手順・期待結果で失敗（検証の失敗・要素が無い・タイムアウト）が続けて 3 回になると、コマンドの結果に「食い違いとして記録して先へ進む」案内が付く。
+  6 回で、その手順の操作・その期待結果の check は実行されなくなる（`TRAILCACHE_STALL_LIMIT` で 3 を変えられる。止めるのはその 2 倍）。成功すると回数は消える。リプレイ中の失敗は数えない。
+- **レビュー**: 食い違いは「仕様との食い違い: … 仕様の誤りか、アプリの不具合か」という確認事項として出る。アプリの不具合なら承認、仕様の誤りなら仕様を直して作り直す。
+- **テスト**: 承認すると、仕様どおりの検証（今は失敗する）を `expect.soft` で残した `test.fail` のテストになる。アプリが仕様どおりになると「予想外に通った」と落ちるので気づける。
+  残せる検証が無い食い違い（手順が仕様どおりに実行できない、など）は `test.fixme` になる。`test.fail` のテストは、ほかの理由で落ちても「予想どおりの失敗」になるので、生成のときに、食い違いの検証を除いたテストが通ることを先に確かめる（通らなければ「MISMATCH 未確認」とし、探索し直す）。
+  生成の後に画面が変わってほかの所で落ちるようになった場合は、気づけない。
 
 ## 可視化
 
@@ -457,7 +477,7 @@ Generator にはこのうち `scenario / feasibility / stepResults / expectedRes
 - **seed のコスト**: テストごとに seed の操作（ログインなど）を再生するので、storageState を使い回すよりテストが少し遅い（ログイン1回分）。テストどうしが干渉しないことを優先している。
 - **テストは既定で1ワーカーの順次実行**: ログイン状態はテストごとに分かれたが、サーバー側のデータとテストユーザーは共有している。生成テストは beforeEach でデータ全体を初期化する（`/__test/reset` など）ので、並列に流すと別のワーカーのテストのデータを消す。
   そのため `trailcache/playwright.config.ts` の `workers` は既定 1（通し実行 `test-all` と同じ）。並列にするには、ワーカーごとにテストユーザーとデータを分ける（`testInfo.workerIndex` でアカウントを選ぶ、初期化をワーカー単位にする）アプリ側の用意が要る。用意できたら `TRAILCACHE_WORKERS` で並列にする。
-- **並列の探索もサーバー側のデータを共有する**: 探索担当は最大3並列で同じアプリを操作し、データの初期化はほかに使用中の処理が無いときだけ行う（並列の 2 件目からは行わない。同じシナリオのやり直しだけは、ほかの処理が終わるのを待って行う）。仕様で各シナリオ専用のデータを用意する（シナリオごとに別の申請番号を使うなど）と、探索どうしがぶつからない。
+- **並列の探索もサーバー側のデータを共有する**: 探索担当は最大5並列で同じアプリを操作し、データの初期化はほかに使用中の処理が無いときだけ行う（並列の 2 件目からは行わない。同じシナリオのやり直しだけは、ほかの処理が終わるのを待って行う）。仕様で各シナリオ専用のデータを用意する（シナリオごとに別の申請番号を使うなど）と、探索どうしがぶつからない。
   専用のデータが無く、同じデータを変えるシナリオがある場合は、並列の探索で前提が崩れることがある（探索結果が blocked や ambiguous になるので、レビューで再探索する）。
 - **ソースのヒントは正規表現ベース**: JSX の式（`aria-label={t('...')}`）・i18n・ルーター定義ファイルの解析はしない。フレームワーク別の抽出器を足すと精度が上がる。
 - **画面マップの鮮度**: 要素は追加されるだけで、消えた要素の掃除はしない（✓ は「過去に成功した」の意味）。リプレイが失敗したときに該当要素を降格する余地がある。
@@ -515,7 +535,7 @@ npm pack             # trailcache-<版>.tgz
 bin/trailcache.mjs  trailcache CLI（薄いクライアント。plain JS で起動が速い）。dist/ のサーバーを起動して、コマンドを送る
 bin/cli-args.mjs    CLI の引数 → サービスのコマンド（CLI と、API の探索担当・生成担当で共通。型は cli-args.d.mts）
 bin/init.mjs        init（設定ファイル・専用の Playwright 設定と、ツールごとのスキル・カスタムエージェントの書き出し。スキルには README.md と LICENSE も写す）
-templates/          スキル（SKILL.md・setup.md）・探索担当・生成担当の文面と Playwright 設定の正本（init が {{cli}} を呼び出し方に置き換える）
+templates/          スキル（SKILL.md・setup.md・spec-format.md）・探索担当・生成担当の文面と Playwright 設定の正本（init が {{cli}} を呼び出し方に置き換える）
 src/
   index.ts / api.ts TypeScript から使う API（Trailcache。start / prepare / explore / generate / run）
   agent-runner.ts   探索担当・生成担当を、サブエージェントと同じ手順書で Claude API に任せる（CLI のコマンドを 1 つのツールにする）

@@ -5,18 +5,25 @@ import fs from "node:fs";
 import path from "node:path";
 
 const SKILL_DESCRIPTION =
-  "テスト仕様（Markdown）から Playwright の E2E テストを作る。シナリオごとに実アプリを探索して実現可能性を確認し、人間のレビュー後にテストを生成・実行する。一度通った操作は次から LLM なしで再生する。「この仕様からE2Eテストを作って」「/trailcache specs/xxx.md」などで使う。";
+  "テスト仕様（Markdown）から Playwright の E2E テストを作る。シナリオごとに実アプリを探索して実現可能性を確認し、人間のレビュー後にテストを生成・実行する。一度通った操作は次から LLM なしで再生する。「この仕様からE2Eテストを作って」「/trailcache specs/xxx.md」などで使う。アプリが変わって落ちたテストの追従、中断した run の再開、テスト仕様の書き方にも使う。";
+// Claude Code の /trailcache の入力欄に出る引数の案内
+const SKILL_ARGUMENT_HINT = "<spec.md | run_id> [--no-review]";
+// スキルのフォルダーに一緒に置く、必要なときだけ読む資料（templates/<name>.md）
+const SKILL_REFERENCES = ["spec-format"];
 const AGENTS = {
   explorer: {
     name: "trailcache-explorer",
     description: "E2Eテスト仕様の1シナリオについて、実アプリをブラウザで操作して実現可能性を確認する探索担当。<SID>@<RUN> を渡して起動する。trailcache スキルから使う。",
     claudeTools: "Bash",
+    // 歯止め（評価での探索は 1 シナリオ 12〜29 回）。届いたら途中までの結果が親に返り、親が同じ <SID>@<RUN> で起動し直す（続きから始まる）
+    claudeMaxTurns: 80,
     copilotTools: ["execute", "read"],
   },
   generator: {
     name: "trailcache-generator",
     description: "探索済みのE2Eシナリオから Playwright テストを書き、実行して通るまで直す生成担当。<SID>@<RUN> を渡して起動する。trailcache スキルから使う。",
     claudeTools: "Bash, Read, Write, Edit",
+    claudeMaxTurns: 40,
     copilotTools: ["execute", "read", "edit"],
   },
 };
@@ -28,8 +35,9 @@ const TARGETS = {
   claude: {
     label: "Claude Code",
     skill: ".claude/skills/trailcache/SKILL.md",
+    skillFields: { "argument-hint": JSON.stringify(SKILL_ARGUMENT_HINT) },
     agent: (a) => `.claude/agents/${a.name}.md`,
-    renderAgent: (a, body) => frontmatter({ name: a.name, description: a.description, tools: a.claudeTools }) + body,
+    renderAgent: (a, body) => frontmatter({ name: a.name, description: a.description, tools: a.claudeTools, maxTurns: a.claudeMaxTurns }) + body,
   },
   codex: {
     label: "Codex",
@@ -49,10 +57,12 @@ const TARGETS = {
 };
 
 // 捨ててよいものは .trailcache/ にまとめる（実行結果・サーバーの状態・Playwright の出力）。知識はコミットするが、
-// 画面のサムネイル（<knowledgeDir>/screens/）は crawl で撮り直せるので、途中の探索の記録（<knowledgeDir>/drafts/）は一時的なものなので除く
-const ignoresFor = (knowledgeDir) => {
+// 画面のサムネイル（<knowledgeDir>/screens/）は crawl で撮り直せるので、途中の探索の記録（<knowledgeDir>/drafts/）は一時的なものなので除く。
+// seed を確かめる一時的なテスト（<outDir>/tests/_seed-check/）も、確かめ終わると消えるもの（途中で止まると残る）なので除く
+const ignoresFor = (knowledgeDir, outDir) => {
   const dir = knowledgeDir.replace(/\\/g, "/").replace(/\/$/, "");
-  return [".trailcache/", `${dir}/screens/`, `${dir}/drafts/`];
+  const out = outDir.replace(/\\/g, "/").replace(/\/$/, "");
+  return [".trailcache/", `${dir}/screens/`, `${dir}/drafts/`, `${out}/tests/_seed-check/`];
 };
 
 /** ツール（claude など）向けのスキルとエージェントのファイル。readTemplate(name) は templates/<name>.md の中身を返す */
@@ -60,7 +70,8 @@ export function renderAgentFiles(target, readTemplate, cli) {
   const t = TARGETS[target];
   const body = (name) => readTemplate(name).replace(/\r\n/g, "\n").replaceAll("{{cli}}", cli);
   return [
-    { file: t.skill, template: "skill", text: frontmatter({ name: "trailcache", description: SKILL_DESCRIPTION }) + body("skill") },
+    { file: t.skill, template: "skill", text: frontmatter({ name: "trailcache", description: SKILL_DESCRIPTION, ...t.skillFields }) + body("skill") },
+    ...SKILL_REFERENCES.map((name) => ({ file: path.posix.join(path.posix.dirname(t.skill), `${name}.md`), template: name, text: body(name) })),
     ...Object.entries(AGENTS).map(([template, a]) => ({ file: t.agent(a), template, text: t.renderAgent(a, body(template)) })),
   ];
 }
@@ -126,7 +137,7 @@ export function init({ root, pkgRoot, argv, CONFIG_FILE, cli }) {
     } else write(pwConfig, fs.readFileSync(path.join(pkgRoot, "templates", "playwright.config.ts"), "utf8").replace(/\r\n/g, "\n"));
     const ignoreFile = path.join(root, ".gitignore");
     const current = fs.existsSync(ignoreFile) ? fs.readFileSync(ignoreFile, "utf8") : "";
-    const missing = ignoresFor(knowledgeDir).filter((l) => !current.split(/\r?\n/).includes(l));
+    const missing = ignoresFor(knowledgeDir, outDir).filter((l) => !current.split(/\r?\n/).includes(l));
     if (missing.length) write(".gitignore", current + (current && !current.endsWith("\n") ? "\n" : "") + missing.join("\n") + "\n");
     notes.push(...projectNotes(root, outDir, setupDoc));
     notes.push("ブラウザが未導入なら: npx playwright install chromium");

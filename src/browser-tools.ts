@@ -10,7 +10,7 @@ import { LocatorZ, q, toCli, toCode, toLocator, type LocatorSpec } from "./locat
 import type { EventLog } from "./events.ts";
 import type { DialogRecord, RecordedStep, ToolCall } from "./schema.ts";
 import { ID_SEGMENT, isScreenUrl, loadScreenMap, recordSteps, urlPattern, type MapDiff } from "./screen-map.ts";
-import { closeWithin, getSeed, interruptClicks, interruptTrigger, type Interrupt, listSeeds, saveSeed, SEED_NAME, seedCallCode, seedClash, seedIsUser, seedLoginHere, seedLogsOut, type Seed } from "./seeds.ts";
+import { closeWithin, deleteSeed, getSeed, interruptClicks, interruptTrigger, type Interrupt, listSeeds, saveSeed, SEED_NAME, seedCallCode, seedClash, seedIsUser, seedLoginHere, seedLogsOut, type Seed } from "./seeds.ts";
 import { findLogout, pressLogout } from "./logout.ts";
 import { isLoginScreen } from "./auth-gate.ts";
 import { acquireLogin, loginKey, loginLabel, releaseLogin, seedIsExclusive } from "./login-lock.ts";
@@ -374,6 +374,14 @@ export class BrowserSession {
   /** 訪れた URL → ページタイトル（画面マップに使う） */
   readonly titles = new Map<string, string>();
   failedAttempts = 0;
+  /** 同じ手順・期待結果で続けて失敗した回数（「手順3」「期待結果2」→ 回数）。成功すると消える。上限で試行錯誤を止める */
+  readonly stalls = new Map<string, number>();
+  /** 期待結果番号 → 最後に失敗した check（仕様どおりの検証）。finish で mismatch としたとき、テストに残す */
+  readonly failedChecks = new Map<number, { code?: string; actual: string; afterSeq: number }>();
+  /** リプレイ（記録済みの操作の再生）の実行中。再生と自己修復の失敗は、探索担当の試行錯誤ではないので数えない */
+  replaying = false;
+  /** 実行中の check が組み立てたコード（失敗しても残すため） */
+  private tryCode?: string;
   /** リプレイが途中で失敗し、LLM / エージェントに引き継いだか */
   handedOff = false;
   /** リプレイで記録したステップの seq（引き継ぎ前の再生と resume-replay の再生。それ以外は LLM / エージェントの操作） */
@@ -447,6 +455,31 @@ export class BrowserSession {
   /** 許可していない別ドメインへの移動として止めた宛先（オリジン） */
   readonly blockedNavigations = new Set<string>();
 
+  // ---- 探索担当に見せた画面 ----
+  /**
+   * 今の呼び出しの結果が、そのまま探索担当（LLM / エージェント）に見える。呼ぶ側（CLI のコマンド・API 直結の探索）が立てる。
+   * リプレイ・seed の再生・クロール・batch の途中の行（結果を先頭だけに切る）では立てない
+   */
+  presenting = false;
+  /** execute の入れ子の深さ（use-seed・resume-replay の中の操作は、結果が探索担当に見えない） */
+  private depth = 0;
+  /**
+   * 探索担当に見せた画面（ページの変数名 + URL → そのとき見せた状態のアクセシビリティツリー）。
+   * 前に見せた画面に戻ったら、その画面を前に見せたときからの変化だけを返す（メニュー → X → 戻る → メニュー で、メニューを 2 回渡さない）
+   */
+  private readonly seen = new Map<string, string>();
+  /** この呼び出しの結果が探索担当に見えるか */
+  private get shows(): boolean {
+    return this.presenting && this.depth === 1 && !this.replaying;
+  }
+  private seenKey(): string {
+    return `${this.pageVar} ${this.urlPath()}`;
+  }
+  /** 今の画面を、探索担当に見せたものとして覚える（取得が終わらなかった画面は覚えない） */
+  private remember(snap: string): void {
+    if (this.shows && !snap.startsWith(SNAP_FAILED)) this.seen.set(this.seenKey(), snap);
+  }
+
   constructor(
     private readonly browser: Browser,
     private readonly opts: {
@@ -469,6 +502,11 @@ export class BrowserSession {
        * （探索担当のコマンドは長く待てないので、待ち切れなければ「使用中」を返してやり直させる）。機械の処理（クロールなど）は長く待つ
        */
       loginWaitMs?: number;
+      /**
+       * save-seed で保存した seed を、テストと同じ seed の関数を Playwright で実行して確かめる（src/generator.ts の verifySeedFunction）。探索のセッションに渡す。
+       * 確かめられなければ save-seed を断り、seed を元に戻す。ログインの seed を作る仕事は finish で確かめるので渡さない
+       */
+      verifySeed?: (name: string) => Promise<{ ok: boolean; reason?: string }>;
     },
   ) {
     this.tracePath = path.join(opts.runDir, "traces", `${opts.scenarioId}.zip`);
@@ -818,7 +856,20 @@ export class BrowserSession {
 
   async execute(name: string, rawInput: unknown): Promise<ToolOutcome> {
     const late = this.claimLatePages();
-    const out = await this.dispatch(name, rawInput);
+    const stallKey = this.replaying ? undefined : stallKeyOf(name, rawInput);
+    const stalled = stallKey ? (this.stalls.get(stallKey) ?? 0) : 0;
+    // 同じ手順・期待結果で失敗が続いたら、それ以上は実行しない（通るまで試し続けるのを機械で止める）
+    if (stallKey && stalled >= STALL_LIMIT * 2)
+      return { ok: false, text: `not executed: ${stallKey}は続けて ${stalled} 回失敗したので、これ以上は実行しません。\n${STALL_GUIDE(stallKey)}` };
+    this.tryCode = undefined;
+    this.depth++;
+    let out: ToolOutcome;
+    try {
+      out = await this.dispatch(name, rawInput);
+    } finally {
+      this.depth--;
+    }
+    if (stallKey) this.noteStall(stallKey, name, rawInput as Record<string, unknown>, out);
     if (late) out.text = `${late}\n${out.text}`;
     // 入力欄の中身（パスワードも）がスナップショット・エラーに出る。秘密の値は env:NAME に置き換えて返す
     out.text = scrub(out.text);
@@ -826,6 +877,30 @@ export class BrowserSession {
     if (out.ok && (name === "act" || name === "check") && this.resume && this.resume.remaining() > 0)
       out.text += `\n（引き継ぎ中: 失敗した操作の代わり（edit 中は差し替え・挿入）が済んだら resume-replay で前回の残り ${this.resume.remaining()} 件を LLM なしで再生できる）`;
     return out;
+  }
+
+  /**
+   * 手順・期待結果ごとに、続けて失敗した回数を数える。上限に達したら、食い違いとして記録して先へ進むよう結果に添える。
+   * 数えるのは「画面が仕様どおりでない」失敗だけ（検証の失敗・要素が無い・タイムアウト）。複数一致や入力の誤りは指定の直し方の問題なので数えない
+   */
+  private noteStall(key: string, name: string, input: Record<string, unknown>, out: ToolOutcome): void {
+    if (out.ok) {
+      this.stalls.delete(key);
+      return;
+    }
+    const checkFailed = name === "check" && /check failed/.test(out.text) && !/件に一致（1 件に絞らないと/.test(out.text);
+    if (!checkFailed && !/は 0 件一致|Timeout \d+ms exceeded/.test(out.text)) return;
+    const expected = Number(input.expected);
+    if (checkFailed && Number.isInteger(expected) && expected >= 1)
+      this.failedChecks.set(expected, { ...(this.tryCode ? { code: this.tryCode } : {}), actual: truncate(scrub(out.text.replace(/^error: /, "")), 600), afterSeq: this.steps.at(-1)?.seq ?? 0 });
+    const n = (this.stalls.get(key) ?? 0) + 1;
+    this.stalls.set(key, n);
+    // 最初の失敗で、食い違いという終わり方があることを知らせる（ルールの前置きではなく、要るときに出す）
+    if (n === 1 && checkFailed && n < STALL_LIMIT)
+      out.text +=
+        `\n（actual が仕様の値と違うなら、仕様とアプリの食い違い。言い換えて通そうとせず、続けられる手順を進めて finish … mismatch ${key.startsWith("期待結果") ? "--expected-result" : "--step-result"} "${key.replace(/\D/g, "")}:mismatch:仕様は「…」、画面は「…」"。` +
+        `この失敗した check がテストに残る。対象の指定が誤りだったなら、正しい対象で 1 回やり直す）`;
+    if (n >= STALL_LIMIT) out.text += `\n\n⚠ ${key}は続けて ${n} 回失敗しました（${STALL_LIMIT * 2} 回で、この${key.startsWith("期待結果") ? "期待結果の check " : "手順の操作"}は実行されなくなります）。\n${STALL_GUIDE(key)}`;
   }
 
   private async dispatch(name: string, rawInput: unknown): Promise<ToolOutcome> {
@@ -899,7 +974,17 @@ export class BrowserSession {
     const shot = await this.shot("goto");
     this.record({ specStep: input.step, intent: input.intent, kind: "goto", code: composeCode(parts), screenshot: shot, from, ...stepMeta(pv, fx) }, undefined, parts);
     const snap = await this.ariaPage();
-    return { ok: true, text: `url: ${this.urlPath()}\ntitle: ${await this.page.title()}${effectsText(fx, this)}\npage:\n${truncate(forBudget(snap, 2500), 2500)}${await scrollNote(this.page)}` };
+    // 前に見せた画面を開き直したら、全体をもう一度渡さず、前に見せたときからの変化だけを返す
+    const known = this.shows && !snap.startsWith(SNAP_FAILED) ? this.seen.get(this.seenKey()) : undefined;
+    const d = known === undefined ? "" : lineDiff(known, snap);
+    const page =
+      known === undefined
+        ? `page:\n${truncate(forBudget(snap, 2500), 2500)}`
+        : d === NO_CHANGE
+          ? `page: 前に見た画面（前に見たときから変化なし。全体が要るときは snapshot）`
+          : `page（前に見た画面。前に見たときからの変化だけ。全体が要るときは snapshot）:\n${d}`;
+    this.remember(snap);
+    return { ok: true, text: `url: ${this.urlPath()}\ntitle: ${await this.page.title()}${effectsText(fx, this)}\n${page}${await scrollNote(this.page)}` };
   }
 
   /**
@@ -1014,6 +1099,7 @@ export class BrowserSession {
     const scoped = input.scope ? await toLocator(this.page, input.scope as LocatorSpec).first().ariaSnapshot({ timeout: 3_000 }).catch(() => null) : undefined;
     if (scoped === null) await drainPage(this.page);
     let snap = scoped === undefined ? await this.ariaPage() : (scoped ?? SNAP_FAILED_SCOPE);
+    if (scoped === undefined) this.remember(snap);
     // 範囲を絞ると、範囲の外にあるダイアログ（画面を覆うお知らせなど）が見えないので添える
     if (input.scope && !/dialog/.test(JSON.stringify(input.scope))) {
       const dialogs = await this.dialogNote(this.page);
@@ -1283,12 +1369,14 @@ export class BrowserSession {
     if (fx.switched === "opened") {
       const snap = await this.ariaPage();
       lines.push(`${effectsText(fx, this).trim()}`, `url: ${this.urlPath()}`, `title: ${await this.page.title()}`, `page:`, truncate(snap, 2500));
+      this.remember(snap);
       return { ok: true, text: lines.join("\n") };
     }
     if (fx.switched === "closed") {
       const prev = this.lastAria.get(this.page) ?? "";
       const now = await this.ariaPage();
       lines.push(`${effectsText(fx, this).trim()}`, `url: ${this.urlPath()}`, `changes（${this.pageVar} を前回見たときから）:`, lineDiff(prev, now));
+      this.remember(now);
       return { ok: true, text: lines.join("\n") };
     }
     const after = await this.ariaPage();
@@ -1298,7 +1386,18 @@ export class BrowserSession {
     if (eff) lines.push(eff);
     if (before.startsWith(SNAP_FAILED) || after.startsWith(SNAP_FAILED))
       lines.push(`changes: （画面の取得が終わらなかったため、変化は分からない。範囲を絞った snapshot / probe で確かめる）`, ...after.split("\n").slice(1, 2));
-    else lines.push(`changes:`, lineDiff(before, after));
+    else if (this.shows && screenOf(urlAfter) !== screenOf(urlBefore)) {
+      // 別の画面に移った。前の画面との行の差し引きをそのまま返すと、離れた画面の内容（- の行）と、前に見せた画面の内容（+ の行）をもう一度渡すことになる
+      const known = this.seen.get(this.seenKey());
+      const title = await this.page.title().catch(() => "");
+      if (known === undefined) lines.push(`changes（別の画面「${title}」に移った。前の画面に無かった行だけ）:`, arrivalDiff(before, after));
+      else {
+        const d = lineDiff(known, after);
+        if (d === NO_CHANGE) lines.push(`changes: 前に見た画面「${title}」に戻った（前に見たときから変化なし。全体が要るときは snapshot）`);
+        else lines.push(`changes（前に見た画面「${title}」に戻った。前に見たときからの変化だけ。全体が要るときは snapshot）:`, d);
+      }
+    } else lines.push(`changes:`, lineDiff(before, after));
+    this.remember(after);
     const live = await liveSince(this.page, this.lastActAt);
     if (live.length)
       lines.push(`表示されたお知らせ（数秒で消えることがある。期待結果ならすぐ check する）: ${live.map((m) => `「${truncate(m, 80)}」`).join(" ")}`);
@@ -1365,10 +1464,10 @@ export class BrowserSession {
       const re = new RegExp(escapeRe(v));
       const reCode = `/${escapeRe(v).replace(/\//g, "\\/")}/`;
       if (input.kind === "url_contains") {
-        code = `await ${ex(pv)}.toHaveURL(${reCode});`;
+        code = this.tryCode = `await ${ex(pv)}.toHaveURL(${reCode});`;
         await exr(this.page).toHaveURL(re, opts).catch(async (e) => fail(e, `actual url: ${this.urlPath()}`));
       } else {
-        code = `await ${ex(pv)}.toHaveTitle(${reCode});`;
+        code = this.tryCode = `await ${ex(pv)}.toHaveTitle(${reCode});`;
         await exr(this.page).toHaveTitle(re, opts).catch(async (e) => fail(e, `actual title: ${await this.page.title()}`));
       }
     } else if (input.kind === "dialog_message") {
@@ -1444,27 +1543,27 @@ export class BrowserSession {
       };
       switch (kind) {
         case "visible":
-          code = `await expect(${L}).toBeVisible();`;
+          code = this.tryCode = `await expect(${L}).toBeVisible();`;
           await expect(loc).toBeVisible(opts).catch(failOrSeen);
           break;
         case "hidden":
-          code = `await expect(${L}).toBeHidden();`;
+          code = this.tryCode = `await expect(${L}).toBeHidden();`;
           await expect(loc).toBeHidden(opts).catch(async (e) => fail(e, await actual()));
           break;
         case "contains_text":
-          code = `await ${ex(L)}.toContainText(${vCode});`;
+          code = this.tryCode = `await ${ex(L)}.toContainText(${vCode});`;
           await exr(loc).toContainText(v, opts).catch(failOrSeen);
           break;
         case "has_text":
-          code = `await ${ex(L)}.toHaveText(${vCode});`;
+          code = this.tryCode = `await ${ex(L)}.toHaveText(${vCode});`;
           await exr(loc).toHaveText(v, opts).catch(failOrSeen);
           break;
         case "has_value":
-          code = `await ${ex(L)}.toHaveValue(${valueCode(v)});`;
+          code = this.tryCode = `await ${ex(L)}.toHaveValue(${valueCode(v)});`;
           await exr(loc).toHaveValue(await this.secretInput(v), opts).catch(async (e) => fail(e, await actual()));
           break;
         case "count":
-          code = `await expect(${L}).toHaveCount(${Number(v)});`;
+          code = this.tryCode = `await expect(${L}).toHaveCount(${Number(v)});`;
           await expect(loc).toHaveCount(Number(v), opts).catch(async (e) => fail(e, await actual()));
           break;
       }
@@ -1935,9 +2034,42 @@ export class BrowserSession {
       };
     if (!seed.user && current?.user && seedIsUser(seed, current.user) === true) seed.user = current.user;
     saveSeed(seed);
+    // 生成テストは、この seed の関数（tests/seeds/index.ts）を新しいブラウザで毎回実行する。その関数を Playwright で 2 回続けて実行して確かめる。
+    // 1 回目: いまのブラウザの状態（ログイン済み・前の操作で変わったデータ）に頼っていないか、記録した操作だけで待ちが足りているか
+    // （探索の道具は操作のたびに読み込み・通信の終わりを待つが、テストのコードは記録した待ちしか無い）。
+    // 2 回目: 実行のたびにデータが変わる seed（件数の確認・同じものを 2 度作る）。
+    // 同じ利用者を同時に 1 つの処理だけが使う設定では確かめない（このセッションがログイン中。同時ログインを断るアプリでもある）
+    const exclusive = seedIsExclusive(seed);
+    const check = this.opts.verifySeed && !exclusive ? await this.opts.verifySeed(seed.name) : undefined;
+    if (check && !check.ok) {
+      // 確かめている間にほかの処理が同じ名前で保存し直していなければ、元に戻す
+      const now = getSeed(seed.name);
+      if (now?.createdAt === seed.createdAt && now.createdBy === seed.createdBy) {
+        if (current) saveSeed(current);
+        else deleteSeed(seed.name);
+      }
+      const second = /^2 回目/.test(check.reason ?? "");
+      return {
+        ok: false,
+        text:
+          `save-seed できません: seed の関数（tests/seeds/index.ts）をテストと同じく Playwright で実行すると、前提を満たせませんでした（${check.reason}）。` +
+          `seed は${current ? "前のものに戻しました" : "保存していません"}。記録した操作はそのまま残っています。\n` +
+          (second
+            ? `1 回目の実行は通り、2 回目で落ちました。実行のたびにアプリのデータが変わる操作です。件数・合計のように実行のたびに変わる値を前提の確認にしていれば、` +
+              `undo で外し、要素があることの確認（visible など）に変えてから save-seed し直してください。同じものを 2 度は作れない操作なら seed にせず、` +
+              `このまま手順を続けてください（前提の操作はこのシナリオの記録に残ります）。\n`
+            : `考えられる原因は 2 つです。\n` +
+              `- 待ちが足りない: 探索では操作のたびに画面の読み込み・通信の終わりを待ちますが、テストのコードは待ちません。落ちた行の手前の操作の後に、` +
+              `処理が終わったと分かる要素（次の画面の見出し・「送信しました」の表示など）を check visible で確かめる記録を入れてください` +
+              `（undo で落ちた行の手前まで外し、check を足してから、続きの操作をやり直す）。\n` +
+              `- いまのブラウザの状態に頼っている（すでにログインしていた・前に操作したデータが残っていた）: undo で直してください。\n` +
+              `直してから save-seed し直してください。直せなければ seed にせず、このまま手順を続けてください（前提の操作はこのシナリオの記録に残ります）。\n`) +
+          `確かめるための実行で、アプリのデータが変わっていることがあります。続ける前に画面を読み直してください。`,
+      };
+    }
     this.loginSeed = seed.name;
     // 手でログインして作った seed: 以後この利用者を使っている扱いにする（すでにログイン済みなので待たない。取れなくてもそのまま）
-    if (seedIsExclusive(seed)) await acquireLogin(loginKey(seed), this, this.opts.scenarioId, 0);
+    if (exclusive) await acquireLogin(loginKey(seed), this, this.opts.scenarioId, 0);
     // 前提の操作は seed に移し、このシナリオも seed から始める扱いにする（生成テストは seeds['<name>'](page) + 開始画面への goto）
     const diff = recordSteps(own, this.titles, `${this.opts.scenarioId}@${path.basename(this.opts.runDir)}`, this.opts.runDir);
     emitMapUpdate(this.opts.events, diff, { actor: this.opts.scenarioId, scenarioId: this.opts.scenarioId, by: "explore" });
@@ -1958,6 +2090,11 @@ export class BrowserSession {
       ok: true,
       text:
         `seed '${seed.name}' を保存しました（${seed.steps.length} 操作。満たす前提: ${seed.covers.join("、")}）。後続のシナリオは use-seed ${seed.name} で始められます。\n` +
+        (check
+          ? `seed の関数をテストと同じく Playwright で 2 回続けて実行し、前提を満たせることを確かめました（確かめるための実行で、アプリのデータが変わっていることがあります）。\n`
+          : this.opts.verifySeed && exclusive
+            ? `同じ利用者を同時に 1 つの処理だけが使う設定なので、seed の関数を実行しての確認はしていません。\n`
+            : "") +
         (endPage ? `seed は別ウィンドウ（${endPage}）で終わります。以降はこのウィンドウが最初のページ（page）です（テストも page として受け取ります）。\n` : "") +
         `このシナリオの前提の操作も seed に移しました（テストは seed の状態から ${reopen ? `${start} を開いて` : `そのまま（${start}）`}始まります）。このまま手順を続けてください。`,
     };
@@ -2657,6 +2794,31 @@ export function composeCode(p: CodeParts): string {
   return [...pre, p.action, ...post, ...(p.after ? [p.after] : [])].join("\n");
 }
 
+/** 同じ手順・期待結果で続けて失敗してよい回数。これで案内を添え、2 倍で実行を止める */
+const STALL_LIMIT = Math.max(1, Number(process.env.TRAILCACHE_STALL_LIMIT ?? 3));
+
+/** 失敗を数える単位: check（expected 付き）は期待結果ごと、それ以外の act / check は手順ごと。前提（手順 0）は数えない */
+function stallKeyOf(name: string, rawInput: unknown): string | undefined {
+  if (name !== "act" && name !== "check") return undefined;
+  const input = (rawInput ?? {}) as Record<string, unknown>;
+  const expected = Number(input.expected);
+  if (name === "check" && Number.isInteger(expected) && expected >= 1) return `期待結果${expected}`;
+  const step = Number(input.step);
+  return Number.isInteger(step) && step >= 1 ? `手順${step}` : undefined;
+}
+
+/** 失敗が続いたときの案内。仕事は「通すこと」ではなく「確かめること」 */
+const STALL_GUIDE = (key: string) => {
+  const n = key.replace(/\D/g, "");
+  const flag = key.startsWith("期待結果") ? `--expected-result "${n}:mismatch:仕様は「…」、画面は「…」"` : `--step-result "${n}:mismatch:仕様は「…」、画面は「…」"`;
+  return (
+    `同じことを言い換えて試し続けないでください。仕様かアプリのどちらかが違っている可能性があります（仕様が正しいとは限りません）。画面を 1 回確かめて、次のどれかに決めます:\n` +
+    `- 画面は仕様と違う動き・表示をしている → 食い違い。アプリに合わせた検証に変えず、続けられる手順は先へ進め、最後に finish … mismatch ${flag}\n` +
+    `- 機能・画面そのものが無い → blocked（${key.startsWith("期待結果") ? "--expected-result" : "--step-result"} "${n}:blocked:理由"）\n` +
+    `- 指定の誤り（別の要素を見ていた）と分かった → 正しい対象で 1 回だけやり直す`
+  );
+};
+
 function fail(e: unknown, actual: string): never {
   // 原因の行（strict mode violation: 2 件に一致 など）も残す
   const msg = pwErrorText(String((e as Error)?.message ?? e));
@@ -3033,9 +3195,13 @@ function escapeRe(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** アクセシビリティツリーの行単位差分（順序を保った多重集合差分） */
-export function lineDiff(before: string, after: string, maxLines = 30): string {
-  // 比較はインデントを無視して行い、出力は元のインデントを残す（親子関係＝within の手掛かりを保つ）
+const NO_CHANGE = "(画面に変化なし)";
+
+/** 画面の区別に使う URL（検索条件などのクエリは同じ画面の中の変化として扱う。ハッシュは画面の区別に使うアプリがあるので残す） */
+const screenOf = (url: string) => url.replace(/\?[^#]*/g, "");
+
+/** 行の差し引き（順序を保った多重集合差分）。比較はインデントを無視して行い、出力は元のインデントを残す（親子関係＝within の手掛かりを保つ） */
+function diffLines(before: string, after: string): { a: string[]; b: string[]; added: string[]; removed: string[] } {
   const norm = (s: string) => s.split("\n").filter((l) => l.trim());
   const a = norm(before);
   const b = norm(after);
@@ -3050,16 +3216,31 @@ export function lineDiff(before: string, after: string, maxLines = 30): string {
     }
     return out;
   };
-  const added = minus(b, a);
-  const removed = minus(a, b);
+  return { a, b, added: minus(b, a), removed: minus(a, b) };
+}
+
+const fmtDiff = (arr: string[], sign: string, maxLines: number) =>
+  arr.slice(0, maxLines).map((l) => `${sign} ${l}`).concat(arr.length > maxLines ? [`${sign} …ほか ${arr.length - maxLines} 行`] : []);
+
+/** アクセシビリティツリーの行単位差分（順序を保った多重集合差分） */
+export function lineDiff(before: string, after: string, maxLines = 30): string {
+  const { a, b, added, removed } = diffLines(before, after);
   if (added.length === 0 && removed.length === 0) {
     // 同じ行の並び替え（ドラッグ＆ドロップなど）は多重集合の差分には出ないので、順序の違いだけ知らせる
     if (a.map((l) => l.trim()).join("\n") !== b.map((l) => l.trim()).join("\n")) return "(要素の並び順が変わった。内容は snapshot で確認できる)";
-    return "(画面に変化なし)";
+    return NO_CHANGE;
   }
-  const fmt = (arr: string[], sign: string) =>
-    arr.slice(0, maxLines).map((l) => `${sign} ${l}`).concat(arr.length > maxLines ? [`${sign} …ほか ${arr.length - maxLines} 行`] : []);
-  return [...fmt(added, "+"), ...fmt(removed, "-")].join("\n");
+  return [...fmtDiff(added, "+", maxLines), ...fmtDiff(removed, "-", maxLines)].join("\n");
+}
+
+/**
+ * 別の画面に初めて移ったときの差分: 前の画面に無かった行だけを返す。前の画面から消えた行は、離れた画面の内容なので件数だけにする。
+ * 増えた行が無いとき（移った先が前の画面の一部だけ）は、消えた行が手掛かりになるので通常の差分を返す
+ */
+export function arrivalDiff(before: string, after: string, maxLines = 30): string {
+  const { added, removed } = diffLines(before, after);
+  if (!added.length) return lineDiff(before, after, maxLines);
+  return [...fmtDiff(added, "+", maxLines), ...(removed.length ? [`（前の画面から消えた ${removed.length} 行は省略）`] : [])].join("\n");
 }
 
 /**

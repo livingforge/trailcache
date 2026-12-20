@@ -6,6 +6,7 @@ const label: Record<string, string> = {
   feasible_with_assumptions: "⚠️ 前提付きで実現可能",
   blocked: "❌ 実現不可",
   ambiguous: "❓ 判断不能",
+  mismatch: "🔀 仕様と食い違い",
 };
 
 /** 人間レビュー用の Markdown（探索 → 生成の間のレビューゲートで読む） */
@@ -21,7 +22,7 @@ export function renderMarkdown(runId: string, reports: ExplorationReport[], unex
       `| ${r.scenario.id} | ${r.scenario.title} | ${label[r.feasibility]} | ${modeOf(r)} | ${r.stats.turns} | ${r.stats.inputTokens.toLocaleString()} / ${r.stats.outputTokens.toLocaleString()} | ${r.stats.failedAttempts} |`,
     );
   }
-  if (kept.length) out.push("", `既存のテストをそのまま使う（仕分けで通過・fixme。探索なし）: ${kept.join(", ")}`);
+  if (kept.length) out.push("", `既存のテストをそのまま使う（仕分けで通過・fixme・mismatch。探索なし）: ${kept.join(", ")}`);
   if (unexplored.length) out.push("", `未探索（LLM / サブエージェントでの探索が必要）: ${unexplored.join(", ")}`);
   out.push("", `レビュー: ダッシュボードの各シナリオで「承認 / 再探索 / 除外」と確認事項への回答を記録できます（\`${CLI} review <RUN>\` で一覧）。`);
   for (const r of reports) {

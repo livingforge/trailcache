@@ -1,5 +1,5 @@
 import { undeclaredUses, type BrowserSession } from "./browser-tools.ts";
-import type { ExplorationReport, ExploreMode, FinishInput, RecordedStep, Scenario } from "./schema.ts";
+import type { ExplorationReport, ExploreMode, FinishInput, Mismatch, RecordedStep, Scenario } from "./schema.ts";
 
 /**
  * finish の手順ごと・期待結果ごとの結果を、記録から埋める（LLM に全手順分を書かせない）。
@@ -27,6 +27,43 @@ export function completeFinish(scenario: Scenario, steps: RecordedStep[], f: Fin
   const extraSteps = f.step_results.filter((r) => r.step < 1 || r.step > scenario.steps.length);
   const extraExpected = f.expected_results.filter((r) => r.index < 1 || r.index > scenario.expected.length);
   return { finish: { ...f, step_results: [...step_results, ...extraSteps], expected_results: [...expected_results, ...extraExpected] }, unverified };
+}
+
+const FEASIBLE = (f: FinishInput) => f.feasibility === "feasible" || f.feasibility === "feasible_with_assumptions";
+
+/**
+ * 食い違い（mismatch）の報告が、判定・証拠とそろっているか。そろっていなければ、直し方を返す（finish を受け付けない）。
+ *   - mismatch とした手順・期待結果には、仕様と画面の違いの説明が要る
+ *   - 期待結果の mismatch には、仕様どおりの check が失敗した記録が要る（探索担当の申告だけにしない。その検証がテストに残る）
+ *   - mismatch の手順・期待結果があるのに「実現可能」とは言えない。逆に、判定が mismatch なら 1 つは要る
+ */
+export function mismatchFinishError(session: Pick<BrowserSession, "failedChecks">, f: FinishInput): string | undefined {
+  const steps = f.step_results.filter((r) => r.status === "mismatch");
+  const expected = f.expected_results.filter((r) => r.status === "mismatch");
+  if (f.feasibility === "mismatch" && !steps.length && !expected.length)
+    return (
+      `mismatch ですが、どこが食い違うかが書かれていません。食い違う手順・期待結果を明示してください: ` +
+      `--expected-result "K:mismatch:仕様は「…」、画面は「…」" / --step-result "N:mismatch:仕様は「…」、画面は「…」"`
+    );
+  if ((steps.length || expected.length) && FEASIBLE(f))
+    return `mismatch とした手順・期待結果があります。feasibility は mismatch にしてください（アプリに合わせた検証で feasible にしない）`;
+  const blank = [...steps.map((r) => `手順${r.step}`), ...expected.map((r) => `期待結果${r.index}`)].filter((_, i) => ![...steps, ...expected][i].note.trim());
+  if (blank.length) return `${blank.join("、")} の mismatch に説明がありません。「仕様は「…」、画面は「…」」の形で書いてください`;
+  const noProof = expected.filter((r) => !session.failedChecks.has(r.index)).map((r) => r.index);
+  if (noProof.length)
+    return (
+      `期待結果${noProof.join("、")} を mismatch とするには、仕様の文言どおりの検証が失敗した記録が要ります。` +
+      `check … --expected ${noProof[0]} を仕様どおりの値で 1 回実行してください（失敗したその検証が、テストにそのまま残ります）`
+    );
+  return undefined;
+}
+
+/** finish で mismatch とした手順・期待結果 → 食い違いの一覧（期待結果には、失敗した仕様どおりの検証を添える） */
+function mismatchesOf(session: Pick<BrowserSession, "failedChecks">, f: FinishInput): Mismatch[] {
+  return [
+    ...f.step_results.filter((r) => r.status === "mismatch").map((r): Mismatch => ({ target: "step", index: r.step, note: r.note })),
+    ...f.expected_results.filter((r) => r.status === "mismatch").map((r): Mismatch => ({ target: "expected", index: r.index, note: r.note, ...session.failedChecks.get(r.index) })),
+  ];
 }
 
 /** finish の入力 + 記録済みステップ → 中間表現。API 直結・CLI（サブエージェント）・リプレイで共用 */
@@ -58,6 +95,12 @@ export function buildReport(o: {
       ...f.open_questions,
       `記録したコードが宣言の無い変数（${undeclared.map((u) => u.name).join(", ")}）を使っている。そのページを開く操作が記録に無いので、テストはそのままでは動かない（探索し直すか、開く操作をテストに足す）`,
     ];
+  const mismatches = mismatchesOf(session, f);
+  // 食い違いは、仕様の誤りかアプリの不具合かを人が決める。レビューの確認事項として出す
+  for (const m of mismatches) {
+    const what = m.target === "step" ? `手順${m.index}「${scenario.steps[m.index - 1] ?? ""}」` : `期待結果${m.index}「${scenario.expected[m.index - 1] ?? ""}」`;
+    f.open_questions = [...f.open_questions, `仕様との食い違い: ${what} — ${m.note}。仕様の誤りか、アプリの不具合か`];
+  }
   return {
     scenario,
     feasibility: f.feasibility,
@@ -66,6 +109,7 @@ export function buildReport(o: {
     expectedResults: f.expected_results,
     assumptions: f.assumptions,
     openQuestions: f.open_questions,
+    ...(mismatches.length ? { mismatches } : {}),
     ...(session.seed ? { seed: session.seed } : {}),
     mode: o.mode,
     ...(session.handedOff && o.mode !== "replay" ? { replayed } : {}),

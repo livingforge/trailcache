@@ -6,10 +6,11 @@ import { withCleanApp, type ResetResult } from "./app-reset.ts";
 import { BrowserSession, browserToolDefs, executeLogged, toInputSchema, undeclaredText, undeclaredUses, type ToolOutcome } from "./browser-tools.ts";
 import { explorerBriefing } from "./briefing.ts";
 import { config } from "./config.ts";
+import { verifySeedFunction } from "./generator.ts";
 import { loadDraft, saveDraft, trailOf } from "./draft-trail.ts";
 import type { EventLog } from "./events.ts";
 import { addUsage, client, common, type Usage } from "./llm.ts";
-import { buildReport } from "./build-report.ts";
+import { buildReport, mismatchFinishError } from "./build-report.ts";
 import { persistExploration } from "./persist.ts";
 import { EXPLORER_RULES, HANDOFF_GUIDE } from "./prompts.ts";
 import { parseReset, type Plan } from "./plan.ts";
@@ -23,7 +24,7 @@ type ToolResult = Anthropic.Beta.Messages.BetaToolResultBlockParam;
 
 const SYSTEM = EXPLORER_RULES;
 
-const stepStatus = { type: "string", enum: ["ok", "blocked", "ambiguous", "not_checked"] } as const;
+const stepStatus = { type: "string", enum: ["ok", "blocked", "ambiguous", "not_checked", "mismatch"] } as const;
 
 const finishTool: Anthropic.Beta.Messages.BetaTool = {
   name: "finish",
@@ -33,7 +34,7 @@ const finishTool: Anthropic.Beta.Messages.BetaTool = {
     type: "object",
     additionalProperties: false,
     properties: {
-      feasibility: { type: "string", enum: ["feasible", "feasible_with_assumptions", "blocked", "ambiguous"] },
+      feasibility: { type: "string", enum: ["feasible", "feasible_with_assumptions", "blocked", "ambiguous", "mismatch"] },
       summary: { type: "string", description: "結果の要約（1〜2文）" },
       step_results: {
         type: "array",
@@ -93,7 +94,14 @@ async function explore(opts: ExploreOptions, reset: Plan["reset"], first: ResetR
   const started = Date.now();
   const usage: Usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
   const newSession = async () => {
-    const s = new BrowserSession(opts.browser, { runDir: opts.runDir, scenarioId: sid, events, baseURL: config.baseURL });
+    const s = new BrowserSession(opts.browser, {
+      runDir: opts.runDir,
+      scenarioId: sid,
+      events,
+      baseURL: config.baseURL,
+      // save-seed した seed は、seed の関数を Playwright で 2 回続けて実行して確かめる
+      verifySeed: (name) => verifySeedFunction(name),
+    });
     await s.start();
     return s;
   };
@@ -169,6 +177,7 @@ async function explore(opts: ExploreOptions, reset: Plan["reset"], first: ResetR
   let nudged = false;
   /** 宣言の無い変数を使った記録のまま finish しようとしたのを、1 回だけ差し戻したか */
   let sentBack = false;
+  let mismatchSentBack = false;
 
   try {
     while (!finish) {
@@ -228,14 +237,22 @@ async function explore(opts: ExploreOptions, reset: Plan["reset"], first: ResetR
             results.push({ type: "tool_result", tool_use_id: tu.id, content: `finish を受け付けませんでした: ${undeclaredText(undeclared)}`, is_error: true });
             continue;
           }
+          // 食い違い（mismatch）の報告が判定・証拠とそろっていなければ、1 回だけ直させる
+          const mismatchError = mismatchFinishError(session, tu.input as FinishInput);
+          if (mismatchError && !mismatchSentBack) {
+            mismatchSentBack = true;
+            results.push({ type: "tool_result", tool_use_id: tu.id, content: `finish を受け付けませんでした: ${mismatchError}`, is_error: true });
+            continue;
+          }
           finish = tu.input as FinishInput;
           results.push({ type: "tool_result", tool_use_id: tu.id, content: "ok" });
           continue;
         }
-        const out =
-          tu.name === "steps" || tu.name === "edit"
-            ? await trailTool(tu.name, tu.input)
-            : await executeLogged(session, events, sid, tu.name, tu.input as Record<string, unknown>);
+        // 結果は LLM にそのまま渡る。見せた画面として覚え、次にその画面へ戻ったときは変化だけを返す
+        session.presenting = true;
+        const out = await (tu.name === "steps" || tu.name === "edit" ? trailTool(tu.name, tu.input) : executeLogged(session, events, sid, tu.name, tu.input as Record<string, unknown>)).finally(() => {
+          session.presenting = false;
+        });
         saveDraft(session, scenario, source);
         results.push({ type: "tool_result", tool_use_id: tu.id, content: out.text, ...(out.ok ? {} : { is_error: true }) });
       }

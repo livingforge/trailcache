@@ -26,14 +26,30 @@ export function withoutDismissals(report: ExplorationReport): ExplorationReport 
 }
 
 /**
+ * 食い違い（mismatch）のシナリオを、どの形のテストにするか。
+ *   fail  … 仕様どおりの検証（失敗する）を残し、test.fail にする。アプリが仕様どおりになるとテストが「予想外に通った」と失敗して気づける
+ *   fixme … 残せる検証が無い（手順が仕様どおりに実行できない、など）。blocked と同じく test.fixme にする
+ */
+export function mismatchMode(report: ExplorationReport): "fail" | "fixme" | undefined {
+  if (report.feasibility !== "mismatch") return undefined;
+  return report.mismatches?.some((m) => m.code) ? "fail" : "fixme";
+}
+
+/** 仕様どおりの検証を、失敗してもテストを止めない形にする（後の手順と、ほかの食い違いも確かめる） */
+const soft = (code: string) => code.replace(/(?<![\w$.])expect\(/g, "expect.soft(");
+
+/**
  * 探索レポート → 決定的なドラフト（LLMなし）。
  * 検証済みの code を実行順に並べ、手順ごとに test.step でまとめる。これ単体でも大抵そのまま通るので、
  * 通ればそのままテストにする（CLI の auto-gen）。落ちたものだけ生成担当（LLM）が直す。
  */
-export function draftTest(report: ExplorationReport, opts: { pom?: PomModel; reset?: Plan["reset"] } = {}): string {
+export function draftTest(report: ExplorationReport, opts: { pom?: PomModel; reset?: Plan["reset"]; /** 食い違いの検証を除いた、通るはずのテストにする（確認用） */ control?: boolean } = {}): string {
   report = withoutDismissals(report);
   const s = report.scenario;
-  const blocked = report.feasibility === "blocked";
+  const mismatch = opts.control ? undefined : mismatchMode(report);
+  // 実行しないテスト（test.fixme）にするもの: 実現不可と、残せる検証の無い食い違い
+  const blocked = report.feasibility === "blocked" || mismatch === "fixme";
+  const failing = mismatch === "fail" ? (report.mismatches ?? []).filter((m) => m.code) : [];
   // Page Object: 検証済みロケーターを tests/pages のメンバーに置き換える（置き換えられないものはそのまま）
   const used = new Map<string, PageClass>();
   // 手順の途中で page を付け替える seed（別ウィンドウで終わる seed での利用者の切り替え）があると、先に作った Page Object が
@@ -53,6 +69,12 @@ export function draftTest(report: ExplorationReport, opts: { pom?: PomModel; res
   if (codes.some((c) => USES_OTP.test(c))) out.push(`import { otp } from ${q(seedsImportPath())};`);
   out.push(``);
   out.push(`// 探索結果: ${report.feasibility} — ${report.summary}`);
+  for (const m of report.mismatches ?? []) out.push(`// 仕様との食い違い: ${m.target === "step" ? "手順" : "期待結果"}${m.index} — ${m.note.replace(/\s+/g, " ")}`);
+  if (mismatch === "fail")
+    out.push(
+      `// このテストは仕様どおりの検証を残してあり、今のアプリでは失敗する（test.fail）。アプリが仕様どおりになると「予想外に通った」と失敗する。`,
+      `// 仕様のほうが誤りなら、仕様を直して作り直す。`,
+    );
   for (const a of report.assumptions) out.push(`// 前提(仮定): ${a}`);
   const seed = report.seed ? getSeed(report.seed) : undefined;
   if (report.seed) out.push(`// 前提: seed "${report.seed}"（tests/seeds/index.ts。テストごとにログインし直す）${seed ? ` — ${seed.covers.join("、")}` : ""}`);
@@ -75,13 +97,20 @@ export function draftTest(report: ExplorationReport, opts: { pom?: PomModel; res
     );
   // 別の利用者のブラウザ（tab --user）を開く記録があれば、browser を受け取る
   const fixtures = codes.some((c) => c.includes("browser.newContext(")) ? "{ page, browser }" : "{ page }";
-  out.push(`test${blocked ? ".fixme" : ""}(${q(`${s.id}: ${s.title}`)}, async (${fixtures}) => {`);
+  out.push(`test${blocked ? ".fixme" : mismatch === "fail" ? ".fail" : ""}(${q(`${s.id}: ${s.title}`)}, async (${fixtures}) => {`);
   // seed の呼び出しを先に（別ウィンドウで終わる seed は page を付け替えるので、Page Object はその後で作る）
   if (report.seed) out.push(`  // 前提${seed ? `（${seed.covers.join("、")}）` : ""}`, `  ${seedCallCode(report.seed)}`);
   for (const c of pageClasses) out.push(`  const ${c.varName} = new ${c.className}(page);`);
   // 手順ごとにまとめる（同じ手順番号が続く間が 1 つのまとまり）
   const groups: { specStep: number; lines: string[]; declared: string[] }[] = [];
   let expectedLabel = 0;
+  /** 仕様どおりの検証（失敗する）を、試した位置に置く */
+  const mismatchLines = (m: (typeof failing)[number]) => [
+    `// 期待結果${m.index}（仕様との食い違い）: ${s.expected[m.index - 1] ?? ""}`,
+    ...(m.actual ? [`// 探索時の画面: ${m.actual.split("\n").filter((l) => /^actual/.test(l.trim()))[0]?.trim() ?? m.note.replace(/\s+/g, " ")}`] : []),
+    ...soft(m.code!).split("\n"),
+  ];
+  const placed = new Set<(typeof failing)[number]>();
   for (const [i, st] of report.steps.entries()) {
     let g = groups.at(-1);
     if (!g || g.specStep !== st.specStep) {
@@ -96,6 +125,17 @@ export function draftTest(report: ExplorationReport, opts: { pom?: PomModel; res
       const decl = l.trim().match(/^(?:const|let|var)\s+([A-Za-z_$][\w$]*)/)?.[1];
       if (decl) g.declared.push(decl);
     }
+    for (const m of failing.filter((m) => m.afterSeq === st.seq)) {
+      g.lines.push(...mismatchLines(m));
+      placed.add(m);
+      expectedLabel = 0;
+    }
+  }
+  // 試した位置の操作が記録に残っていない（undo・edit で外れた）検証は、最後にまとめて置く
+  const unplaced = failing.filter((m) => !placed.has(m));
+  if (unplaced.length) {
+    if (!groups.length) groups.push({ specStep: 0, lines: [], declared: [] });
+    for (const m of unplaced) groups.at(-1)!.lines.push(...mismatchLines(m));
   }
   for (const [gi, g] of groups.entries()) {
     const title = g.specStep === 0 ? "前提" : `手順${g.specStep}: ${s.steps[g.specStep - 1] ?? ""}`;
@@ -107,7 +147,7 @@ export function draftTest(report: ExplorationReport, opts: { pom?: PomModel; res
   }
   for (const r of report.stepResults.filter((r) => r.status !== "ok"))
     out.push(`  // TODO(${r.status}) 手順${r.specStep}: ${r.note}`);
-  for (const r of report.expectedResults.filter((r) => r.status !== "ok"))
+  for (const r of report.expectedResults.filter((r) => r.status !== "ok" && !failing.some((m) => m.index === r.index)))
     out.push(`  // TODO(${r.status}) 期待結果${r.index}: ${r.note}`);
   out.push(`});`, ``);
   return out.join("\n");
@@ -125,6 +165,7 @@ export function reportForLLM(report: ExplorationReport) {
     stepResults: report.stepResults,
     expectedResults: report.expectedResults,
     assumptions: report.assumptions,
+    ...(report.mismatches?.length ? { mismatches: report.mismatches.map((m) => ({ target: m.target, index: m.index, note: m.note, code: m.code })) } : {}),
     verifiedSteps: report.steps.map((s) => ({
       specStep: s.specStep,
       expectedIndex: s.expectedIndex,
@@ -152,7 +193,8 @@ async function llmGenerate(prompt: string): Promise<{ code: string; notes: strin
 export interface GenerateResult {
   scenarioId: string;
   file: string;
-  status: "passed" | "failed" | "fixme";
+  /** mismatch: 仕様との食い違いを test.fail として残した（仕様どおりの検証が失敗することを確かめた） */
+  status: "passed" | "failed" | "fixme" | "mismatch";
   attempts: number;
 }
 
@@ -172,17 +214,32 @@ export async function generateTest(opts: {
   const draft = draftTest(report, { pom: opts.pom, reset: parseReset(opts.context ?? "") });
   events.emit("gen_start", { file: rel(file) }, sid);
 
-  // blocked は探索で実行不能と判明しているので LLM を使わず fixme で残す
-  if (report.feasibility === "blocked" || !opts.useLLM) {
+  // blocked は探索で実行不能と判明しているので LLM を使わず fixme で残す。
+  // 食い違い（mismatch）も LLM に直させない（仕様どおりの検証を残すのが目的で、通るように書き換えさせない）
+  const mismatch = mismatchMode(report);
+  const fixme = report.feasibility === "blocked" || mismatch === "fixme";
+  if (fixme || mismatch || !opts.useLLM) {
     fs.writeFileSync(file, scrubCode(draft));
-    if (report.feasibility === "blocked") {
+    if (fixme) {
       recordTest(report.scenario, "fixme");
       events.emit("gen_end", { file: rel(file), status: "fixme", attempts: 0 }, sid);
       return { scenarioId: sid, file, status: "fixme", attempts: 0 };
     }
+    // test.fail は、どこで落ちても「予想どおりの失敗」になる。先に、食い違いの検証を除いたテストが通ることを確かめる
+    if (mismatch) {
+      fs.writeFileSync(file, scrubCode(draftTest(report, { pom: opts.pom, reset: parseReset(opts.context ?? ""), control: true })));
+      const control = await runPlaywright(file, sid);
+      fs.writeFileSync(file, scrubCode(draft));
+      if (!control.passed) {
+        events.emit("gen_attempt", { attempt: 1, passed: false, output: control.output.slice(-3000), source: "draft" }, sid);
+        events.emit("gen_end", { file: rel(file), status: "failed", attempts: 1 }, sid);
+        return { scenarioId: sid, file, status: "failed", attempts: 1 };
+      }
+    }
     const run = await runPlaywright(file, sid);
-    const status = run.passed ? "passed" : "failed";
-    if (run.passed) recordTest(report.scenario, "passed");
+    // test.fail のテストは、仕様どおりの検証が失敗すれば「通過」になる
+    const status = run.passed ? (mismatch ? "mismatch" : "passed") : "failed";
+    if (run.passed) recordTest(report.scenario, mismatch ? "mismatch" : "passed");
     events.emit("gen_attempt", { attempt: 1, passed: run.passed, output: run.output.slice(-3000), source: "draft" }, sid);
     events.emit("gen_end", { file: rel(file), status, attempts: 1 }, sid);
     return { scenarioId: sid, file, status, attempts: 1 };
@@ -234,14 +291,14 @@ const testResultsDir = (name: string) => path.resolve(".trailcache", "test-resul
 const whileTesting = <T>(label: string, fn: () => Promise<T>) => whileUsingApp({ key: label, label }, fn);
 
 /** 1ファイルだけ実行。出力先をシナリオごとに分け、error-context.md を拾う */
-export async function runPlaywright(file: string, sid: string): Promise<{ passed: boolean; output: string; errorContext?: string }> {
+export async function runPlaywright(file: string, sid: string, env: Record<string, string> = {}): Promise<{ passed: boolean; output: string; errorContext?: string }> {
   const outDir = testResultsDir(`gen-${sid}`);
   fs.rmSync(outDir, { recursive: true, force: true });
   const secrets = secretCheck([file]);
   if (secrets.missing) return { passed: false, output: secrets.missing };
   const cmd = `npx playwright test --config="${rel(ensurePlaywrightConfig())}" "${rel(file)}" --reporter=line --output="${rel(outDir)}"${secrets.used ? " --trace=off" : ""}`;
   const output = await whileTesting(`テスト ${sid}`, () => new Promise<{ code: number; text: string }>((resolve) => {
-    const p = spawn(cmd, { shell: true, windowsHide: true, env: { ...process.env, FORCE_COLOR: "0" } });
+    const p = spawn(cmd, { shell: true, windowsHide: true, env: { ...process.env, FORCE_COLOR: "0", ...env } });
     let text = "";
     p.stdout.on("data", (d) => (text += d));
     p.stderr.on("data", (d) => (text += d));
@@ -256,9 +313,79 @@ export async function runPlaywright(file: string, sid: string): Promise<{ passed
   };
 }
 
+/** seed の関数を確かめる一時的なテストの置き場所（Playwright の testDir の中。tests/seeds は testIgnore なので、その隣） */
+const seedCheckDir = () => path.join(path.dirname(config.seedTestsDir), "_seed-check");
+/** 一時的なテストが消えずに残っても、普段のテストの実行では skip される（確かめるときだけこの環境変数を付ける） */
+const SEED_CHECK_ENV = "TRAILCACHE_SEED_CHECK";
+
+/**
+ * seed の関数（tests/seeds/index.ts）を、生成テストと同じく Playwright で続けて times 回実行して確かめる（毎回新しいブラウザ）。
+ * 探索の道具での再生は、操作のたびに読み込み・通信の終わりを待つので、記録に待ちが足りない seed でも通ってしまう。
+ * テストと同じコードを動かして、その違いで落ちる seed を見つける。2 回目は、実行のたびにアプリのデータが変わる seed を見つける。
+ * 終わりに、見えているパスワード欄が無いこと（ログイン画面のままでないこと）も確かめる。
+ * env: Playwright に足す環境変数（同じ利用者を同時に使わない設定の seed は TRAILCACHE_LOGOUT=1 で、毎回ログアウトしてから次に進む）
+ */
+export async function verifySeedFunction(name: string, o: { times?: number; env?: Record<string, string> } = {}): Promise<{ ok: boolean; reason?: string }> {
+  const times = o.times ?? 2;
+  const dir = seedCheckDir();
+  fs.mkdirSync(dir, { recursive: true });
+  // 前の確認が途中で止まって残したファイル（10 分より前のもの）を片付ける
+  for (const f of fs.readdirSync(dir)) {
+    const p = path.join(dir, f);
+    if (Date.now() - fs.statSync(p).mtimeMs > 10 * 60_000) fs.rmSync(p, { force: true });
+  }
+  const file = path.join(dir, `${name}-${process.pid}-${Date.now()}.spec.ts`);
+  const imp = path.relative(dir, seedsModulePath()).replace(/\\/g, "/");
+  fs.writeFileSync(
+    file,
+    [
+      `// 自動生成（trailcache save-seed の確認）。確かめ終わると消えます。残っていたら消してかまいません。`,
+      `import { test, expect } from '@playwright/test';`,
+      `import { seeds, logoutAll } from ${q(imp.startsWith(".") ? imp : `./${imp}`)};`,
+      ``,
+      `test.skip(process.env.${SEED_CHECK_ENV} !== '1', 'trailcache が seed を確かめるときだけ実行する');`,
+      `test.describe.configure({ mode: 'serial' });`,
+      `test.afterEach(async () => {`,
+      `  await logoutAll();`,
+      `});`,
+      ``,
+      ...Array.from({ length: times }, (_, i) => [
+        `test(${q(`seed ${name}: ${i + 1} 回目`)}, async ({ page }) => {`,
+        `  const end = await seeds[${q(name)}](page);`,
+        `  // ログイン画面のまま（見えているパスワード欄がある）なら、前提を満たしていない`,
+        `  await expect(end.locator('input[type="password"]:visible')).toHaveCount(0);`,
+        `});`,
+        ``,
+      ]).flat(),
+    ].join("\n"),
+  );
+  try {
+    const r = await runPlaywright(file, `seed-${name}`, { ...o.env, [SEED_CHECK_ENV]: "1" });
+    if (r.passed) return { ok: true };
+    return { ok: false, reason: seedCheckFailure(r.output) };
+  } finally {
+    fs.rmSync(file, { force: true });
+    if (fs.existsSync(dir) && !fs.readdirSync(dir).length) fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** 一時的なテストの出力から、何回目に・どこで・なぜ落ちたか（1 行） */
+export function seedCheckFailure(output: string): string {
+  const head = output.match(/› seed [^\n]*?: (\d+) 回目[^\n]*\n([\s\S]*)/);
+  if (!head) return output.trim().split("\n").slice(-3).join(" ").slice(0, 300) || "テストを実行できませんでした";
+  const body = head[2];
+  const error = body.match(/^\s*(Error: [^\n]*|TimeoutError: [^\n]*|[A-Za-z]*Error: [^\n]*)/m)?.[1]?.trim() ?? "失敗";
+  // seed の関数の中のどの行で落ちたか（at …seeds/index.ts:33:5）
+  const at = body.match(/seeds[\\/]index\.ts:(\d+)/)?.[1];
+  const line = at ? body.match(new RegExp(`^\\s*>\\s*${at}\\s*\\|\\s*(.*)$`, "m"))?.[1]?.trim() : undefined;
+  // 一時的なテストの終わりの確認（パスワード欄が見えていない）で落ちた: seed の操作は通ったが、ログイン画面のまま
+  if (!at && body.includes(`input[type="password"]:visible`)) return `${head[1]} 回目の実行: seed の関数は最後まで動いたが、終わりの画面にパスワード欄が見えている（ログイン画面のまま。ログインできていない）`;
+  return `${head[1]} 回目の実行: ${error}${at ? `（tests/seeds/index.ts:${at}${line ? ` ${line}` : ""}）` : ""}`;
+}
+
 export interface SuiteFileResult {
-  /** passed: 全テストが通った / failed: 1件でも失敗 / fixme: すべて fixme・skip */
-  status: "passed" | "failed" | "fixme";
+  /** passed: 全テストが通った / failed: 1件でも失敗 / fixme: すべて fixme・skip / mismatch: test.fail（仕様との食い違い）が予想どおり失敗した */
+  status: "passed" | "failed" | "fixme" | "mismatch";
   /** 最初の失敗の要約（テスト名・エラーの先頭） */
   error?: string;
 }
@@ -316,6 +443,8 @@ export async function runPlaywrightSuite(
       const msg = (failed.t.results.at(-1)?.error?.message ?? "").replace(/\x1b\[[0-9;]*m/g, "").split("\n").slice(0, 4).join(" / ");
       results.set(abs, { status: "failed", error: `${failed.title}: ${msg}` });
     } else if (tests.length && tests.every(({ t }) => t.status === "skipped")) results.set(abs, { status: "fixme" });
+    // test.fail のテストが予想どおり失敗した（status は expected、実行結果は failed）: 仕様との食い違いが今もある
+    else if (tests.some(({ t }) => t.status === "expected" && t.results.at(-1)?.status === "failed")) results.set(abs, { status: "mismatch" });
     else if (tests.length) results.set(abs, { status: "passed" });
     else results.set(abs, { status: "failed", error: "テストが実行されませんでした（構文エラーなど）" });
     // error-context.md はテストごとのフォルダ（ファイル名を含む）にある

@@ -235,11 +235,11 @@ const svgIcon = (name, x, y, size, color) => `<path transform="translate(${x},${
 // 状態: [文言, 色の種類, アイコン]
 const FEAS = {
   feasible: ["実現可能", "ok", "check"], feasible_with_assumptions: ["前提付きで可能", "warn", "alert"], blocked: ["実現不可", "bad", "block"],
-  ambiguous: ["判断不能", "warn", "help"], exploring: ["探索中", "info", "play"], pending: ["待機", "", "clock"], error: ["エラー", "bad", "x"],
+  ambiguous: ["判断不能", "warn", "help"], mismatch: ["仕様と食い違い", "bad", "alert"], exploring: ["探索中", "info", "play"], pending: ["待機", "", "clock"], error: ["エラー", "bad", "x"],
 };
-const GEN = { generating: ["生成中", "info", "play"], passed: ["テスト成功", "ok", "check"], failed: ["テスト失敗", "bad", "x"], fixme: ["fixme", "warn", "alert"] };
+const GEN = { generating: ["生成中", "info", "play"], passed: ["テスト成功", "ok", "check"], failed: ["テスト失敗", "bad", "x"], fixme: ["fixme", "warn", "alert"], mismatch: ["食い違いを確認", "warn", "alert"] };
 const DECISION = { approve: ["承認済み", "ok", "check"], reexplore: ["再探索待ち", "warn", "redo"], exclude: ["除外", "", "x"] };
-const STEPST = { ok: ["OK", "ok"], blocked: ["実現不可", "bad"], ambiguous: ["判断不能", "warn"], not_checked: ["未確認", "warn"] };
+const STEPST = { ok: ["OK", "ok"], blocked: ["実現不可", "bad"], ambiguous: ["判断不能", "warn"], not_checked: ["未確認", "warn"], mismatch: ["仕様と食い違い", "bad"] };
 const KIND = { goto: "globe", act: "pointer", check: "check", snapshot: "file", probe: "search", tab: "tab", undo: "undo", think: "think", "use-seed": "seed", "save-seed": "save", "resume-replay": "ffwd" };
 const feasLabel = (k) => (FEAS[k] || [k])[0];
 const badge = ([text, cls, ic] = [], title = "") => (text ? `<span class="badge ${cls || ""}"${title ? ` title="${esc(title)}"` : ""}>${ic ? icon(ic, "sm") : ""}${esc(text)}</span>` : "");

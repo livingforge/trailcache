@@ -33,6 +33,7 @@ const VALUE_FLAGS = new Set([
   "summary",
   "users",
   "part",
+  "rules",
   "submit",
 ]);
 /** 何度でも付けられるオプション（finish の手順ごと・期待結果ごとの結果など）。値は配列になる */
@@ -297,8 +298,8 @@ const readTextFile = (file) => decodeInput(fs.readFileSync(file), `ファイル 
 /** JSON の入力（"-" なら標準入力、それ以外はファイル） */
 const readJson = (src) => JSON.parse(src === "-" || src === undefined ? readStdin() : readTextFile(src));
 
-const FEASIBILITY = ["feasible", "feasible_with_assumptions", "blocked", "ambiguous"];
-const STATUS = ["ok", "blocked", "ambiguous", "not_checked"];
+const FEASIBILITY = ["feasible", "feasible_with_assumptions", "blocked", "ambiguous", "mismatch"];
+const STATUS = ["ok", "blocked", "ambiguous", "not_checked", "mismatch"];
 
 /**
  * finish の引数 → サーバーに送る JSON。標準入力を使わない形（探索担当が入力待ちで止まらないように）:
@@ -406,7 +407,8 @@ export function buildRequest(cmd, argv, io = defaultIO(), cli = "trailcache") {
       return req(cmd, { run_id: positional[0] });
     case "begin":
       // 出力が長いと分けて返る。--part N はその続きを表示するだけ（探索はやり直さない）
-      return req("begin", { ...parseTarget(positional[0]), ...(flags["no-replay"] ? { no_replay: true } : {}), ...(flags.part ? { part: num(flags.part) } : {}) });
+      // --rules <名前,…|all>: begin に載せていないルール・コマンドの説明を表示するだけ（必要になれば、コマンドの結果にも付く）
+      return req("begin", { ...parseTarget(positional[0]), ...(flags["no-replay"] ? { no_replay: true } : {}), ...(flags.part ? { part: num(flags.part) } : {}), ...(flags.rules ? { rules: String(flags.rules) } : {}) });
     case "gen-input":
       return req(cmd, { ...parseTarget(positional[0]), ...(flags.full ? { full: true } : {}) });
     case "draft":

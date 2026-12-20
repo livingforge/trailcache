@@ -3,7 +3,7 @@ import { BrowserSession, executeLogged, type ToolOutcome } from "./browser-tools
 import type { ResetResult } from "./app-reset.ts";
 import type { EventLog } from "./events.ts";
 import { healing } from "./heal.ts";
-import { clip, describeCall, healedNote, replayInput, replayScenario, resumer, SNAPSHOT_MAX, type Exec } from "./replay.ts";
+import { clip, describeCall, healedNote, replayCall, replayScenario, resumer, SNAPSHOT_MAX, type Exec } from "./replay.ts";
 import type { ReplayCache } from "./replay-cache.ts";
 import type { Scenario, ToolCall } from "./schema.ts";
 
@@ -62,7 +62,7 @@ async function open(o: {
   const { trail, events, sid } = o;
   const calls = trail.calls.slice(0, o.upTo);
   const execOn = (s: BrowserSession): Exec =>
-    healing((name, input) => executeLogged(s, events, sid, name, replayInput(name, input)), s, { runDir: o.runDir, calls: trail.calls });
+    healing((name, input) => replayCall(s, events, sid, name, input), s, { runDir: o.runDir, calls: trail.calls });
   let session = await o.newSession();
   try {
     let exec = execOn(session);
@@ -161,6 +161,8 @@ export async function editTrail(o: {
   const { session } = r;
   if (o.prev) {
     session.failedAttempts += o.prev.failedAttempts;
+    // 仕様どおりの検証が失敗した記録（食い違いの証拠）は、記録を直した後も使う
+    for (const [k, v] of o.prev.failedChecks) if (!session.failedChecks.has(k)) session.failedChecks.set(k, v);
     for (const [url, title] of o.prev.titles) if (!session.titles.has(url)) session.titles.set(url, title);
     session.healed.unshift(...o.prev.healed);
   }
