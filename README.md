@@ -110,6 +110,8 @@ trailcache/                       ← コミットする
 | `logoutOnEnd` | `true` で、seed でログインした処理（探索・クロール・seed の確認）と生成テストの終わりに、ログアウトしてから閉じる（既定はログアウトしない）。seed ごとに seed の JSON の `logoutOnEnd` で上書き | `TRAILCACHE_LOGOUT=1` |
 | `exclusiveLogin` | `true` で、同じ利用者（ログイン ID）を同時に 1 つの処理だけが使う（既定は制限なし）。同じ ID の同時ログインを断るアプリでは `logoutOnEnd` と一緒に使う。seed ごとに `exclusive` で上書き | `TRAILCACHE_EXCLUSIVE_LOGIN=1` |
 | `resetBeforeReplay` | `false` で、探索・再生・編集の前のデータの初期化をしない（既定は、仕様の共通情報に初期化の方法があれば行う。手で用意したデータも消えるので、残したいときに指定する） | `TRAILCACHE_RESET=0` |
+| `bridge` | `true` で、仕様の不備で手順が仕様どおりに実行できないとき、探索担当がその手順を補って（同じ目的の別の操作に置き換える・仕様に無い操作を足す・仕様の操作を省く）続きの手順・期待結果も確かめる（既定は無効）。補った手順は仕様との食い違い（mismatch）として記録され、テストは仕様の対象の検証を `expect.soft` で残した `test.fail` になる。補う前に仕様どおりの操作が失敗した記録が要る。API 直結の探索（`explore`）では使わない（TypeScript の API は `bridge` オプションで使える） | `TRAILCACHE_BRIDGE=1` |
+| `bridgeLimit` | 1 シナリオで補える手順の数（既定 2） | `TRAILCACHE_BRIDGE_LIMIT` |
 
 環境変数があればそちらが優先です。そのほかの環境変数: `TRAILCACHE_EXPLORER_EFFORT`（既定 `medium`）, `TRAILCACHE_GENERATOR_EFFORT`（既定 `high`）, `TRAILCACHE_MAX_TURNS`（既定 40）, `TRAILCACHE_CONCURRENCY`（既定 2）, `TRAILCACHE_IDLE_MIN`（サーバーが自動終了するまでの分。既定 30）, `TRAILCACHE_CMD_WAIT_SEC`（時間のかかるコマンドの応答を区切る秒数。既定 90、0 で最後まで待つ）, `TRAILCACHE_CRAWL_CONCURRENCY`（既定 3）, `TRAILCACHE_TRIAGE_ACTION_TIMEOUT`（既定 5000 ミリ秒）, `TRAILCACHE_POM=0`（Page Object を使わない）, `HEADED=1`（ブラウザを表示）。
 
@@ -234,7 +236,7 @@ try {
   `llm: false` を渡すと任せずに止まり、残った仕事は `agentTasks` に出ます（`runAgent(ref, role)` で 1 つずつ動かせます）。
 - テストユーザーのパスワードにそのままの文字列を渡すと、環境変数 `TRAILCACHE_PASSWORD_<NAME>` に入れて `env:` の参照に置き換えます（ファイルに残りません。`passwords: "literal"` でそのまま使う）。
   生成テストを自分で実行するときは、同じ環境変数を設定してください。コードから渡したテストユーザーは仕様に書かれていなくても使います。
-- 設定（`baseURL`・`knowledgeDir`・`outDir`・`runsDir`・`allowedOrigins`・`loginPath`・`otp` など）は環境変数・設定ファイルの代わりにオプションで渡します。
+- 設定（`baseURL`・`knowledgeDir`・`outDir`・`runsDir`・`allowedOrigins`・`loginPath`・`otp`・`bridge` など）は環境変数・設定ファイルの代わりにオプションで渡します。
   1 プロセスで同時に作れるのは 1 つです（内部の設定と環境変数を書き換えるため）。
 
 ### CLI の主なコマンド
@@ -290,6 +292,8 @@ trailcache server start|stop|status
 | スクショが画像トークンになる | スクショは **人間向けにだけ保存**（LLM には送らない） | `shot()` |
 | 対象外サイトへ出ていく | 対象アプリと `TRAILCACHE_ALLOWED_ORIGINS` 以外のオリジンへの通信はブロック | `context.route` |
 | 新しいタブ・ウィンドウ | 開いたページを開いた順に `page1`, `page2` … と名付けて **自動で切り替え**、閉じたら開いた元に戻る。記録するコードは `waitForEvent('popup')` / `waitForEvent('close')` を含む | `endOp()`, `composeCode()` |
+| 利用者が開く新しいタブ・タブを閉じて開き直す | `tab --new` で同じブラウザに空白のタブを開き（cookie・localStorage は共有、sessionStorage は共有しない）、`goto` で画面を開く。`context().newPage()` のコードを記録する。最後に開いているページは閉じさせない（閉じると操作するページが無くなる）。「タブを閉じて開き直す」は `tab --new` → 元のタブを `tab page --close` → `goto` の順 | `newTab()`, `tab()` |
+| 時間の経過を待つ手順 | `wait <秒>`（ログインの有効期限・放置など、仕様が時間の経過を求める手順だけ）。`waitForTimeout` のコードを記録し、ドラフトはその分 `test.setTimeout` で制限時間を延ばす。1 回 90 秒まで（CLI が打ち切られない長さ）。続けた wait は記録を 1 つにまとめる | `wait()`, `draftTest()` |
 | ダイアログ（alert / confirm / prompt） | 出す操作に応答（`--dialog` / `--prompt`）を指定させ、**操作の前に `page.once('dialog', …)` を置いたコード** を記録。未指定は dismiss（Playwright の既定と同じ）で、結果に文言とやり直し方を返す。文言は `check dialog_message` で検証（コードは文言を変数に取っておく形に書き換わる） | `onDialog()`, `checkDialog()` |
 | ファイルの添付・ダウンロード | `act upload`（`--value` にプロジェクト直下からの相対パス）はファイル入力なら `setInputFiles`、ボタンならファイル選択ダイアログを待って渡すコードを記録。ダウンロードは操作中に始まったものを **自動で捕まえて保存**（`download1`, `download2` …）し、操作の前に `waitForEvent('download')` を置いたコードを記録。ファイル名・中身は `check download_name` / `download_contains` で検証（「含まれない」は `--not`） | `act()`, `endOp()`, `composeCode()` |
 | ドラッグ＆ドロップ | `act drag <つかむ要素> --to "<ドロップ先>"`。ドロップ先も一致が1件のときだけ実行し、`dragTo()` のコードを記録 | `act()` |

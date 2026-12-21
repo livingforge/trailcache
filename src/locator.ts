@@ -119,3 +119,17 @@ export function toCli(spec: LocatorSpec): string {
   if (spec.nth !== undefined) parts.push(`nth=${spec.nth}`);
   return parts.join(" ");
 }
+
+// ---- 時間の経過を待つ手順（探索の wait）の記録 ----
+
+/** 記録した wait のコード（await page.waitForTimeout(70_000); …）の待ち時間（ミリ秒）。wait の記録でなければ undefined */
+export function waitMs(code: string): number | undefined {
+  const m = code.match(/^\s*await [\w$]+\.waitForTimeout\(([\d_]+)\);/);
+  return m ? Number(m[1].replace(/_/g, "")) : undefined;
+}
+
+/** ミリ秒をコードに書く形（10 秒以上は 70_000 のように区切る） */
+export const fmtMs = (ms: number) => (ms >= 10_000 ? String(ms).replace(/\B(?=(\d{3})+$)/g, "_") : String(ms));
+
+/** wait の合計（ミリ秒）があるテストの制限時間: 待つ分 + ふつうのテストの制限時間（30 秒）+ 余裕 30 秒 */
+export const waitTimeout = (waited: number) => fmtMs(waited + 60_000);

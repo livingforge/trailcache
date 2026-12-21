@@ -169,7 +169,7 @@ export function renderScenarioFlow(report: ExplorationReport, ref: string): stri
   let curPattern: string | undefined;
   let n = 0;
   for (const st of report.steps) {
-    if (st.kind === "assert" || !isScreenUrl(st.url)) continue;
+    if (st.kind === "assert" || st.kind === "bridge" || !isScreenUrl(st.url)) continue;
     const to = urlPattern(st.url);
     if (to === curPattern) continue;
     const next = node(to);
@@ -186,6 +186,8 @@ function stepLabel(st: RecordedStep): string {
   // ブラウザの「戻る」「進む」「再読み込み」（記録の種類は goto と同じ）
   if (st.call?.name === "nav") return ({ back: "ブラウザの戻る", forward: "ブラウザの進む", reload: "再読み込み" } as Record<string, string>)[String(st.call.input?.to)] ?? "直接開く";
   if (st.kind === "goto") return "直接開く";
+  if (st.call?.name === "wait") return "時間の経過";
+  if (st.call?.name === "tab" && st.call.input?.new) return "新しいタブで開く";
   if (st.kind === "page") return "タブ切り替え";
   const target = st.call?.input?.target as Parameters<typeof labelOf>[0] | undefined;
   // call の無い古い記録はコード（複数行なら操作そのものの行）から取り出す

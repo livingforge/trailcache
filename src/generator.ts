@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { PKG_ROOT, config } from "./config.ts";
 import type { EventLog } from "./events.ts";
 import { client, common, zodHelpers } from "./llm.ts";
-import { q } from "./locator.ts";
+import { q, waitMs, waitTimeout } from "./locator.ts";
 import { GENERATOR_RULES } from "./prompts.ts";
 import { GeneratedTestSchema, type ExplorationReport } from "./schema.ts";
 import { getSeed, seedCallCode, seedsImportPath, seedsModulePath, USES_OTP } from "./seeds.ts";
@@ -98,16 +98,21 @@ export function draftTest(report: ExplorationReport, opts: { pom?: PomModel; res
   // 別の利用者のブラウザ（tab --user）を開く記録があれば、browser を受け取る
   const fixtures = codes.some((c) => c.includes("browser.newContext(")) ? "{ page, browser }" : "{ page }";
   out.push(`test${blocked ? ".fixme" : mismatch === "fail" ? ".fail" : ""}(${q(`${s.id}: ${s.title}`)}, async (${fixtures}) => {`);
+  // 時間の経過を待つ手順（wait）があれば、待つ分だけテストの制限時間を延ばす
+  const waited = codes.reduce((sum, c) => sum + (waitMs(c) ?? 0), 0);
+  if (waited && !blocked) out.push(`  test.setTimeout(${waitTimeout(waited)}); // 時間の経過を待つ手順（計 ${waited / 1000} 秒）の分だけ延ばす`);
   // seed の呼び出しを先に（別ウィンドウで終わる seed は page を付け替えるので、Page Object はその後で作る）
   if (report.seed) out.push(`  // 前提${seed ? `（${seed.covers.join("、")}）` : ""}`, `  ${seedCallCode(report.seed)}`);
   for (const c of pageClasses) out.push(`  const ${c.varName} = new ${c.className}(page);`);
   // 手順ごとにまとめる（同じ手順番号が続く間が 1 つのまとまり）
   const groups: { specStep: number; lines: string[]; declared: string[] }[] = [];
   let expectedLabel = 0;
-  /** 仕様どおりの検証（失敗する）を、試した位置に置く */
+  /** 仕様どおりの検証（失敗する）を、試した位置に置く。補った手順は、仕様の対象があるかの検証を補いの宣言の位置に置く */
   const mismatchLines = (m: (typeof failing)[number]) => [
-    `// 期待結果${m.index}（仕様との食い違い）: ${s.expected[m.index - 1] ?? ""}`,
-    ...(m.actual ? [`// 探索時の画面: ${m.actual.split("\n").filter((l) => /^actual/.test(l.trim()))[0]?.trim() ?? m.note.replace(/\s+/g, " ")}`] : []),
+    m.target === "step"
+      ? `// 手順${m.index}（仕様との食い違い）: ${s.steps[m.index - 1] ?? ""} — 仕様の対象があるかを確かめる`
+      : `// 期待結果${m.index}（仕様との食い違い）: ${s.expected[m.index - 1] ?? ""}`,
+    ...(m.actual && m.target === "expected" ? [`// 探索時の画面: ${m.actual.split("\n").filter((l) => /^actual/.test(l.trim()))[0]?.trim() ?? m.note.replace(/\s+/g, " ")}`] : []),
     ...soft(m.code!).split("\n"),
   ];
   const placed = new Set<(typeof failing)[number]>();
@@ -145,9 +150,11 @@ export function draftTest(report: ExplorationReport, opts: { pom?: PomModel; res
     if (escapes) out.push(`  // ${title}`, ...g.lines.map((l) => `  ${l}`));
     else out.push(`  await test.step(${q(title)}, async () => {`, ...g.lines.map((l) => `    ${l}`), `  });`);
   }
-  for (const r of report.stepResults.filter((r) => r.status !== "ok"))
+  // 補った手順は、補いの宣言のコメントがテストの中にある
+  const bridgedSteps = new Set((report.mismatches ?? []).filter((m) => m.target === "step" && m.bridge).map((m) => m.index));
+  for (const r of report.stepResults.filter((r) => r.status !== "ok" && !(r.status === "mismatch" && bridgedSteps.has(r.specStep))))
     out.push(`  // TODO(${r.status}) 手順${r.specStep}: ${r.note}`);
-  for (const r of report.expectedResults.filter((r) => r.status !== "ok" && !failing.some((m) => m.index === r.index)))
+  for (const r of report.expectedResults.filter((r) => r.status !== "ok" && !failing.some((m) => m.target === "expected" && m.index === r.index)))
     out.push(`  // TODO(${r.status}) 期待結果${r.index}: ${r.note}`);
   out.push(`});`, ``);
   return out.join("\n");
@@ -165,7 +172,9 @@ export function reportForLLM(report: ExplorationReport) {
     stepResults: report.stepResults,
     expectedResults: report.expectedResults,
     assumptions: report.assumptions,
-    ...(report.mismatches?.length ? { mismatches: report.mismatches.map((m) => ({ target: m.target, index: m.index, note: m.note, code: m.code })) } : {}),
+    ...(report.mismatches?.length
+      ? { mismatches: report.mismatches.map((m) => ({ target: m.target, index: m.index, note: m.note, code: m.code, ...(m.bridge ? { bridge: m.bridge } : {}) })) }
+      : {}),
     verifiedSteps: report.steps.map((s) => ({
       specStep: s.specStep,
       expectedIndex: s.expectedIndex,

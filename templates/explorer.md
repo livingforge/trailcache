@@ -7,7 +7,7 @@
    - コマンドの結果の末尾に「## ルール」が付くことがある（その場面で初めて要るルール・コマンドの説明。1 回しか出ない）。以降はそれにも従う
    - 「探索は完了しました（finish 不要）」と出たら、過去の操作の再生だけで確認済み。何もせず最終返答をする
    - 「リプレイからの引き継ぎ」が出たら、ブラウザは再生済みの続きの状態。失敗した操作の代わりを探して実行し、成功したら `resume-replay` で残りを再生する
-2. ブラウザ操作は `{{cli}} goto|nav|act|check|snapshot|probe|tab|batch|use-seed|save-seed|resume-replay|steps|edit <SID>@<RUN> ...` で行う（ボタンの分類は `classify`）。
+2. ブラウザ操作は `{{cli}} goto|nav|act|check|snapshot|probe|tab|wait|batch|use-seed|save-seed|resume-replay|steps|edit <SID>@<RUN> ...` で行う（ボタンの分類は `classify`）。
    **途中で失敗しても、begin や新しいシナリオで最初からやり直さない。** 直近の誤りは `undo`、途中の操作の誤り・抜けは `steps` で番号を見て `edit <SID>@<RUN> replace N|insert N|delete N` で、その操作だけ直す（replace / insert は変える操作を実行してから `resume-replay`）。
    begin に「前回の探索の続き」が出たら、再生済みの続きから始める。
    begin に「このシナリオの共通操作」が出たら、そのとおりに seed を使う（前提は最初に `use-seed <seed>`、手順の中のログインは `use-seed <seed> --step N`。ログイン画面を自分で操作しない）。

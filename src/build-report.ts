@@ -1,16 +1,22 @@
 import { undeclaredUses, type BrowserSession } from "./browser-tools.ts";
+import { BRIDGE_LABEL, bridgesOf } from "./bridge.ts";
 import type { ExplorationReport, ExploreMode, FinishInput, Mismatch, RecordedStep, Scenario } from "./schema.ts";
 
 /**
  * finish の手順ごと・期待結果ごとの結果を、記録から埋める（LLM に全手順分を書かせない）。
  *   手順 N    … 書かれていればそのまま。無ければ、手順 N の操作・検証が 1 つでも記録されていれば ok、無ければ not_checked
  *   期待結果 K … 書かれていればそのまま。無ければ、check（expected K）が記録されていれば ok、無ければ not_checked
+ *   補った手順（bridge の宣言がある手順）は、ok と書かれていても mismatch（補いの説明を付ける）。blocked・ambiguous と書かれていればそのまま
  * unverified は、埋めた結果が not_checked になったもの（「実現可能」と言うには検証が足りない所）。
  */
 export function completeFinish(scenario: Scenario, steps: RecordedStep[], f: FinishInput): { finish: FinishInput; unverified: string[] } {
   const unverified: string[] = [];
+  const bridges = bridgesOf(steps);
   const step_results = scenario.steps.map((_, i) => {
     const given = f.step_results.find((r) => r.step === i + 1);
+    const bridge = bridges.find((d) => d.specStep === i + 1);
+    if (bridge && (!given || given.status === "ok" || given.status === "not_checked"))
+      return { step: i + 1, status: "mismatch" as const, note: `${given?.status === "ok" && given.note.trim() ? given.note : bridge.note}（${BRIDGE_LABEL[bridge.kind]}で補って続けた）` };
     if (given) return given;
     const done = steps.some((s) => s.specStep === i + 1);
     if (!done) unverified.push(`手順${i + 1}（記録された操作がない）`);
@@ -36,11 +42,18 @@ const FEASIBLE = (f: FinishInput) => f.feasibility === "feasible" || f.feasibili
  *   - mismatch とした手順・期待結果には、仕様と画面の違いの説明が要る
  *   - 期待結果の mismatch には、仕様どおりの check が失敗した記録が要る（探索担当の申告だけにしない。その検証がテストに残る）
  *   - mismatch の手順・期待結果があるのに「実現可能」とは言えない。逆に、判定が mismatch なら 1 つは要る
+ *   - 補った手順（bridge）があれば、それも食い違い。実現可能とは言えない（説明は宣言のものを使う）
  */
-export function mismatchFinishError(session: Pick<BrowserSession, "failedChecks">, f: FinishInput): string | undefined {
+export function mismatchFinishError(session: Pick<BrowserSession, "failedChecks" | "steps">, f: FinishInput): string | undefined {
   const steps = f.step_results.filter((r) => r.status === "mismatch");
   const expected = f.expected_results.filter((r) => r.status === "mismatch");
-  if (f.feasibility === "mismatch" && !steps.length && !expected.length)
+  const bridges = bridgesOf(session.steps);
+  if (bridges.length && FEASIBLE(f))
+    return (
+      `手順${bridges.map((b) => b.specStep).join("、")}を補って続けたので、仕様どおりには実行できていません。feasibility は mismatch にしてください` +
+      `（補った手順は自動で mismatch になります。補いが誤りなら undo / edit で宣言を外してください）`
+    );
+  if (f.feasibility === "mismatch" && !steps.length && !expected.length && !bridges.length)
     return (
       `mismatch ですが、どこが食い違うかが書かれていません。食い違う手順・期待結果を明示してください: ` +
       `--expected-result "K:mismatch:仕様は「…」、画面は「…」" / --step-result "N:mismatch:仕様は「…」、画面は「…」"`
@@ -58,10 +71,24 @@ export function mismatchFinishError(session: Pick<BrowserSession, "failedChecks"
   return undefined;
 }
 
-/** finish で mismatch とした手順・期待結果 → 食い違いの一覧（期待結果には、失敗した仕様どおりの検証を添える） */
-function mismatchesOf(session: Pick<BrowserSession, "failedChecks">, f: FinishInput): Mismatch[] {
+/**
+ * finish で mismatch とした手順・期待結果 → 食い違いの一覧（期待結果には、失敗した仕様どおりの検証を添える）。
+ * 補った手順には、補い方と、仕様の対象があるかの検証（あれば。テストでは補いの宣言の位置に置く）を添える
+ */
+function mismatchesOf(session: Pick<BrowserSession, "failedChecks" | "steps">, f: FinishInput): Mismatch[] {
+  const bridges = bridgesOf(session.steps);
   return [
-    ...f.step_results.filter((r) => r.status === "mismatch").map((r): Mismatch => ({ target: "step", index: r.step, note: r.note })),
+    ...f.step_results
+      .filter((r) => r.status === "mismatch")
+      .map((r): Mismatch => {
+        const b = bridges.find((d) => d.specStep === r.step);
+        return {
+          target: "step",
+          index: r.step,
+          note: r.note,
+          ...(b ? { bridge: b.kind, afterSeq: b.seq, ...(b.literal ? { code: b.literal } : {}), ...(b.actual ? { actual: b.actual } : {}) } : {}),
+        };
+      }),
     ...f.expected_results.filter((r) => r.status === "mismatch").map((r): Mismatch => ({ target: "expected", index: r.index, note: r.note, ...session.failedChecks.get(r.index) })),
   ];
 }
@@ -99,6 +126,7 @@ export function buildReport(o: {
   // 食い違いは、仕様の誤りかアプリの不具合かを人が決める。レビューの確認事項として出す
   for (const m of mismatches) {
     const what = m.target === "step" ? `手順${m.index}「${scenario.steps[m.index - 1] ?? ""}」` : `期待結果${m.index}「${scenario.expected[m.index - 1] ?? ""}」`;
+    // 補った手順の note には「（置き換えで補って続けた）」が付いている（completeFinish）
     f.open_questions = [...f.open_questions, `仕様との食い違い: ${what} — ${m.note}。仕様の誤りか、アプリの不具合か`];
   }
   return {

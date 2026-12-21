@@ -26,9 +26,18 @@ trailcache check    <SID>@<RUN> <kind> [<locator>] [--value V] [--within "<locat
 trailcache snapshot <SID>@<RUN> [<locator>] [--frame "<locator>"]   # locator で範囲を絞る（省略時 body。iframe の中も載る）
 trailcache probe    <SID>@<RUN> <locator> [--frame "<locator>"]     # 一致件数と候補を見る（操作しない。全フレームを横断して探す）
 trailcache tab      <SID>@<RUN> [<page>] [--close]                 # ページの一覧 / <page> に切り替え / --close で閉じる
+trailcache tab      <SID>@<RUN> --new --step N                     # 同じブラウザに新しいタブ（空白）を開いて切り替える。開く画面は goto（URL を打って開くのと同じ）
+             #   cookie（ログイン状態）・localStorage は共有し、sessionStorage・画面の状態は引き継がない。最後のページは閉じられないので、
+             #   「タブを閉じて開き直す」は tab --new → tab page --close（元のタブ）→ goto <path> の順に行う
 trailcache tab      <SID>@<RUN> --user <seed> --step N             # 別のブラウザ（ログイン状態を共有しない）でその利用者としてログインし、そのページに切り替える
              #   2 人の利用者を同時に動かす手順（一方の画面を開いたまま、もう一方が操作する）で使う。同じブラウザの新しいタブは同じ利用者になる
+trailcache wait     <SID>@<RUN> <秒> --step N                      # 何もせずに待つ。仕様が時間の経過を求める手順（「70 秒待つ」「放置してログインを切らす」）だけに使う
+             #   1 回 90 秒まで。長い待ちは続けて実行する（続けた wait は記録が 1 つにまとまる）。テストには waitForTimeout として残り、制限時間が延びる
+             #   表示を待つのには使わない（act・check は自動で待つ）
 trailcache undo     <SID>@<RUN> [N]                                # 直近 N 件（既定1）を記録から外す（ブラウザの状態は戻らない）
+trailcache bridge   <SID>@<RUN> <N> replace|insert|skip "仕様は「…」、画面は「…」"   # 手順 N を補って続ける（TRAILCACHE_BRIDGE=1 のときだけ）
+             #   replace: 仕様の操作の代わりに同じ目的の別の操作 / insert: 仕様に無い操作を足す / skip: 仕様の操作をしない
+             #   先に仕様どおりの操作を --step N で試して失敗している必要がある。宣言の後の --step N の操作が補った操作。宣言は undo で外せる
 trailcache steps    <SID>@<RUN>                                    # 記録した操作の一覧（番号は edit で使う）
 trailcache edit     <SID>@<RUN> replace N[-M] | insert N | delete N[-M]   # 途中の操作だけ直す。手前まで再生して止まるので、変える操作を act / check で行い resume-replay（delete は残りも再生）
 trailcache resume-replay <SID>@<RUN> [SKIP]                        # 引き継ぎ中: 代わりの操作が成功したら、前回の残りを LLM なしで再生（SKIP: 残りの先頭を自分で済ませた件数）
@@ -62,6 +71,7 @@ nth=0  （複数一致時の最後の手段）     title=配送日時の指定
 
 - `name=` / `text=` / `label=` は既定で**部分一致**（大文字小文字を区別しない）。`exact` で完全一致。件数などで文言が変わる要素は部分一致のまま、値は check で確かめる
 - check の `has_text` は**ロケーターに当たった要素の文言全体**との完全一致、`contains_text` は部分一致。値を確かめるなら testid やその値だけを持つ要素を優先する
+- 選択欄（select）で選ばれている値は `has_value`（option の value と比べる。未選択は `--value ""`）。select への文言の check は選択肢すべてと比べるので断られる
 - status（--step-result / --expected-result）: ok | blocked | ambiguous | not_checked | mismatch
 - batch は手順が確実なとき（同じ画面の入力欄を続けて埋めるなど）だけ。途中の画面を確かめたいときは1コマンドずつ
 - PowerShell では `<<'EOF'` が使えない。日本語を含む入力は UTF-8 のファイルで渡す（`--scenarios <file>` / `--users <file>`、classify・batch は `--file <file>`）か、

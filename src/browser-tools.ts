@@ -6,9 +6,10 @@ import { expect, type Browser, type BrowserContext, type Dialog, type Download, 
 import type Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
 import { appLocation, config, hashRoute } from "./config.ts";
-import { LocatorZ, q, toCli, toCode, toLocator, type LocatorSpec } from "./locator.ts";
+import { fmtMs, LocatorZ, q, toCli, toCode, toLocator, waitMs, type LocatorSpec } from "./locator.ts";
 import type { EventLog } from "./events.ts";
 import type { DialogRecord, RecordedStep, ToolCall } from "./schema.ts";
+import { BRIDGE_KINDS, BRIDGE_LABEL, bridgeComment, bridgesOf } from "./bridge.ts";
 import { ID_SEGMENT, isScreenUrl, loadScreenMap, recordSteps, urlPattern, type MapDiff } from "./screen-map.ts";
 import { closeWithin, deleteSeed, getSeed, interruptClicks, interruptTrigger, type Interrupt, listSeeds, saveSeed, SEED_NAME, seedCallCode, seedClash, seedIsUser, seedLoginHere, seedLogsOut, type Seed } from "./seeds.ts";
 import { findLogout, pressLogout } from "./logout.ts";
@@ -120,12 +121,30 @@ export const CheckInput = z.object({
 export const TabInput = z.object({
   name: z.string().regex(PAGE_NAME).optional().describe("切り替える（close なら閉じる）ページ。page = 最初のページ、page1, page2 … = 開いた順。省略すると一覧"),
   close: z.boolean().optional().describe("そのページを閉じる"),
+  new: z
+    .boolean()
+    .optional()
+    .describe(
+      "同じブラウザに新しいタブ（空白のページ）を開いて切り替える。ログイン状態（cookie）・localStorage は共有し、sessionStorage は共有しない（利用者が新しいタブを開くのと同じ）。" +
+        "開いたタブで開く画面は goto で開く（URL を打って開くのと同じ）。タブを閉じて開き直す手順は、tab --new の後に元のタブを tab <page> --close で閉じる",
+    ),
   user: z
     .string()
     .regex(SEED_NAME)
     .optional()
     .describe("別のブラウザ（ログイン状態を共有しない）を開き、この seed の利用者としてログインして、そのページに切り替える。2 人の利用者を同時に動かす手順で使う"),
   step: Step.optional(),
+  intent: Intent,
+});
+/** 1 回の wait で待てる秒数（CLI のコマンドがエージェントのシェルの制限時間内に返るように）。長い待ちは続けて呼ぶ（記録は 1 つにまとまる） */
+export const WAIT_MAX_SEC = 90;
+export const WaitInput = z.object({
+  seconds: z
+    .number()
+    .positive()
+    .max(3600)
+    .describe(`待つ秒数。探索では 1 回 ${WAIT_MAX_SEC} 秒まで（長い待ちは続けて呼ぶ。続けた wait は記録が 1 つにまとまる）`),
+  step: Step,
   intent: Intent,
 });
 export const UseSeedInput = z.object({
@@ -156,6 +175,14 @@ export const OtpInput = z.object({
 
 export const ResumeReplayInput = z.object({
   skip: z.number().int().min(0).default(0).describe("代わりの操作で「前回の残り」の先頭も済ませた場合に飛ばす件数（失敗した操作の代わりは数えない）"),
+  intent: Intent,
+});
+export const BridgeInput = z.object({
+  step: z.number().int().min(1).describe("補う手順の番号（仕様どおりの操作が失敗した手順）"),
+  kind: z
+    .enum(BRIDGE_KINDS)
+    .describe("replace: 仕様の操作の代わりに同じ目的の別の操作をする / insert: 仕様に無い操作を足す / skip: 仕様の操作をしない（その画面・要素が無く、無くても先へ進める）"),
+  note: z.string().trim().min(1).describe("仕様と画面の違い（仕様は「…」、画面は「…」）"),
   intent: Intent,
 });
 export const UndoInput = z.object({
@@ -205,7 +232,16 @@ export const browserToolSpecs = [
   {
     name: "tab",
     schema: TabInput,
-    description: "開いているページ（タブ・ウィンドウ）の一覧を見る / 操作するページを切り替える / ページを閉じる。切り替えとクローズは記録される。",
+    description:
+      "開いているページ（タブ・ウィンドウ）の一覧を見る / 操作するページを切り替える / ページを閉じる / 同じブラウザに新しいタブを開く（new）。切り替え・クローズ・新しいタブは記録される。" +
+      "最後に開いているページは閉じられない（閉じると探索が続けられない）。タブを閉じて開き直す手順は、先に new で新しいタブを開いてから元のタブを閉じる。",
+  },
+  {
+    name: "wait",
+    schema: WaitInput,
+    description:
+      "何もせずに時間が経つのを待つ。仕様が時間の経過そのものを求める手順（「70 秒待つ」「放置してログインを切らす」）だけに使う（表示を待つのには使わない。act・check は自動で待つ）。" +
+      "テストには waitForTimeout として記録され、テストの制限時間は待つ分だけ延びる。",
   },
   {
     name: "use-seed",
@@ -236,6 +272,13 @@ export const browserToolSpecs = [
     description:
       "リプレイからの引き継ぎ中と edit の後だけ使える。失敗した操作の代わり（差し替え・挿入する操作）が成功した後に呼ぶと、前回の残りの操作を LLM なしで再生する（成功したものは記録される）。" +
       "途中で失敗したらそこで止まり、失敗した操作と今の画面を返す（その代わりを済ませたら、もう一度呼ぶ）。",
+  },
+  {
+    name: "bridge",
+    schema: BridgeInput,
+    description:
+      "（TRAILCACHE_BRIDGE=1 のときだけ）仕様の不備で手順が仕様どおりに実行できないとき、その手順を補って続きの手順も探索する。先に仕様どおりの操作を試して失敗している必要がある。" +
+      "宣言の後、同じ step の操作が「補った操作」として記録される（skip は操作しない）。補った手順は mismatch になり、finish は mismatch（feasible にはできない）。",
   },
   {
     name: "undo",
@@ -401,6 +444,11 @@ export class BrowserSession {
   readonly stalls = new Map<string, number>();
   /** 期待結果番号 → 最後に失敗した check（仕様どおりの検証）。finish で mismatch としたとき、テストに残す */
   readonly failedChecks = new Map<number, { code?: string; actual: string; afterSeq: number }>();
+  /**
+   * 手順番号 → 最後に失敗した、その手順の操作・検証（補いの証拠）。仕様の対象の要素が無かった act は、その対象があるかの検証（literal）を添える。
+   * bridge で補いを宣言するときに使う
+   */
+  readonly failedSteps = new Map<number, { literal?: string; actual: string }>();
   /** リプレイ（記録済みの操作の再生）の実行中。再生と自己修復の失敗は、探索担当の試行錯誤ではないので数えない */
   replaying = false;
   /** 実行中の check が組み立てたコード（失敗しても残すため） */
@@ -918,8 +966,15 @@ export class BrowserSession {
     const checkFailed = name === "check" && /check failed/.test(out.text) && !/件に一致（1 件に絞らないと/.test(out.text);
     if (!checkFailed && !/は 0 件一致|Timeout \d+ms exceeded/.test(out.text)) return;
     const expected = Number(input.expected);
+    const actual = truncate(scrub(out.text.replace(/^(?:error|not executed): /, "")), 600);
     if (checkFailed && Number.isInteger(expected) && expected >= 1)
-      this.failedChecks.set(expected, { ...(this.tryCode ? { code: this.tryCode } : {}), actual: truncate(scrub(out.text.replace(/^error: /, "")), 600), afterSeq: this.steps.at(-1)?.seq ?? 0 });
+      this.failedChecks.set(expected, { ...(this.tryCode ? { code: this.tryCode } : {}), actual, afterSeq: this.steps.at(-1)?.seq ?? 0 });
+    // 手順の操作・検証の失敗は、補い（bridge）の証拠として覚える。要素が無かった act は、その対象があるかの検証を添える
+    const step = Number(input.step);
+    if (key.startsWith("手順") && Number.isInteger(step) && step >= 1) {
+      const literal = (name === "act" && /は 0 件一致/.test(out.text)) || checkFailed ? this.tryCode : undefined;
+      this.failedSteps.set(step, { ...(literal ? { literal } : {}), actual });
+    }
     const n = (this.stalls.get(key) ?? 0) + 1;
     this.stalls.set(key, n);
     // 最初の失敗で、食い違いという終わり方があることを知らせる（ルールの前置きではなく、要るときに出す）
@@ -937,7 +992,7 @@ export class BrowserSession {
     this.currentCall = { name, input: { ...(rawInput as Record<string, unknown>) } };
     try {
       // 開いた操作が記録に無いページへの操作は、宣言の無い変数を使うコードになるので記録しない
-      if ((name === "goto" || name === "nav" || name === "act" || name === "check") && this.undeclared.has(this.pageVar))
+      if ((name === "goto" || name === "nav" || name === "act" || name === "check" || name === "wait") && this.undeclared.has(this.pageVar))
         return { ok: false, text: `error: 操作中のページ ${this.pageVar} は、開いた操作が記録にありません（${UNDECLARED_HOW(this.pageVar)}）\n${this.pageList()}` };
       switch (name) {
         case "goto":
@@ -954,8 +1009,12 @@ export class BrowserSession {
           return await this.check(CheckInput.parse(rawInput));
         case "tab":
           return await this.tab(TabInput.parse(rawInput));
+        case "wait":
+          return await this.wait(WaitInput.parse(rawInput));
         case "undo":
           return this.undo(UndoInput.parse(rawInput));
+        case "bridge":
+          return this.bridge(BridgeInput.parse(rawInput));
         case "use-seed":
           return await this.useSeed(UseSeedInput.parse(rawInput));
         case "otp":
@@ -1208,6 +1267,8 @@ export class BrowserSession {
     let locCode = toCode(spec, pv);
     if (count !== 1) {
       this.failedAttempts++;
+      // 仕様の対象が画面に無い: 補う（bridge）ときに、その対象があるかの検証としてテストに残す
+      if (count === 0 && !this.replaying) this.tryCode = `await expect(${locCode}).toBeVisible();`;
       const hint = count === 0 ? "一致する要素がありません。snapshot で確認してください（iframe の中なら frame を指定）。" : "複数一致。within / exact / name で一意に絞り込んでください。";
       const near = count === 0 ? await this.nearMisses(spec) : "";
       if (/^(?:ほかのフレーム|フレームの中)の一致/m.test(near))
@@ -1561,6 +1622,12 @@ export class BrowserSession {
       // 直前の操作の後に一時的なお知らせとして出て、もう消えた文言: 操作の直後に検証するテストでは通るので、通ったことにする。
       // ただしロケーターが 2 件以上に当たるならテストでも失敗するので通さない
       const want = kind === "visible" ? (spec.by === "text" ? spec.value : spec.name) : v;
+      // 選択欄（select）の文言は選択肢すべての文言になる。どれが選ばれていても同じなので、選ばれている値を確かめたことにならない。
+      // 探索担当の check は断り、has_value の書き方を返す（リプレイは記録どおりに再生する）
+      if ((kind === "contains_text" || kind === "has_text") && !this.replaying) {
+        const sel = await selectState(loc);
+        if (sel) return { ok: false, text: selectTextRefusal(spec, sel, input.step, input.expected) };
+      }
       const failOrSeen = async (e: unknown) => {
         const seen = !neg && want && ["visible", "contains_text", "has_text"].includes(kind) ? (await liveSince(this.page, this.lastActAt)).find((m) => (kind === "has_text" ? m === want : m.includes(want))) : undefined;
         if (seen && (await loc.count()) <= 1) {
@@ -1636,6 +1703,7 @@ export class BrowserSession {
 
   private async tab(input: z.infer<typeof TabInput>): Promise<ToolOutcome> {
     if (input.user) return this.openAsUser(input.user, input.step ?? this.currentStep(), input.intent);
+    if (input.new) return this.newTab(input.step ?? this.currentStep(), input.intent);
     if (!input.name) return { ok: true, text: this.pageList() };
     let p = this.pageByName(input.name);
     let lateNote = "";
@@ -1661,6 +1729,16 @@ export class BrowserSession {
       return { ok: true, text: `${input.name} を閉じました（記録に無いページなので、閉じる操作も記録していません）。操作するページ: ${this.pageVar}\n${this.pageList()}` };
     }
     if (input.close) {
+      // 最後のページを閉じると、操作するページが無くなり探索を続けられない（テストの page も使えなくなる）。
+      // 利用者がタブを閉じて開き直す手順は、新しいタブを先に開いてから閉じても、ブラウザに残るもの（cookie・localStorage）と消えるもの（sessionStorage・画面の状態）は同じ
+      if (this.openPages().filter((x) => x !== p && x.context() === p.context()).length === 0)
+        return {
+          ok: false,
+          text:
+            `not executed: ${input.name} はこのブラウザで最後に開いているページなので閉じられません（閉じると操作するページが無くなります）。` +
+            `タブを閉じて開き直す手順は、先に tab --new で新しいタブを開き、その後で tab ${input.name} --close で閉じてください` +
+            `（新しいタブと cookie・localStorage は共有し、sessionStorage と画面の状態は引き継がないので、閉じて開き直すのと同じになる）\n${this.pageList()}`,
+        };
       const from = this.urlPath();
       const openBefore = this.beginOp();
       const wasCurrent = p === this.page;
@@ -1748,6 +1826,58 @@ export class BrowserSession {
   }
 
   /**
+   * 同じブラウザ（コンテキスト）に新しいタブを開いて切り替える。cookie・localStorage は共有し、sessionStorage は共有しない。
+   * 利用者が新しいタブを開いて URL を打つ手順（タブを閉じて開き直す・別のタブでも同じ画面を開く）で使う。
+   * テストには const pageN = await <今のページ>.context().newPage(); と記録する（開いた元のページが後で閉じても context() は使える）
+   */
+  private async newTab(step: number, intent: string): Promise<ToolOutcome> {
+    const pv = this.pageVar;
+    const from = this.urlPath();
+    const ctx = this.page.context();
+    const p = await ctx.newPage();
+    // コンテキストの page イベント（start で付けた）が先に名前を付けていればそれを使う。操作で開いたページではないので、待つコードには入れない
+    if (!this.names.has(p)) this.adopt(p, `page${++this.pageSeq}`);
+    this.openedDuringOp = this.openedDuringOp.filter((x) => x !== p);
+    const name = this.names.get(p)!;
+    await this.switchTo(p);
+    this.record({ specStep: step, intent, kind: "page", code: `const ${name} = await ${pv}.context().newPage();`, from, page: name, opens: [name] });
+    return {
+      ok: true,
+      text:
+        `新しいタブ ${name} を開いて切り替えました（空白のページ。以降の操作は ${name} に対して行う）。` +
+        `cookie（ログイン状態）・localStorage は ${pv} と共有し、sessionStorage は共有しません。\n` +
+        `開く画面は goto <path> --step ${step} で開いてください（URL を打って開くのと同じ）。元のタブを閉じるなら tab ${pv} --close\n${this.pageList()}`,
+    };
+  }
+
+  /**
+   * 何もせずに待つ（仕様が時間の経過を求める手順: ログインの有効期限・自動保存の間隔など）。
+   * 直前の記録が同じページ・同じ手順の wait なら、記録を 1 つにまとめる（探索では 1 回 WAIT_MAX_SEC 秒までなので、長い待ちは続けて呼ぶ）
+   */
+  private async wait(input: z.infer<typeof WaitInput>): Promise<ToolOutcome> {
+    if (this.shows && input.seconds > WAIT_MAX_SEC)
+      return { ok: false, text: `not executed: 1 回の wait は ${WAIT_MAX_SEC} 秒までです（コマンドが打ち切られないように）。長く待つときは wait を続けて実行してください（続けた wait は記録が 1 つにまとまる）` };
+    const pv = this.pageVar;
+    const from = this.urlPath();
+    const before = await this.ariaPage();
+    const openBefore = this.beginOp();
+    await this.page.waitForTimeout(Math.round(input.seconds * 1000));
+    const fx = await this.endOp(openBefore);
+    const last = this.steps.at(-1);
+    const prevMs = last && last.call?.name === "wait" && (last.page ?? "page") === pv && last.specStep === input.step ? waitMs(last.code) : undefined;
+    const totalSec = Math.round(((prevMs ?? 0) / 1000 + input.seconds) * 1000) / 1000;
+    const code = `await ${pv}.waitForTimeout(${fmtMs(Math.round(totalSec * 1000))}); // 時間の経過を待つ手順（${totalSec} 秒）`;
+    if (prevMs !== undefined && last) {
+      last.code = code;
+      last.url = this.urlPath();
+      if (last.call) last.call = { ...last.call, input: { ...last.call.input, seconds: totalSec } };
+      // 操作から作った説明（「40 秒待つ」）は、まとめた秒数に直す
+      if (/^[\d.]+ 秒待つ$/.test(last.intent)) last.intent = `${totalSec} 秒待つ`;
+    } else this.record({ specStep: input.step, intent: input.intent, kind: "page", code, from, ...(pv !== "page" ? { page: pv } : {}) });
+    return this.opReport(`ok: ${code}${prevMs !== undefined ? "（直前の wait と 1 つにまとめた）" : ""}`, fx, before, from);
+  }
+
+  /**
    * 別のブラウザ（ログイン状態・sessionStorage を共有しないコンテキスト）を開き、seed の利用者としてログインして、そのページに切り替える。
    * 2 人の利用者を同時に動かす手順（一方の画面を開いたまま、もう一方が投稿する）で使う。テストには
    * const pageN = await (await browser.newContext(…)).newPage(); と seeds['<name>'](pageN) を記録する
@@ -1826,6 +1956,61 @@ export class BrowserSession {
     return this.opReport(`ok: ${code}`, fx, before, from);
   }
 
+  /**
+   * 手順の補いを宣言する（src/bridge.ts）。宣言は記録の 1 件（コメントだけのコード）として残り、再生・edit・undo をそのまま通る。
+   * 再生中（記録済みの宣言）は、証拠・上限を確かめ直さない（記録したときに確かめてある）
+   */
+  private bridge(input: z.infer<typeof BridgeInput>): ToolOutcome {
+    const declared = bridgesOf(this.steps);
+    const recorded = (this.currentCall?.input ?? {}) as Record<string, unknown>;
+    let literal = typeof recorded.literal === "string" ? recorded.literal : undefined;
+    let actual = typeof recorded.actual === "string" ? recorded.actual : undefined;
+    if (!this.replaying) {
+      if (!config.bridge)
+        return { ok: false, text: "not executed: 手順の補いは無効です（TRAILCACHE_BRIDGE=1、または設定ファイルの bridge: true で有効）。仕様どおりに実行できない手順は、mismatch か blocked で finish してください" };
+      if (declared.some((d) => d.specStep === input.step))
+        return { ok: false, text: `not executed: 手順${input.step}はもう補ってあります。補い方を変えるなら、undo で宣言（とその後の操作）を外してから宣言し直してください` };
+      if (declared.length >= config.bridgeLimit)
+        return {
+          ok: false,
+          text:
+            `not executed: 1 シナリオで補えるのは ${config.bridgeLimit} 手順までです（補った手順: ${declared.map((d) => d.specStep).join(", ")}）。` +
+            `仕様とアプリの違いが大きく、この先の結果は当てになりません。ここまでの結果で finish … mismatch --step-result "${input.step}:mismatch:仕様は「…」、画面は「…」" としてください`,
+        };
+      const later = this.steps.find((s) => s.specStep > input.step);
+      if (later)
+        return { ok: false, text: `not executed: 手順${input.step}より後の手順（手順${later.specStep}）の操作が記録済みです。補えるのは、今進めている手順だけです` };
+      const proof = this.failedSteps.get(input.step);
+      if (!proof)
+        return {
+          ok: false,
+          text:
+            `not executed: 手順${input.step}で仕様どおりの操作が失敗した記録がありません。先に仕様の文言どおりの操作を act … --step ${input.step} で 1 回試してください` +
+            `（その失敗が補いの証拠になり、仕様の対象が画面に無ければ、その対象があるかの検証がテストに残ります）`,
+        };
+      // 足す（insert）では、仕様の対象はあるので、対象があるかの検証は残さない
+      literal = input.kind === "insert" ? undefined : proof.literal;
+      actual = proof.actual;
+    }
+    const call: ToolCall = {
+      name: "bridge",
+      input: { step: input.step, kind: input.kind, note: input.note, intent: input.intent, ...(literal ? { literal } : {}), ...(actual ? { actual } : {}) },
+    };
+    this.record({ specStep: input.step, intent: input.intent, kind: "bridge", code: bridgeComment(input.step, input.kind, input.note), from: this.urlPath(), ...(this.pageVar !== "page" ? { page: this.pageVar } : {}) }, call);
+    const left = config.bridgeLimit - declared.length - 1;
+    return {
+      ok: true,
+      text:
+        `手順${input.step}の補い（${BRIDGE_LABEL[input.kind]}）を記録しました。` +
+        (input.kind === "skip"
+          ? `この手順の操作はしません。次の手順に進んでください。`
+          : `この後に --step ${input.step} で行う操作は「補った操作」としてテストに印が付きます。補う操作を act で行ってから、次の手順に進んでください。`) +
+        `\n手順${input.step}は mismatch（仕様との食い違い）になり、finish は mismatch でします（--step-result は書かなくてよい。期待結果は仕様どおりに check する）。` +
+        (literal ? `\nテストには、仕様の対象があるかの検証（${literal}）が残り、今は失敗します（アプリが仕様どおりになると気づける）。` : "") +
+        `\nこのシナリオで補える残り: ${Math.max(0, left)} 手順`,
+    };
+  }
+
   private undo(input: z.infer<typeof UndoInput>): ToolOutcome {
     if (this.steps.length === 0) return { ok: false, text: "記録された操作がありません" };
     const removed = this.steps.splice(-input.count);
@@ -1841,7 +2026,7 @@ export class BrowserSession {
     const moved: string[] = [];
     for (const s of removed) {
       const pv = s.page ?? "page";
-      if (s.kind === "assert" || s.kind === "page" || s.call?.name === "nav" || (s.pageAfter ?? "page") !== pv || !s.from || s.from === s.url) continue;
+      if (s.kind === "assert" || s.kind === "page" || s.kind === "bridge" || s.call?.name === "nav" || (s.pageAfter ?? "page") !== pv || !s.from || s.from === s.url) continue;
       const set = this.undoneScreens.get(pv) ?? new Set<string>();
       this.undoneScreens.set(pv, set.add(urlPattern(s.url)));
       moved.push(s.url);
@@ -2738,6 +2923,34 @@ function effectsText(fx: OpEffects & { switched?: "opened" | "closed" }, s: Brow
   return lines.length ? `\n${lines.join("\n")}` : "";
 }
 
+/** ロケーターがただ 1 つの選択欄（select）に当たれば、選ばれている選択肢の値と表示。select でなければ undefined */
+async function selectState(loc: Locator): Promise<{ value: string; label: string; multiple: boolean } | undefined> {
+  if ((await loc.count().catch(() => 0)) !== 1) return undefined;
+  const st = await loc
+    .evaluate((el) => {
+      if (!(el instanceof HTMLSelectElement)) return null;
+      return { value: el.value, label: (el.selectedOptions[0]?.textContent ?? "").replace(/\s+/g, " ").trim(), multiple: el.multiple };
+    }, undefined, { timeout: 1000 })
+    .catch(() => null);
+  return st ?? undefined;
+}
+
+/** 選択欄に文言の check をしたときの断りと、選ばれている値の確かめ方 */
+function selectTextRefusal(spec: LocatorSpec, sel: { value: string; label: string; multiple: boolean }, step: number, expected?: number): string {
+  const scope = `${spec.within ? ` --within "${toCli(spec.within)}"` : ""}${spec.frame ? ` --frame "${toCli(spec.frame)}"` : ""}`;
+  const target = toCli(spec);
+  const tail = `${scope} --step ${step}${expected ? ` --expected ${expected}` : ""}`;
+  const now = sel.value === "" ? `今は未選択（値が空の選択肢${sel.label ? `「${sel.label}」` : ""}）` : `今は value=${JSON.stringify(sel.value)}（表示「${sel.label}」）`;
+  return (
+    `not executed: ${target} は選択欄（select）です。文言の check（contains_text / has_text）は選択肢すべての文言と比べるので、どれが選ばれていても通り、選ばれている値を確かめられません。\n` +
+    `選ばれている選択肢は has_value で確かめてください（比べるのは option の value。${now}）:\n` +
+    `  check has_value ${target} --value "<value>"${tail}\n` +
+    `  未選択（「選択してください」など値が空の選択肢）であること: check has_value ${target} --value ""${tail}` +
+    (sel.multiple ? `\n（複数選択の欄は、選ばれた option の数を check count css=option:checked --within "${target}" --value N で確かめる）` : "") +
+    `\n選択肢の一覧そのもの（ある・ない）を確かめるなら、option の数を数える: check count role=option "name=…" exact --within "${target}" --value 1（ないことは --value 0）`
+  );
+}
+
 /** 開いた操作が記録に無いページの直し方（探索担当への案内） */
 const UNDECLARED_HOW = (name: string) =>
   `テストのコードに ${name} の宣言が無いので、${name} への操作は記録できません。tab ${name} --close で閉じて元のページに戻り、${name} を開く操作を act でやり直してください。新しいページとして開き直され、記録されます`;
@@ -2843,6 +3056,9 @@ const STALL_GUIDE = (key: string) => {
     `同じことを言い換えて試し続けないでください。仕様かアプリのどちらかが違っている可能性があります（仕様が正しいとは限りません）。画面を 1 回確かめて、次のどれかに決めます:\n` +
     `- 画面は仕様と違う動き・表示をしている → 食い違い。アプリに合わせた検証に変えず、続けられる手順は先へ進め、最後に finish … mismatch ${flag}\n` +
     `- 機能・画面そのものが無い → blocked（${key.startsWith("期待結果") ? "--expected-result" : "--step-result"} "${n}:blocked:理由"）\n` +
+    (config.bridge && key.startsWith("手順")
+      ? `- 仕様どおりには実行できないが、同じ目的の操作が画面にある・仕様に無い操作が要る・仕様の画面が無くても先へ進める → bridge … ${n} replace|insert|skip "仕様は「…」、画面は「…」" で補い、続きの手順も探索する（最後は finish … mismatch）\n`
+      : "") +
     `- 指定の誤り（別の要素を見ていた）と分かった → 正しい対象で 1 回だけやり直す`
   );
 };
@@ -3332,9 +3548,19 @@ function describeOp(name: string, input: Record<string, unknown>): string {
     case "probe":
       return `${label(t)}を探す`;
     case "tab":
-      return input.close ? `${String(input.name ?? "")} を閉じる` : input.name ? `${String(input.name)} に切り替える` : "開いているページを見る";
+      return input.new
+        ? "新しいタブを開く"
+        : input.close
+          ? `${String(input.name ?? "")} を閉じる`
+          : input.name
+            ? `${String(input.name)} に切り替える`
+            : "開いているページを見る";
+    case "wait":
+      return `${String(input.seconds ?? "")} 秒待つ`;
     case "undo":
       return "誤った操作を記録から外す";
+    case "bridge":
+      return `手順${String(input.step ?? "")}を補う（${BRIDGE_LABEL[input.kind as keyof typeof BRIDGE_LABEL] ?? String(input.kind ?? "")}）`;
     case "use-seed":
       return `seed '${String(input.name ?? "")}' を再生する`;
     case "save-seed":

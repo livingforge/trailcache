@@ -193,7 +193,8 @@ async function explore(opts: ExploreOptions, reset: Plan["reset"], first: ResetR
         output_config: { effort: config.explorerEffort },
         cache_control: { type: "ephemeral" }, // 会話の接頭辞を自動キャッシュ（毎ターンの再送コストを削減）
         system: SYSTEM,
-        tools: [...browserToolDefs, ...trailTools, finishTool],
+        // 手順の補い（bridge）は CLI（サブエージェント）の探索だけ。API 直結では使わない
+        tools: [...browserToolDefs.filter((t) => t.name !== "bridge"), ...trailTools, finishTool],
         messages,
       });
       addUsage(usage, res.usage);

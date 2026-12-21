@@ -28,7 +28,17 @@ export interface Mismatch {
   actual?: string;
   /** その検証を試した時点で、最後に記録されていた操作の seq（テストのどこに置くか） */
   afterSeq?: number;
+  /** 手順の食い違いを操作で補って続きを探索した（src/bridge.ts）。code は仕様どおりの対象があるかの検証（置き換え・省略で、要素が無かったとき） */
+  bridge?: BridgeKind;
 }
+
+/**
+ * 手順の補い方（TRAILCACHE_BRIDGE=1 のときだけ）:
+ *   replace … 仕様の操作の代わりに、同じ目的の別の操作をする（仕様は「申請」ボタン、画面は「提出」ボタン）
+ *   insert  … 仕様に無い操作を足す（仕様に無い必須の入力があり、手順が進まない）
+ *   skip    … 仕様の操作をしない（仕様の確認画面が無く、すぐ完了する）
+ */
+export type BridgeKind = "replace" | "insert" | "skip";
 
 /** 探索中に「実際に成功した」操作・検証。code はそのまま Playwright テストに使える */
 export interface RecordedStep {
@@ -38,8 +48,8 @@ export interface RecordedStep {
   /** 期待結果の検証（kind=assert）の場合、対応する期待結果番号（1始まり） */
   expectedIndex?: number;
   intent: string;
-  /** page = タブの切り替え・クローズ（tab） */
-  kind: "goto" | "action" | "assert" | "page";
+  /** page = タブの切り替え・クローズ（tab）。bridge = 手順の補いの宣言（code はコメントだけ。後に続く同じ手順の操作が補った操作） */
+  kind: "goto" | "action" | "assert" | "page" | "bridge";
   /** 複数行のこともある（新しいタブを待つ・ダイアログに応答する・ウィンドウが閉じるのを待つコードを含む） */
   code: string;
   /** 操作したページの変数名（最初のページ page 以外のとき。新しいタブ・ウィンドウは開いた順に page1, page2 …） */

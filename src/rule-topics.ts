@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { CLI } from "./config.ts";
+import { CLI, config } from "./config.ts";
 import { EXPLORER_CORE_RULES, FLOW_SAVE_SEED, RULE_PARTS as P } from "./prompts.ts";
 
 /**
@@ -48,6 +48,8 @@ interface Topic {
   bullets?: RegExp;
   atBegin?: (f: BeginFacts) => boolean;
   after?: (r: ResultFacts) => boolean;
+  /** 設定で有効なときだけ出す（無効なら、begin・結果・--rules のどれにも出さない。コマンドの説明も基本のコマンドに載せない） */
+  enabled?: () => boolean;
 }
 
 const TOPICS: Topic[] = [
@@ -75,16 +77,16 @@ const TOPICS: Topic[] = [
     title: "新しいタブ・ウィンドウ（tab）",
     short: "新しいタブ",
     rules: [P.tabs],
-    entries: ["tab#0"],
+    entries: ["tab#0", "tab#1"],
     bullets: /別ウィンドウで開くアプリ/,
-    atBegin: (f) => /新しい(タブ|ウィンドウ)|別の?(タブ|ウィンドウ)|ポップアップ|popup/i.test(f.scenario),
+    atBegin: (f) => /新しい(タブ|ウィンドウ)|別の?(タブ|ウィンドウ)|タブを(閉じ|開)|ポップアップ|popup/i.test(f.scenario),
     after: (r) => /新しいページ page\d+ が開きました/.test(r.text),
   },
   {
     id: "users",
     title: "2 人の利用者を同時に動かす（tab --user）",
     short: "2 人を同時に操作",
-    entries: ["tab#1"],
+    entries: ["tab#2"],
     atBegin: (f) => /同時|もう一方|別のブラウザ/.test(f.scenario) || /--user/.test(f.commons),
   },
   {
@@ -130,6 +132,15 @@ const TOPICS: Topic[] = [
     after: (r) => r.name === "nav",
   },
   {
+    id: "wait",
+    title: "時間の経過を待つ（wait）",
+    short: "時間の経過を待つ",
+    rules: [P.wait],
+    entries: ["wait#0"],
+    atBegin: (f) => /待つ|待って|経過|放置|\d+ ?(秒|分|時間)(後|経|以上|待)|有効期限|期限切れ|タイムアウト|ログインが切れ|セッション/.test(f.scenario),
+    after: (r) => r.name === "wait",
+  },
+  {
     id: "stuck",
     title: "操作がタイムアウトしたとき",
     short: "タイムアウト",
@@ -165,6 +176,16 @@ const TOPICS: Topic[] = [
     rules: [P.choices],
     atBegin: (f) => f.choices,
     after: (r) => r.text.includes("複数一致"),
+  },
+  {
+    id: "bridge",
+    title: "仕様どおりに実行できない手順を補って続ける（bridge）",
+    short: "手順の補い",
+    rules: [P.bridge],
+    entries: ["bridge#0"],
+    enabled: () => config.bridge,
+    // 仕様の対象が画面に無かった・同じ手順で失敗が続いた（仕様の文言どおりの操作を試した後）
+    after: (r) => !r.ok && /は 0 件一致|⚠ 手順\d+は続けて|not executed: 手順\d+は続けて/.test(r.text),
   },
   {
     id: "edit",
@@ -258,7 +279,9 @@ export function exploreReference(): Reference {
   return (cached = ref);
 }
 
-const byId = new Map(TOPICS.map((t) => [t.id, t]));
+/** 設定で有効なトピック */
+const activeTopics = () => TOPICS.filter((t) => t.enabled?.() ?? true);
+const byId = () => new Map(activeTopics().map((t) => [t.id, t]));
 
 function renderTopic(t: Topic): string {
   const ref = exploreReference();
@@ -293,7 +316,7 @@ function coreCommands(ref: string): string {
 
 /** まだ見せていないトピックの一覧（必要になれば結果に付くこと・先に読む方法） */
 function indexOfRest(ref: string, shown: Set<string>): string {
-  const rest = TOPICS.filter((t) => !shown.has(t.id));
+  const rest = activeTopics().filter((t) => !shown.has(t.id));
   if (!rest.length) return "";
   return (
     `## ほかのルール・コマンド（必要になった時点で、コマンドの結果の末尾に「## ルール」として 1 回だけ付く。以降はそれにも従う）\n` +
@@ -314,7 +337,7 @@ const DEFERRABLE = ["credentials", "toast", "guide", "keys", "tabs", "frames", "
  * budget（文字数）を渡すと、収まらないときに、後回しにしてよいトピックを順に外す（begin を 1 部に収めて、続きを読む往復をなくす）
  */
 export function beginRules(ref: string, facts: BeginFacts, shown: Set<string>, budget = Infinity): string {
-  const due = TOPICS.filter((t) => t.atBegin?.(facts));
+  const due = activeTopics().filter((t) => t.atBegin?.(facts));
   const render = () => {
     const ids = new Set([...shown, ...due.map((t) => t.id)]);
     return [EXPLORER_CORE_RULES, due.length ? `## このシナリオで使うルール・コマンド\n${due.map(renderTopic).join("\n\n")}` : "", coreCommands(ref), indexOfRest(ref, ids)].filter(Boolean).join("\n\n");
@@ -333,7 +356,7 @@ export function beginRules(ref: string, facts: BeginFacts, shown: Set<string>, b
 
 /** コマンドの結果を見て、ここで初めて要るトピックを返す（無ければ空文字）。返したものは shown に入れる */
 export function rulesAfter(shown: Set<string>, r: ResultFacts): string {
-  const due = TOPICS.filter((t) => !shown.has(t.id) && t.after?.(r));
+  const due = activeTopics().filter((t) => !shown.has(t.id) && t.after?.(r));
   if (!due.length) return "";
   for (const t of due) shown.add(t.id);
   return `## ルール（ここで必要になったもの。この探索で 1 回だけ表示する。以降も従う）\n${due.map(renderTopic).join("\n\n")}`;
@@ -341,9 +364,10 @@ export function rulesAfter(shown: Set<string>, r: ResultFacts): string {
 
 /** begin --rules <名前,…|all>: 頼まれたトピックを表示する（見せたものとして覚える） */
 export function rulesOnRequest(names: string, shown?: Set<string>): { text: string; isError: boolean } {
-  const ids = names.trim() === "all" ? TOPICS.map((t) => t.id) : names.split(/[,、\s]+/).filter(Boolean);
-  const unknown = ids.filter((id) => !byId.has(id));
-  if (unknown.length || !ids.length) return { text: `error: --rules の名前が違います: ${unknown.join(", ") || "（指定なし）"}（使えるもの: ${TOPICS.map((t) => t.id).join(", ")}, all）`, isError: true };
+  const topics = byId();
+  const ids = names.trim() === "all" ? [...topics.keys()] : names.split(/[,、\s]+/).filter(Boolean);
+  const unknown = ids.filter((id) => !topics.has(id));
+  if (unknown.length || !ids.length) return { text: `error: --rules の名前が違います: ${unknown.join(", ") || "（指定なし）"}（使えるもの: ${[...topics.keys()].join(", ")}, all）`, isError: true };
   for (const id of ids) shown?.add(id);
-  return { text: ids.map((id) => renderTopic(byId.get(id)!)).join("\n\n"), isError: false };
+  return { text: ids.map((id) => renderTopic(topics.get(id)!)).join("\n\n"), isError: false };
 }

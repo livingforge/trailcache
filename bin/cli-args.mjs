@@ -3,7 +3,7 @@
 // 起動を速くするため、このファイルは TypeScript を使わない（型は cli-args.d.mts）。
 import fs from "node:fs";
 
-const BROWSER_CMDS = new Set(["goto", "nav", "act", "check", "snapshot", "probe", "tab", "undo", "use-seed", "save-seed", "resume-replay", "otp", "steps", "edit"]);
+const BROWSER_CMDS = new Set(["goto", "nav", "act", "check", "snapshot", "probe", "tab", "wait", "undo", "use-seed", "save-seed", "resume-replay", "otp", "steps", "edit", "bridge"]);
 const VALUE_FLAGS = new Set([
   "wait",
   "value",
@@ -38,7 +38,7 @@ const VALUE_FLAGS = new Set([
 ]);
 /** 何度でも付けられるオプション（finish の手順ごと・期待結果ごとの結果など）。値は配列になる */
 const REPEAT_FLAGS = new Set(["step-result", "expected-result", "question", "assume"]);
-const BOOL_FLAGS = new Set(["fresh", "no-crawl", "no-replay", "no-probe", "no-access", "rename", "close", "all", "nav", "not", "full", "direct"]);
+const BOOL_FLAGS = new Set(["fresh", "no-crawl", "no-replay", "no-probe", "no-access", "rename", "close", "new", "all", "nav", "not", "full", "direct"]);
 const LOCATOR_KEYS = new Set(["role", "label", "text", "placeholder", "testid", "title", "css"]);
 
 // ---- 引数の解釈 ---------------------------------------------------------------
@@ -221,15 +221,30 @@ function browserArgs(cmd, rest, flags) {
       return { ...common, target: withWithin(parseLocator(rest)) };
     case "tab":
       // --user <seed>: 別のブラウザ（ログイン状態を共有しない）でその利用者としてログインし、切り替える
+      // --new: 同じブラウザに新しいタブを開いて切り替える
       return {
         ...common,
         ...(rest[0] ? { name: rest[0] } : {}),
         ...(flags.close ? { close: true } : {}),
+        ...(flags.new ? { new: true } : {}),
         ...(flags.user ? { user: flags.user } : {}),
         ...(flags.step !== undefined ? { step: num(flags.step) } : {}),
       };
+    case "wait": {
+      // wait <秒> --step N（"70s" "70秒" も受け付ける）
+      const sec = Number(String(rest[0] ?? "").replace(/\s*(s|sec|秒)$/i, ""));
+      if (!(sec > 0)) throw new Error("wait <SID>@<RUN> <秒> --step N の形で指定してください（例: wait S1@… 70 --step 3）");
+      return { ...common, seconds: sec, step: num(flags.step) };
+    }
     case "undo":
       return { ...common, count: rest[0] === undefined ? 1 : Number(rest[0]) };
+    case "bridge": {
+      // bridge <N> replace|insert|skip "仕様は「…」、画面は「…」"（手順 N を補って続ける。TRAILCACHE_BRIDGE=1 のときだけ）
+      const step = Number(rest[0]);
+      if (!Number.isInteger(step) || step < 1 || !["replace", "insert", "skip"].includes(rest[1]) || !rest[2] || rest.length > 3)
+        throw new Error(`bridge <SID>@<RUN> <手順番号> replace|insert|skip "仕様は「…」、画面は「…」" の形で指定してください（説明は引用符で囲んで 1 つに）`);
+      return { ...common, step, kind: rest[1], note: rest[2] };
+    }
     case "use-seed":
       // --step N: 手順の途中で再生する（手順の中で別の利用者としてログインするとき）
       return { ...common, name: rest[0], ...(flags.fresh ? { fresh: true } : {}), ...(flags.step !== undefined ? { step: num(flags.step) } : {}) };

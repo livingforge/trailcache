@@ -134,6 +134,19 @@ export function editError(calls: ToolCall[], e: EditInput): string | undefined {
   if (to < e.from) return `範囲が不正です: ${e.from}-${to}`;
   if (to > calls.length)
     return `${to} 件目の操作はありません（記録は ${calls.length} 件。steps で確認）${e.op === "insert" ? "。最後に足すなら、edit を使わずそのまま操作してください" : ""}`;
+  // 補いの宣言（bridge）だけを外すと、補った操作が仕様どおりの操作として残る。宣言と、その後の同じ手順の操作をまとめて外させる
+  if (e.op !== "insert")
+    for (let i = e.from - 1; i < to; i++) {
+      if (calls[i].name !== "bridge") continue;
+      const step = Number(calls[i].input.step);
+      let last = i;
+      while (last + 1 < calls.length && (calls[last + 1].input.step === undefined || Number(calls[last + 1].input.step) === step)) last++;
+      if (last + 1 > to)
+        return (
+          `${i + 1} 件目は手順${step}の補いの宣言です。宣言だけを外すと、補った操作（${last === i + 1 ? `${i + 2} 件目` : `${i + 2}〜${last + 1} 件目`}）が仕様どおりの操作として残ります。` +
+          `宣言と補った操作をまとめて外してください（edit delete ${i + 1}-${last + 1}）`
+        );
+    }
   return undefined;
 }
 
@@ -163,6 +176,8 @@ export async function editTrail(o: {
     session.failedAttempts += o.prev.failedAttempts;
     // 仕様どおりの検証が失敗した記録（食い違いの証拠）は、記録を直した後も使う
     for (const [k, v] of o.prev.failedChecks) if (!session.failedChecks.has(k)) session.failedChecks.set(k, v);
+    // 手順の操作が失敗した記録（補いの証拠）も同じ
+    for (const [k, v] of o.prev.failedSteps) if (!session.failedSteps.has(k)) session.failedSteps.set(k, v);
     for (const [url, title] of o.prev.titles) if (!session.titles.has(url)) session.titles.set(url, title);
     session.healed.unshift(...o.prev.healed);
   }

@@ -240,7 +240,7 @@ const FEAS = {
 const GEN = { generating: ["生成中", "info", "play"], passed: ["テスト成功", "ok", "check"], failed: ["テスト失敗", "bad", "x"], fixme: ["fixme", "warn", "alert"], mismatch: ["食い違いを確認", "warn", "alert"] };
 const DECISION = { approve: ["承認済み", "ok", "check"], reexplore: ["再探索待ち", "warn", "redo"], exclude: ["除外", "", "x"] };
 const STEPST = { ok: ["OK", "ok"], blocked: ["実現不可", "bad"], ambiguous: ["判断不能", "warn"], not_checked: ["未確認", "warn"], mismatch: ["仕様と食い違い", "bad"] };
-const KIND = { goto: "globe", act: "pointer", check: "check", snapshot: "file", probe: "search", tab: "tab", undo: "undo", think: "think", "use-seed": "seed", "save-seed": "save", "resume-replay": "ffwd" };
+const KIND = { goto: "globe", act: "pointer", check: "check", snapshot: "file", probe: "search", tab: "tab", undo: "undo", think: "think", "use-seed": "seed", "save-seed": "save", "resume-replay": "ffwd", bridge: "alert" };
 const feasLabel = (k) => (FEAS[k] || [k])[0];
 const badge = ([text, cls, ic] = [], title = "") => (text ? `<span class="badge ${cls || ""}"${title ? ` title="${esc(title)}"` : ""}>${ic ? icon(ic, "sm") : ""}${esc(text)}</span>` : "");
 const stateBadge = (map, k) => badge(map[k] || [k, ""]);

@@ -22,7 +22,10 @@ note・summary・assumptions・open_questions は日本語で簡潔に書いて�
  * 必要になった時点でコマンドの結果に添える（src/rule-topics.ts）。文面の変更はここだけで行う
  */
 export const RULE_PARTS = {
-  tabs: `- 新しいタブ・ウィンドウが開くと自動でそちらに切り替わる（開いた順に page1, page2 …。最初は page）。元のページは tab で切り替える。閉じたら開いた元のページに戻る`,
+  tabs: `- 新しいタブ・ウィンドウが開くと自動でそちらに切り替わる（開いた順に page1, page2 …。最初は page）。元のページは tab で切り替える。閉じたら開いた元のページに戻る
+- 利用者が自分で新しいタブを開く手順（「タブを閉じて開き直す」「別のタブでも開く」）は tab --new。開いたタブで goto <path>。最後のページは閉じられないので、閉じて開き直すときは新しいタブを先に開く`,
+  wait: `- 仕様が時間の経過を求める手順（「70 秒待つ」「放置する」「有効期限が切れるまで待つ」）は wait <秒>（1 回 90 秒まで。sleep などシェルで待たない: 記録に残らずテストが待たない）。
+  時間が経って出る表示（「ログインの有効期限が切れました」など）は、その画面を離れる前（ログインし直す前）に check で確かめる`,
   dialog: `- 確認ダイアログ（confirm / prompt / alert）を出す操作には --dialog accept|dismiss（省略すると dismiss。prompt の入力は --prompt "…"）。文言はその後に check dialog_message で確かめる`,
   frame: `- iframe・frameset の中の要素は --frame で指定する（snapshot の「iframe の中 [--frame "…"]」をそのまま使う。入れ子は外側から " >> " でつなぐ）`,
   files: `- 添付は act upload（value にプロジェクト直下からの相対パス。ファイル入力でもボタンでもよい）、ドラッグ＆ドロップは act drag（to にドロップ先）。
@@ -45,6 +48,13 @@ export const RULE_PARTS = {
   choices: `- 手順の指すリンク・画面の候補が複数あり行き先が違うときは、仕様の文面と「利用者からの補足」から決まるものを使う。
   決まらなければ 1 つずつ開いて回らず、その時点で ambiguous で finish し、--question に候補と行き先を並べる`,
   frameProbe: `- フレームのある画面では、フレームごとに probe しない。--frame なしの probe 1 回で全フレームの一致と --frame の指定が返る`,
+  bridge: `- 仕様の不備で手順が仕様どおりに実行できず、そのままでは先へ進めないときは、補って続きの手順・期待結果も確かめる（bridge）。補えるのは次の 3 つだけ:
+  replace（仕様の対象は画面に無いが、同じ目的の操作がある: 仕様は「申請」ボタン、画面は「提出」ボタン）/ insert（仕様に無い操作をしないと進まない: 必須の入力欄）/
+  skip（仕様の画面・操作が無く、無くても先へ進める: 確認画面が出ずに完了する）
+- 補う前に、仕様の文言どおりの操作を act … --step N で 1 回試す（その失敗が証拠になる。無ければ bridge は断られる）。自分の指定の誤り（別の要素を見ていた）や、候補が複数で決められないとき（ambiguous）は補わない
+- bridge <SID>@<RUN> N replace|insert|skip "仕様は「…」、画面は「…」" の後、補う操作を --step N で行い、次の手順へ進む。期待結果は補わず、仕様どおりに check する
+- 補える手順の数には上限がある（超えると bridge が断られるので、そこで finish … mismatch）。補ったら finish は mismatch（補った手順は自動で mismatch になる）。
+  機能そのものが無く代わりも無ければ、補わずに blocked`,
   guide: `- ログインの直後に画面を覆う案内（「ようこそ」など）が出ていたら、最初の操作としてその中のボタン（「スキップ」「閉じる」）を act click で閉じる（Escape で閉じない）。
   閉じた操作は seed に覚えられ、テストでは seed の関数が案内が出たら閉じる。「案内「…」は seed の再生で閉じてある」と返ったら、そのまま次の操作に進む`,
 } as const;
@@ -96,7 +106,7 @@ ${RULES_HINTS}
 ${RULES_LOCATORS}
 
 ## 新しいタブ・ダイアログ・iframe・ファイル・ブラウザの戻る
-${[P.tabs, P.dialog, P.frame, P.files, P.type, P.history].join("\n")}
+${[P.tabs, P.dialog, P.frame, P.files, P.type, P.history, P.wait].join("\n")}
 
 ## 操作が通らないとき・毎回変わる値
 ${[P.timeout, P.toast, P.scroll, P.heavy, P.volatile].join("\n")}
@@ -143,10 +153,11 @@ export const GENERATOR_RULES = `あなたは Playwright テストの実装担当
 - 検証済みの code のロケーターを使う。新しいロケーターを発明しない
 - 前提条件の操作は test.step('前提', ...)、各手順は test.step('手順N: ...', ...) にまとめる
 - 仕様の期待結果ごとにアサーションを入れる。検証済みの check があればそれを使う。アサーションを弱めたり削除したりしない
-- waitForTimeout は使わない（auto-wait と expect に任せる）
+- waitForTimeout は使わない（auto-wait と expect に任せる）。ただし検証済みのコードにある waitForTimeout（探索の wait。仕様が時間の経過を求める手順）と、ドラフトの test.setTimeout はそのまま残す
 - 探索で検証できなかった手順・期待結果は // TODO: コメントで残す
 - feasibility が blocked の場合は test.fixme にする
 - ドラフトが test.fail（仕様との食い違い）なら、test.fail と expect.soft の検証はそのまま残す（通るように書き換えない・弱めない）
+- 「手順N の補い」のコメントと、その後の補った操作はそのまま残す（仕様の不備を補って後ろの手順を確かめるための操作。仕様どおりの操作に書き換えない）
 - ドラフトの seed の呼び出し（await seeds['<name>'](page)。tests/seeds/index.ts。前提のほか、手順の途中の利用者の切り替えにも使う。
   page = await seeds['<name>'](page) の形は、ログイン後の画面が別ウィンドウで開くアプリで、そのウィンドウを page として受け取るもの。
   seeds['<name>'](page, { here: true }) は、手順の途中で出たログイン画面にそのまま入力するもの（入口を開き直すと、ログイン後に元の画面へ戻る情報が消える）。どちらも形を変えない）と Page Object（tests/pages。自動生成・編集禁止）の使い方はそのまま残す。Page Object に無い要素は検証済みのロケーターを直接書く

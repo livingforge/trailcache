@@ -96,6 +96,13 @@ const fromEnv = () => ({
   pom: process.env.TRAILCACHE_POM !== "0",
   /** リプレイの自己修復で、置き換え表に無い対象を推定で置き換える（src/heal.ts。誤った要素を選ぶことがあるので既定は無効） */
   healGuess: process.env.TRAILCACHE_HEAL_GUESS === "1",
+  /**
+   * 仕様の不備で手順が仕様どおりに実行できないとき、探索担当が操作を補って続きの手順も探索する（TRAILCACHE_BRIDGE=1、設定ファイルの bridge: true）。
+   * 補いは食い違い（mismatch）として記録し、テストは仕様どおりの検証を残した test.fail になる（src/bridge.ts）。既定は無効
+   */
+  bridge: /^(1|true)$/i.test(process.env.TRAILCACHE_BRIDGE ?? ""),
+  /** 1 シナリオで補える手順の数（TRAILCACHE_BRIDGE_LIMIT）。超えたら、そこで mismatch として終える */
+  bridgeLimit: Math.max(1, Number(process.env.TRAILCACHE_BRIDGE_LIMIT ?? 2) || 2),
   dashboardPort: Number(process.env.DASHBOARD_PORT ?? 4300),
 });
 
@@ -195,6 +202,8 @@ export const envKey = () =>
     process.env.TRAILCACHE_OTP_PATTERN ?? "",
     process.env.TRAILCACHE_PLAIN_PASSWORDS === "1",
     process.env.TRAILCACHE_SECRETS_FILE ?? "",
+    config.bridge,
+    config.bridgeLimit,
   ]);
 
 /** 拒否時にサーバ側で既定のフォールバックモデルに切り替える（Claude API のベータ機能） */

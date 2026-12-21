@@ -305,6 +305,8 @@ export function describeCall(c: ToolCall): string {
     prompt_text?: string;
     name?: string;
     close?: boolean;
+    new?: boolean;
+    seconds?: number;
     not?: boolean;
     user?: string;
   };
@@ -321,8 +323,12 @@ export function describeCall(c: ToolCall): string {
         : c.name === "check"
           ? `check ${i.kind}${i.not ? " --not" : ""}${tgt}${val}${i.expected ? ` (期待結果${i.expected})` : ""}`
           : c.name === "tab"
-            ? `tab ${i.name ?? ""}${i.close ? " close" : ""}${i.user ? ` --user ${String(i.user)}` : ""}`
-            : c.name;
+            ? `tab ${i.name ?? ""}${i.close ? " close" : ""}${i.new ? " --new" : ""}${i.user ? ` --user ${String(i.user)}` : ""}`
+            : c.name === "wait"
+              ? `wait ${String(i.seconds)} 秒`
+              : c.name === "bridge"
+                ? `bridge ${String(i.kind)} ${JSON.stringify(String((c.input as { note?: string }).note ?? ""))}（補いの宣言。この後の同じ手順の操作が補った操作）`
+                : c.name;
   return `[手順${i.step ?? 0}] ${clip(i.intent ?? "", 40)} — ${clip(body, 200)}`;
 }
 

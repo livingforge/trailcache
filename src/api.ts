@@ -65,6 +65,13 @@ export interface TrailcacheOptions {
   exclusiveLogin?: boolean;
   /** 探索・再生の前に、仕様に書かれた方法でデータを初期状態に戻す。既定 true */
   resetBeforeReplay?: boolean;
+  /**
+   * 仕様の不備で手順が仕様どおりに実行できないとき、探索担当がその手順を補って続きを探索する（既定 false）。
+   * 補った手順は仕様との食い違い（mismatch）になり、テストは仕様の対象の検証を残した test.fail になる
+   */
+  bridge?: boolean;
+  /** 1 シナリオで補える手順の数。既定 2 */
+  bridgeLimit?: number;
   /** 使う Claude のモデル。既定 claude-opus-5-5 */
   model?: string;
   explorerEffort?: "low" | "medium" | "high" | "xhigh" | "max";
@@ -147,6 +154,7 @@ export class Trailcache {
   static async create(opts: TrailcacheOptions): Promise<Trailcache> {
     if (Trailcache.active) throw new Error("Trailcache はすでに作られています（1 プロセスに 1 つ。前のものを close してから作る）");
     if (!opts.baseURL) throw new Error("baseURL を指定してください");
+    if (opts.bridgeLimit !== undefined && !(Number.isInteger(opts.bridgeLimit) && opts.bridgeLimit >= 1)) throw new Error(`bridgeLimit は 1 以上の整数で: ${opts.bridgeLimit}`);
     configure(opts);
     const tc = new Trailcache(new TrailcacheService(`http://127.0.0.1:${config.dashboardPort}`), opts);
     Trailcache.active = tc;
@@ -305,6 +313,8 @@ function configure(o: TrailcacheOptions): void {
     TRAILCACHE_LOGOUT: o.logoutOnEnd === undefined ? undefined : o.logoutOnEnd ? "1" : "0",
     TRAILCACHE_EXCLUSIVE_LOGIN: o.exclusiveLogin === undefined ? undefined : o.exclusiveLogin ? "1" : "0",
     TRAILCACHE_RESET: o.resetBeforeReplay === undefined ? undefined : o.resetBeforeReplay ? "1" : "0",
+    TRAILCACHE_BRIDGE: o.bridge === undefined ? undefined : o.bridge ? "1" : "0",
+    TRAILCACHE_BRIDGE_LIMIT: o.bridgeLimit === undefined ? undefined : String(o.bridgeLimit),
     TRAILCACHE_MODEL: o.model,
     TRAILCACHE_EXPLORER_EFFORT: o.explorerEffort,
     TRAILCACHE_GENERATOR_EFFORT: o.generatorEffort,

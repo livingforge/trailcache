@@ -71,6 +71,9 @@ function loadConfig() {
     logoutOnEnd: "TRAILCACHE_LOGOUT",
     exclusiveLogin: "TRAILCACHE_EXCLUSIVE_LOGIN",
     resetBeforeReplay: "TRAILCACHE_RESET",
+    // 仕様の不備を補って続きを探索する（true で有効）と、1 シナリオで補える手順の数
+    bridge: "TRAILCACHE_BRIDGE",
+    bridgeLimit: "TRAILCACHE_BRIDGE_LIMIT",
   };
   for (const [key, env] of Object.entries(map)) {
     const v = c[key];
@@ -153,6 +156,9 @@ const envKey = () => {
     process.env.TRAILCACHE_OTP_PATTERN ?? "",
     process.env.TRAILCACHE_PLAIN_PASSWORDS === "1",
     process.env.TRAILCACHE_SECRETS_FILE ?? "",
+    // 仕様の不備を補って続きを探索するか・補える数（src/config.ts の bridge / bridgeLimit と同じ計算）
+    /^(1|true)$/i.test(process.env.TRAILCACHE_BRIDGE ?? ""),
+    Math.max(1, Number(process.env.TRAILCACHE_BRIDGE_LIMIT ?? 2) || 2),
   ]);
 };
 

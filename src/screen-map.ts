@@ -718,10 +718,10 @@ export function recordSteps(steps: RecordedStep[], titles: Map<string, string> =
     // その画面の操作として記録する（操作後の画面に付けると、閉じたポップアップの要素が元のページの画面に入ってしまう）
     const fromPage = isScreenUrl(st.from) ? st.from : undefined;
     // goto とタブの切り替え（page）は要素を持たない
-    if (st.kind === "goto" || st.kind === "page" || !fromPage) {
+    if (st.kind === "goto" || st.kind === "page" || st.kind === "bridge" || !fromPage) {
       if (isScreenUrl(st.url)) screen(map, urlPattern(st.url)).lastSeen = today();
       if (st.kind === "goto") openers.delete(pv);
-      if (st.kind === "goto" || st.kind === "page") continue;
+      if (st.kind === "goto" || st.kind === "page" || st.kind === "bridge") continue;
     }
     const at = urlPattern(fromPage ?? st.url);
     const sc = screen(map, at);
