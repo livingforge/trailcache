@@ -49,9 +49,11 @@ trailcache save-seed <SID>@<RUN> <name> --covers "ログイン済み"       # �
              #   前提を満たせなければ保存しない（記録した操作は残る）。1 回目で落ちる: 操作の後の待ちが足りない（探索の道具は待つが、テストのコードは待たない）か、
              #   今のブラウザの状態（ログイン済み・前の操作で変わったデータ）に頼っている。2 回目で落ちる: 実行のたびにデータが変わる
              #   （件数・合計を確かめている、同じものを 2 度は作れない）。TRAILCACHE_EXCLUSIVE_LOGIN=1（seed の exclusive）の利用者は確かめない
-trailcache batch    <SID>@<RUN> <<'EOF'                             # 1行1コマンド（SID@RUN は省略）。最初の失敗で止まる
-act fill label=メールアドレス --value demo@example.com --step 0
-act click role=button name=ログイン --step 0
+trailcache batch    <SID>@<RUN> <<'EOF'                             # 1行1コマンド（SID@RUN は省略）。失敗した行で止まる（check の失敗では、続く check までは実行）
+act fill label=件名 --value 交通費 --step 2
+act click role=button name=申請する --step 2
+check visible text=申請しました --step 2 --expected 1
+finish feasible --summary "…"
 EOF
 trailcache finish   <SID>@<RUN> <feasibility> --summary "要約（1〜2文）"   # 最後に必ず1回（標準入力は使わない）
              #   --step-result "3:blocked:クーポン入力欄が無い"   --expected-result "1:not_checked:手順3ができないため"   （ok でないものだけ。番号:status:理由）
@@ -73,7 +75,8 @@ nth=0  （複数一致時の最後の手段）     title=配送日時の指定
 - check の `has_text` は**ロケーターに当たった要素の文言全体**との完全一致、`contains_text` は部分一致。値を確かめるなら testid やその値だけを持つ要素を優先する
 - 選択欄（select）で選ばれている値は `has_value`（option の value と比べる。未選択は `--value ""`）。select への文言の check は選択肢すべてと比べるので断られる
 - status（--step-result / --expected-result）: ok | blocked | ambiguous | not_checked | mismatch
-- batch は手順が確実なとき（同じ画面の入力欄を続けて埋めるなど）だけ。途中の画面を確かめたいときは1コマンドずつ
+- **コマンドは 1 回ごとに数秒かかる。続けて行うと決まっているものは batch で 1 回にまとめる**: use-seed と開始画面の goto / 同じ画面の入力とボタン / 操作とその期待結果の check / 同じ画面の check 全部 / 最後の check と finish。
+  最後の操作による画面の変化は結果に出る。次の操作のロケーターがまだ分からない（初めての画面に移る）所で区切る
 - PowerShell では `<<'EOF'` が使えない。日本語を含む入力は UTF-8 のファイルで渡す（`--scenarios <file>` / `--users <file>`、classify・batch は `--file <file>`）か、
   先に `$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)` を実行する（しないと日本語が ? になり、CLI は受け付けない）
 - ログインすると業務の画面が別ウィンドウで開くアプリでは、そのウィンドウを操作中のまま save-seed する。再生の後はそのウィンドウが最初のページ（page）になる

@@ -16,8 +16,14 @@ export type CliRequest =
 export function defaultIO(relToRoot?: (p: string) => string): CliIO;
 export function buildRequest(cmd: string, argv: string[], io?: CliIO, cli?: string): CliRequest;
 export function batchLine(ids: { scenario_id: string; run_id: string }, line: string): { cmd: string; args: Record<string, unknown> };
+export function runBatch(
+  ids: { scenario_id: string; run_id: string },
+  lines: string[],
+  send: (cmd: string, args: Record<string, unknown>) => Promise<{ text: string; isError: boolean; rules?: string }>,
+): Promise<{ text: string; isError: boolean }>;
 export function tokenize(line: string): string[];
 export function undoMsysPathConversion(args: string[], env?: NodeJS.ProcessEnv, driveExists?: (d: string) => boolean): string[];
 export function decodeInput(buf: Buffer, what: string): string;
 export const BROWSER_CMDS: Set<string>;
+export const ACTIONS: Set<string>;
 export const POWERSHELL_HINT: string;

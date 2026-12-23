@@ -67,10 +67,17 @@
   .act .at { font-size: var(--fs-md); line-height: 1.5; }
   .act .at code { display: block; margin-top: 2px; color: var(--ink-3); font-size: var(--fs-xs); white-space: pre-wrap; word-break: break-all; }
   .act.fail .at { color: var(--bad); }
+  .act.open .ai { background: var(--warn-soft); color: var(--warn); }
+  .act.fixed .at { color: var(--ink-2); }
   .act.think { cursor: default; }
   .act.think:hover { background: none; }
   .act.think .at { color: var(--ink-3); font-size: var(--fs-sm); }
   .act .scr { color: var(--ink-3); line-height: 21px; }
+  .act .tag { margin-left: 6px; padding: 0 6px; border-radius: var(--r-sm); background: var(--g2); color: var(--ink-2); font-size: var(--fs-xs); white-space: nowrap; }
+  .act.undone .at { color: var(--ink-3); }
+  .act.undone .at > code { text-decoration: line-through; }
+  .try-h { margin: var(--s2) var(--s4) 0; padding: var(--s3) 0 var(--s1); border-top: 1px dashed var(--line-strong); font-size: var(--fs-sm); font-weight: 700; color: var(--ink-2); }
+  .try-h.first { border-top: 0; margin-top: 0; }
   .review .body > :first-child { margin-top: var(--s1); }
   .review .q { display: flex; gap: 6px; align-items: flex-start; margin: var(--s3) 0 var(--s1); font-size: var(--fs-md); }
   .review .q .ico { margin-top: 4px; color: var(--warn); }
@@ -284,7 +291,14 @@ function apply(ev) {
     case "run_start": state.phase = ev.phase; state.startedAt ??= ev.ts; state.endedAt = null; if (ev.model) state.model = ev.model; break;
     case "run_end": state.endedAt = ev.ts; state.phase = ev.phase + " 完了"; break;
     case "scenarios": for (const x of ev.scenarios) sc(x.id).title = x.title; break;
-    case "scenario_start": if (ui[ev.scenarioId]) delete ui[ev.scenarioId].draft; s.status = "exploring"; s.title ||= ev.title; s.startedAt = ev.ts; s.mode = ev.mode || ""; s.review = null; s.replayFailed = null; s.handoff = null; break;
+    case "scenario_start":
+      if (ui[ev.scenarioId]) delete ui[ev.scenarioId].draft;
+      // 同じ実行の中でやり直した（再探索・リプレイの失敗の後の探索・edit）: 前回の結果は消し、操作の記録は区切って残す
+      if (s.timeline.length) s.timeline.push({ kind: "restart", mode: ev.mode || "" });
+      else s.firstMode = ev.mode || "";
+      Object.assign(s, { status: "exploring", startedAt: ev.ts, mode: ev.mode || "", review: null, replayFailed: null, handoff: null, report: null, usage: null, error: null, gen: null, intent: "", thinking: "" });
+      s.title ||= ev.title;
+      break;
     case "replay_failed": s.status = "pending"; s.replayFailed = ev.reason; s.intent = ""; break;
     case "replay_handoff": s.mode = "handoff"; s.handoff = { reason: ev.reason, replayed: ev.replayed }; break;
     case "replay_resume": if (s.handoff) s.handoff.replayed += ev.replayed; break;
@@ -293,12 +307,14 @@ function apply(ev) {
     case "tool_call": s.intent = ev.intent || ev.name; s.timeline.push({ kind: ev.name, intent: ev.intent, step: ev.step, input: ev.input }); break;
     case "tool_result": {
       const last = [...s.timeline].reverse().find((t) => t.kind === ev.name && t.ok === undefined);
-      if (last) Object.assign(last, { ok: ev.ok, code: ev.code, summary: ev.summary });
+      // resume-replay の code は中で再生した最後の操作のもの（その操作の行に出る）
+      if (last) Object.assign(last, { ok: ev.ok, code: ev.name === "resume-replay" ? undefined : ev.code, summary: ev.summary });
+      if (ev.name === "undo" && ev.ok) markUndone(s, ev.summary);
       break;
     }
     case "screenshot": {
       s.lastShot = { path: ev.path, label: ev.label };
-      const last = [...s.timeline].reverse().find((t) => t.kind !== "think");
+      const last = [...s.timeline].reverse().find((t) => t.kind !== "think" && t.kind !== "restart");
       if (last) (last.shots ??= []).push(ev.path);
       break;
     }
@@ -314,6 +330,70 @@ function apply(ev) {
   }
   queueRender();
 }
+
+/**
+ * undo で記録から外した操作に印を付ける（結果の「- コード」の行と、今回の探索で記録された操作のコードを後ろから照らし合わせる）。
+ * 結果が切れて行が読めなければ、外した件数だけ後ろから付ける
+ */
+function markUndone(s, summary) {
+  const n = Number(/記録から外した (\d+) 件/.exec(summary)?.[1] || 0);
+  if (!n) return;
+  const lines = summary.split("\n").filter((l) => l.startsWith("- ")).map((l) => l.slice(2));
+  const start = s.timeline.findLastIndex((t) => t.kind === "restart") + 1;
+  const recorded = s.timeline.slice(start).filter((t) => t.code && t.ok && !t.undone && t.kind !== "resume-replay");
+  const flat = (c) => c.replace(/\n/g, " ");
+  for (const line of [...lines].reverse()) {
+    const t = recorded.findLast((x) => !x.undone && flat(x.code) === line);
+    if (t) t.undone = true;
+  }
+  if (lines.length >= n) return;
+  let left = n - lines.length;
+  for (const t of [...recorded].reverse()) if (left > 0 && !t.undone) { t.undone = true; left--; }
+}
+
+/** 失敗試行に数える失敗（src/browser-tools.ts の NOT_ATTEMPTS と同じ）。probe の失敗は「見つからない」という調べた結果、resume-replay の失敗は中で再生した操作の失敗 */
+const failed = (t) => t.ok === false && t.kind !== "probe" && t.kind !== "resume-replay";
+/**
+ * 失敗した操作のその後（timeline の番号 → "fixed" | "open" | "bad"）。失敗しても、探索の中で直して通れば実現できている。
+ *   fixed … 後の操作が通った。検証は同じ期待結果（番号が無ければ同じ手順）の検証、ほかの操作は同じ手順の操作が通り、その手順を終えたとき
+ *   open  … 探索中で、まだ決まっていない
+ *   bad   … 通らないまま終わった
+ * 探索結果で手順・期待結果が OK でなければ、後で別の操作が通っていても bad（無いボタンの代わりを探した操作など）。
+ * 探索をやり直したとき（edit・再探索）は、前の回の失敗も、後の回で通れば fixed
+ */
+function failureStates(s) {
+  const out = new Map();
+  if (!s.timeline.some(failed)) return out;
+  // 番号の無い操作は、その前の手順に入れる（timelineSection の区切りと同じ）
+  let cur = 0;
+  const stepOf = s.timeline.map((t) => (t.kind === "restart" ? (cur = 0) : t.kind !== "think" && t.step !== undefined ? (cur = t.step) : cur));
+  const exploring = s.status === "exploring";
+  s.timeline.forEach((t, i) => {
+    if (!failed(t)) return;
+    const step = stepOf[i], exp = t.kind === "check" ? t.input?.expected : undefined;
+    const later = (f) => s.timeline.some((u, j) => j > i && u.ok && !u.undone && f(u, stepOf[j]));
+    const retried = t.kind === "check"
+      ? later((u, st) => u.kind === "check" && u.code && (exp !== undefined ? u.input?.expected === exp : st === step))
+      : later((u, st) => st === step && u.kind !== "check" && (u.code || u.kind === t.kind));
+    const result = exp !== undefined ? s.report?.expectedResults.find((x) => x.index === exp) : s.report?.stepResults.find((x) => x.specStep === step);
+    const passed = s.report
+      ? !result || result.status === "ok" // 前提（手順 0）の操作には結果が無い
+      : exploring
+        ? t.kind === "check" || later((u, st) => u.code && st > step) // 探索中は、次の手順へ進んだら手順を終えたとみなす
+        : s.status === "feasible"; // ログインの seed を作る仕事には探索結果が無い
+    out.set(i, retried && passed ? "fixed" : exploring ? "open" : "bad");
+  });
+  return out;
+}
+/** 失敗した操作の印: [文言, 色の種類, アイコン, 説明] */
+const FAILST = {
+  fixed: ["やり直して成功", "", "redo", "この操作は失敗したが、その後のやり直しで通った（実現可能かの判定には影響しない）"],
+  open: ["未解決", "warn", "alert", "この操作は失敗した。探索中なので、この後のやり直しで通ることがある"],
+  bad: ["失敗", "bad", "x", "この操作は失敗し、通らないまま終わった"],
+};
+
+/** 手順の番号の表示（0 は前提条件を満たす操作） */
+const stepLabel = (n) => (n === 0 ? "前提" : `手順 ${n}`);
 
 /** この分数だけイベントが無ければ、実行は止まっているとみなす */
 const STALL_MIN = 5;
@@ -342,7 +422,10 @@ function render() {
   if (document.activeElement?.closest?.(".review")) { renderDeferred = true; return; }
   const all = state.order.map((id) => state.scenarios.get(id));
   const opened = new Set([...document.querySelectorAll("details[open][data-k]")].map((d) => d.dataset.k));
-  const s = state.scenarios.get((cardsUi.sel = pickScenario(all)));
+  const pick = pickScenario(all);
+  // URL で選んだシナリオのイベントがまだ届いていないときは、選んだものを覚えたままにする（先頭のシナリオで上書きしない）
+  if (!cardsUi.pinned || state.scenarios.has(cardsUi.sel)) cardsUi.sel = pick;
+  const s = state.scenarios.get(pick);
   setHtml($("#sclist"), listHtml(all, s?.id));
   const main = $("#scmain"), scview = $("#scview");
   // 幅が狭いと 3 つの欄は縦に並び、スクロールするのは全体（#scview）になる
@@ -386,7 +469,12 @@ function listHtml(all, selId) {
       <div class="stat ${waiting ? "warn" : ""}"><b>${waiting}</b><span>レビュー待ち</span></div>
       <div class="stat"><b>${count((s) => s.gen?.status === "passed")}</b><span>テスト成功</span></div>
     </div>
-    <div class="note">${count((s) => s.status === "exploring") ? `探索中 ${count((s) => s.status === "exploring")} 件 · ` : ""}入力 ${tok.i.toLocaleString()}（キャッシュ ${tok.i ? Math.round((tok.c / tok.i) * 100) : 0}%）· 出力 ${tok.o.toLocaleString()} トークン${state.model ? ` · ${esc(state.model)}` : ""}</div></div>`;
+    <div class="note">${[
+      count((s) => s.status === "exploring") && `探索中 ${count((s) => s.status === "exploring")} 件`,
+      // トークン数は API 直結の探索だけ分かる（サブエージェントの探索では 0 と出さない）
+      all.some((s) => s.usage) && `入力 ${tok.i.toLocaleString()}（キャッシュ ${tok.i ? Math.round((tok.c / tok.i) * 100) : 0}%）· 出力 ${tok.o.toLocaleString()} トークン`,
+      state.model && esc(state.model),
+    ].filter(Boolean).join(" · ")}</div></div>`;
   const items = all.map((s) => {
     const [, cls, ic] = FEAS[s.status] || ["", "", "clock"];
     return `<div class="scitem ${s.id === selId ? "on" : ""}" data-sc="${esc(s.id)}">
@@ -410,6 +498,8 @@ function mainHtml(s) {
   const meta = [
     u && `ターン ${u.turn}`,
     u && `入力 ${u.inputTokens.toLocaleString()}（キャッシュ ${u.inputTokens ? Math.round((u.cacheReadTokens / u.inputTokens) * 100) : 0}%）· 出力 ${u.outputTokens.toLocaleString()}`,
+    // サブエージェントの探索ではトークン数がサーバーから見えない。代わりにコマンドの実行回数（stats.turns）を出す
+    !u && r?.mode === "agent" && `コマンド ${r.stats.turns} 回`,
     r && `失敗試行 ${r.stats.failedAttempts}`,
     r && `${Math.round(r.stats.durationMs / 1000)}秒`,
   ].filter(Boolean).join(" · ");
@@ -493,39 +583,53 @@ function genSection(g) {
   </div></div>`;
 }
 
-/** 操作の記録。仕様の手順が替わる所で区切る */
+/**
+ * 操作の記録。仕様の手順が替わる所で区切る（番号の無い操作は、その前の手順に入れる。最初の手順より前は「前提」）。
+ * 同じ実行の中でやり直した探索は「n 回目の探索」で区切り、手順の結果の印は今回の探索の手順にだけ付ける
+ */
 function timelineSection(s) {
   if (!s.timeline.length) return "";
   const sel = ui[s.id]?.act;
   const steps = new Map((s.report?.stepResults || []).map((x) => [x.specStep, x]));
-  let cur, open = false;
+  const tries = s.timeline.filter((t) => t.kind === "restart").length + 1;
+  const latest = s.timeline.findLastIndex((t) => t.kind === "restart");
+  const fails = failureStates(s);
+  let cur = null, open = false, nth = 1;
   const out = [];
+  const close = () => { if (open) out.push(`</div>`); open = false; };
   const head = (label, x) => {
-    if (open) out.push(`</div>`);
+    close();
     out.push(`<div class="grp-h">${label}${x ? badge(STEPST[x.status] || [x.status, ""]) : ""}</div><div class="acts">`);
     open = true;
   };
+  const tryHead = (mode) => out.push(`<div class="try-h${nth === 1 ? " first" : ""}">${nth} 回目の探索${mode === "replay" ? "（リプレイ）" : ""}${nth < tries ? "（やり直す前）" : ""}</div>`);
+  if (tries > 1) tryHead(s.firstMode);
   s.timeline.forEach((t, i) => {
-    if (t.kind !== "think" && t.step !== undefined && t.step !== cur) { cur = t.step; head(`手順 ${t.step}`, steps.get(t.step)); }
-    else if (!open) head("準備");
+    if (t.kind === "restart") { close(); nth++; cur = null; tryHead(t.mode); return; }
+    const step = t.kind !== "think" && t.step !== undefined ? t.step : cur ?? 0;
+    if (step !== cur || !open) { cur = step; head(stepLabel(step), i > latest && step > 0 ? steps.get(step) : null); }
     if (t.kind === "think") {
       out.push(`<div class="act think"><span class="ai">${icon("think")}</span><div class="at">${esc(t.text.slice(0, 200))}${t.text.length > 200 ? "…" : ""}</div><span></span></div>`);
       return;
     }
-    const cls = t.ok === false ? "fail" : t.ok === undefined ? "run" : t.kind === "check" ? "chk" : "";
-    out.push(`<div class="act ${cls} ${sel === i ? "sel" : ""}" data-sid="${esc(s.id)}" data-i="${i}">
-      <span class="ai">${icon(t.ok === false ? "x" : KIND[t.kind] || "arrowR")}</span>
-      <div class="at">${esc(t.intent || t.kind)}${t.ok === undefined ? " …" : ""}${t.code ? `<code>${esc(t.code)}</code>` : ""}</div>
+    const fs = fails.get(i);
+    const cls = fs ? { fixed: "fixed", open: "open", bad: "fail" }[fs] : t.ok === undefined ? "run" : t.undone ? "undone" : t.kind === "check" ? "chk" : "";
+    out.push(`<div class="act ${cls} ${sel === i ? "sel" : ""}" data-sid="${esc(s.id)}" data-i="${i}"${t.undone ? ` title="undo で記録から外した操作（テストには入らない）"` : fs ? ` title="${FAILST[fs][3]}"` : ""}>
+      <span class="ai">${icon(fs ? FAILST[fs][2] : KIND[t.kind] || "arrowR")}</span>
+      <div class="at">${esc(t.intent || t.kind)}${t.ok === undefined ? " …" : ""}${fs && fs !== "bad" ? `<span class="tag">${FAILST[fs][0]}</span>` : ""}${t.ok === false && !failed(t) ? `<span class="tag">${t.kind === "probe" ? "見つからない" : "途中で止まった"}</span>` : ""}${t.undone ? `<span class="tag">記録から外した</span>` : ""}${t.code ? `<code>${esc(t.code)}</code>` : ""}</div>
       <span class="scr">${t.shots ? icon("camera", "sm") : ""}</span></div>`);
   });
-  if (open) out.push(`</div>`);
-  const n = s.timeline.filter((t) => t.kind !== "think").length;
-  return `<div class="card-box"><div class="sec-h">操作の記録<span class="aside">${n} 件 · クリックで画面と結果</span></div>${out.join("")}</div>`;
+  close();
+  const ops = s.timeline.slice(latest + 1).filter((t) => t.kind !== "think");
+  const nFail = ops.filter(failed).length, nFixed = [...fails].filter(([i, f]) => i > latest && f === "fixed").length, nUndone = ops.filter((t) => t.undone).length;
+  const aside = [`${ops.length} 件`, nFail && `失敗 ${nFail}${nFixed ? `（うち ${nFixed} 件はやり直して成功）` : ""}`, nUndone && `外した ${nUndone}`, tries > 1 && `${tries} 回目の探索`].filter(Boolean).join(" · ");
+  return `<div class="card-box"><div class="sec-h">操作の記録<span class="aside">${aside} · クリックで画面と結果</span></div>${out.join("")}</div>`;
 }
 
 function previewHtml(s) {
   const i = ui[s.id]?.act;
   const t = i !== undefined && i !== null ? s.timeline[i] : null;
+  const fs = t && failureStates(s).get(i);
   let shot = null, label = "";
   if (t) {
     for (let k = i; k >= 0 && !shot; k--) shot = s.timeline[k].shots?.at(-1);
@@ -534,11 +638,11 @@ function previewHtml(s) {
   const r = s.report;
   return `<div class="sec"><div class="sec-h">画面<span class="aside">${esc(label)}</span></div>
       ${shot ? `<img class="shot" src="${runUrl(shot)}" data-zoom alt="">` : `<div class="noshot">スクリーンショットなし</div>`}
-      ${t ? `<div class="pv-t">${icon(t.ok === false ? "x" : KIND[t.kind] || "arrowR")}${esc(t.intent || t.kind)}</div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">${badge([t.kind, "line"])}${t.step !== undefined ? badge([`手順 ${t.step}`, ""]) : ""}${t.ok === false ? badge(["失敗", "bad", "x"]) : t.ok ? badge(["成功", "ok", "check"]) : badge(["実行中", "info"])}</div>
+      ${t ? `<div class="pv-t">${icon(fs ? FAILST[fs][2] : KIND[t.kind] || "arrowR")}${esc(t.intent || t.kind)}</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">${badge([t.kind, "line"])}${t.step !== undefined ? badge([stepLabel(t.step), ""]) : ""}${fs ? (fs === "bad" ? "" : badge(["失敗", ""])) + badge(FAILST[fs], FAILST[fs][3]) : t.ok === false ? badge([t.kind === "probe" ? "見つからない" : "途中で止まった", "warn"]) : t.ok ? badge(["成功", "ok", "check"]) : badge(["実行中", "info"])}${t.undone ? badge(["記録から外した", "", "undo"], "undo で記録から外した操作（テストには入らない）") : ""}</div>
         ${t.code ? `<pre class="snippet">${esc(t.code)}</pre>` : ""}` : `<div class="note" style="margin-top:var(--s2)">左の「操作の記録」をクリックすると、その時点の画面と結果を出します</div>`}
     </div>
-    ${t?.summary ? `<div class="sec"><div class="sec-h">${t.ok === false ? "失敗内容" : "ツール結果"}<span class="aside">LLM が見た内容</span></div><pre class="snippet">${esc(t.summary)}</pre></div>` : ""}
+    ${t?.summary ? `<div class="sec"><div class="sec-h">${failed(t) ? "失敗内容" : "ツール結果"}<span class="aside">LLM が見た内容</span></div><pre class="snippet">${esc(t.summary)}</pre></div>` : ""}
     ${r ? `<div class="sec"><div class="sec-h">記録</div>
       <div class="links"><a href="${runUrl(`exploration/${encodeURIComponent(s.id)}.json`)}" target="_blank">${icon("file", "sm")} 中間表現（JSON）</a><a href="${runUrl("report.md")}" target="_blank">${icon("file", "sm")} report.md</a></div>
       ${r.evidence.trace ? `<pre class="snippet">npx playwright show-trace .trailcache/runs/${esc(currentRun)}/${esc(r.evidence.trace)}</pre>` : `<div class="note">トレースなし（パスワードなど秘密の値を入力した探索では残しません）</div>`}</div>` : ""}`;

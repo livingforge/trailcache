@@ -3,7 +3,7 @@ import { scrub } from "./secrets.ts";
 import type Anthropic from "@anthropic-ai/sdk";
 import type { Browser } from "@playwright/test";
 import { withCleanApp, type ResetResult } from "./app-reset.ts";
-import { BrowserSession, browserToolDefs, executeLogged, toInputSchema, undeclaredText, undeclaredUses, type ToolOutcome } from "./browser-tools.ts";
+import { BrowserSession, browserToolDefs, executeLogged, stepRangeError, toInputSchema, undeclaredText, undeclaredUses, type ToolOutcome } from "./browser-tools.ts";
 import { explorerBriefing } from "./briefing.ts";
 import { config } from "./config.ts";
 import { verifySeedFunction } from "./generator.ts";
@@ -247,6 +247,12 @@ async function explore(opts: ExploreOptions, reset: Plan["reset"], first: ResetR
           }
           finish = tu.input as FinishInput;
           results.push({ type: "tool_result", tool_use_id: tu.id, content: "ok" });
+          continue;
+        }
+        // 仕様に無い手順の番号で記録すると、テストの区切り・ダッシュボードの手順がずれる
+        const range = tu.name === "steps" || tu.name === "edit" ? undefined : stepRangeError(scenario, tu.input as Record<string, unknown>);
+        if (range) {
+          results.push({ type: "tool_result", tool_use_id: tu.id, content: range, is_error: true });
           continue;
         }
         // 結果は LLM にそのまま渡る。見せた画面として覚え、次にその画面へ戻ったときは変化だけを返す

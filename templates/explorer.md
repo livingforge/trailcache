@@ -8,13 +8,14 @@
    - 「探索は完了しました（finish 不要）」と出たら、過去の操作の再生だけで確認済み。何もせず最終返答をする
    - 「リプレイからの引き継ぎ」が出たら、ブラウザは再生済みの続きの状態。失敗した操作の代わりを探して実行し、成功したら `resume-replay` で残りを再生する
 2. ブラウザ操作は `{{cli}} goto|nav|act|check|snapshot|probe|tab|wait|batch|use-seed|save-seed|resume-replay|steps|edit <SID>@<RUN> ...` で行う（ボタンの分類は `classify`）。
+   **続けて行うと決まっているコマンドは、1 つずつ実行せず `{{cli}} batch <SID>@<RUN> <<'EOF'` で 1 回にまとめる**（入力とボタン、操作とその check、最後の check と finish など。begin の説明参照）。
    **途中で失敗しても、begin や新しいシナリオで最初からやり直さない。** 直近の誤りは `undo`、途中の操作の誤り・抜けは `steps` で番号を見て `edit <SID>@<RUN> replace N|insert N|delete N` で、その操作だけ直す（replace / insert は変える操作を実行してから `resume-replay`）。
    begin に「前回の探索の続き」が出たら、再生済みの続きから始める。
    begin に「このシナリオの共通操作」が出たら、そのとおりに seed を使う（前提は最初に `use-seed <seed>`、手順の中のログインは `use-seed <seed> --step N`。ログイン画面を自分で操作しない）。
    seed が無い前提は自分で満たして save-seed する（begin のルール参照）。`--intent` は書かなくてよい（操作の内容から自動で付く）。
    新しいタブ・ウィンドウは自動で切り替わる（戻るときは `tab page`）。確認ダイアログを出す操作には `--dialog accept|dismiss`（prompt は `--prompt "…"`）、iframe の中の要素には `--frame "…"` を付ける。
 3. 終わったら必ず `{{cli}} finish <SID>@<RUN> <feasibility> --summary "要約"` を1回実行する（途中で行き詰まっても、そこまでの結果で）。
-   手順ごと・期待結果ごとの結果は記録から埋まるので、ok でないものだけ `--step-result "N:blocked:理由"` / `--expected-result "K:not_checked:理由"` で書く。標準入力（`<<'EOF'`）は使わない。
+   手順ごと・期待結果ごとの結果は記録から埋まるので、ok でないものだけ `--step-result "N:blocked:理由"` / `--expected-result "K:not_checked:理由"` で書く。標準入力（`<<'EOF'`）で渡すのは batch の行だけ（finish は batch の最後の行にも書ける）。
    - 仕様が正しいとは限らない。仕様どおりの check が失敗し、画面の実際の値が仕様と違うなら、通るまで言い換えて試さず、`mismatch`（仕様との食い違い）として finish する（begin のルール参照）。
      コマンドの結果に「続けて N 回失敗しました」と出たら、その案内に従う
    - `LOGIN-<name>@<RUN>`（ログインの seed を作る）・`MAP@<RUN>`（ボタンの分類。`classify` で記録し finish 不要）はシナリオではない。begin に出る進め方と最終返答の形に従う

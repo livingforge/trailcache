@@ -39,6 +39,8 @@ const VALUE_FLAGS = new Set([
 /** 何度でも付けられるオプション（finish の手順ごと・期待結果ごとの結果など）。値は配列になる */
 const REPEAT_FLAGS = new Set(["step-result", "expected-result", "question", "assume"]);
 const BOOL_FLAGS = new Set(["fresh", "no-crawl", "no-replay", "no-probe", "no-access", "rename", "close", "new", "all", "nav", "not", "full", "direct"]);
+/** act の操作名（src/browser-tools.ts の ActInput と同じ）。batch では行頭の act を省いてもよい */
+const ACTIONS = new Set(["click", "dblclick", "rightclick", "fill", "type", "press", "select", "check", "uncheck", "hover", "upload", "drag", "seek"]);
 const LOCATOR_KEYS = new Set(["role", "label", "text", "placeholder", "testid", "title", "css"]);
 
 // ---- 引数の解釈 ---------------------------------------------------------------
@@ -70,30 +72,75 @@ function undoMsysPathConversion(args, env = process.env, driveExists = (d) => fs
 }
 
 /** 引用符を考慮した空白区切り（batch の各行や --within の値に使う） */
-function tokenize(line) {
+const tokenize = (line) => splitWords(line).map((w) => w.text);
+
+/** tokenize の中身。語ごとに、引用符を使ったか（quoted）と、前の語との間の空白（gap）も返す */
+function splitWords(line) {
   const out = [];
   let cur = "";
   let quote = null;
   let has = false;
+  let quoted = false;
+  let gap = "";
+  const push = () => {
+    out.push({ text: cur, quoted, gap });
+    cur = gap = "";
+    has = quoted = false;
+  };
   for (const ch of line) {
     if (quote) {
       if (ch === quote) quote = null;
       else cur += ch;
     } else if (ch === '"' || ch === "'") {
       quote = ch;
-      has = true;
+      has = quoted = true;
     } else if (/\s/.test(ch)) {
-      if (has || cur) out.push(cur);
-      cur = "";
-      has = false;
+      if (has) push();
+      gap += ch;
     } else {
       cur += ch;
       has = true;
     }
   }
   if (quote) throw new Error(`引用符が閉じていません: ${line}`);
-  if (has || cur) out.push(cur);
+  if (has) push();
   return out;
+}
+
+const TEXT_FLAGS = "value|summary|intent|prompt|step-result|expected-result|assume|question";
+/** 後ろに空白を含む値が続いてよい語: text=佐藤 / name=佐藤 / --value=佐藤（testid・css・role の値は空白を含まない） */
+const OPEN_WORD = new RegExp(`^(?:(text|name|label|placeholder|title)=.|--(?:${TEXT_FLAGS})=.)`);
+const OPEN_FLAG = new RegExp(`^--(?:${TEXT_FLAGS})$`);
+const LOCATOR_FLAG = /^--(?:within|to|submit|frame)(=|$)/;
+
+/**
+ * 空白を含む値の引用符の付け忘れを補う: text=佐藤 花子 --step 1 → "text=佐藤 花子" --step 1。
+ * 引用符のない値のすぐ後ろに続く、引用符もキー（xx=）もない語だけをつなぐ。引用符で囲んだ値の後ろの語は、値の続きではない（--value の付け忘れなど）ので
+ * つながない。コメント（#）やシェルの記号もつながない。つながなかった語は、後の解析が誤りとして断る。
+ * 戻り値の joined は、つないだ locator の { key, word }。
+ */
+function joinWords(words) {
+  const tokens = [];
+  const joined = [];
+  let open = false; // 直前の値に語をつないでよいか
+  let key; // 直前の値が locator なら、そのキー
+  let locatorFlag; // 直前が引用符なしの --within などの値なら、そのオプション名
+  for (const [i, w] of words.entries()) {
+    if (locatorFlag && !w.quoted && /^name=/.test(w.text)) throw new Error(`${locatorFlag} の値は全体を引用符で囲んでください（${locatorFlag} "${tokens.at(-1).replace(/^--[a-z]+=/, "")} ${w.text}"）`);
+    if (open && !w.quoted && !/^(?:--.*|exact|[A-Za-z]+=.*|#.*|&&|\|\|?|;|[<>]+)$/.test(w.text)) {
+      tokens.push(tokens.pop() + w.gap + w.text);
+      if (key) joined.push({ key, word: w.text });
+      continue;
+    }
+    const prev = words[i - 1];
+    const flag = prev && !prev.quoted ? prev.text : "";
+    const m = w.quoted ? null : w.text.match(OPEN_WORD);
+    tokens.push(w.text);
+    open = !w.quoted && (!!m || OPEN_FLAG.test(flag));
+    key = OPEN_FLAG.test(flag) || LOCATOR_FLAG.test(flag) ? undefined : m?.[1];
+    locatorFlag = w.quoted ? undefined : LOCATOR_FLAG.test(flag) ? flag : w.text.match(/^(--(?:within|to|submit|frame))=./)?.[1];
+  }
+  return { tokens, joined };
 }
 
 function parseArgs(tokens) {
@@ -135,7 +182,7 @@ function parseLocator(rawTokens) {
       continue;
     }
     const eq = t.indexOf("=");
-    if (eq <= 0) throw new Error(`locator の形式が不正: "${t}"（例: role=button name=ログイン）`);
+    if (eq <= 0) throw new Error(`locator の形式が不正: "${t}"（例: role=button name=ログイン。画面の文言は text=…、比べる値・入力する値は --value … と書く。空白を含む値は引用符で囲む: "text=佐藤 花子"）`);
     const k = t.slice(0, eq);
     const v = t.slice(eq + 1);
     if (LOCATOR_KEYS.has(k)) {
@@ -151,9 +198,12 @@ function parseLocator(rawTokens) {
   return spec;
 }
 
+/** 1 つの値として渡された locator（--within "role=row name=佐藤 花子"）。locator だけなので、空白の続きは値の一部と読む */
+const parseLocatorText = (text) => parseLocator(joinWords(splitWords(String(text))).tokens);
+
 /** --frame の値。"外側 >> 内側" は内側の frame に外側を入れる（src/locator.ts の FrameZ） */
 function parseFrame(value) {
-  const parts = String(value).split(/\s+>>\s+/).map((p) => parseLocator(tokenize(p)));
+  const parts = String(value).split(/\s+>>\s+/).map(parseLocatorText);
   if (parts.length > 2) throw new Error(`--frame の入れ子は 2 段までです: ${value}`);
   return parts.length === 2 ? { ...parts[1], frame: parts[0] } : parts[0];
 }
@@ -171,7 +221,7 @@ const list = (v) => (v === undefined ? undefined : String(v).split(/[,、]/).map
 /** ブラウザ操作コマンドの引数 → サーバーに送る JSON */
 function browserArgs(cmd, rest, flags) {
   const common = { intent: flags.intent };
-  const within = flags.within ? parseLocator(tokenize(flags.within)) : undefined;
+  const within = flags.within ? parseLocatorText(flags.within) : undefined;
   // --frame: 要素がある iframe（例: --frame "title=配送日時の指定"）。入れ子の iframe は外側から " >> " でつなぐ
   // （例: --frame "css=iframe >> css=iframe[name=menu]"。2 段まで）
   const frame = flags.frame ? parseFrame(flags.frame) : undefined;
@@ -201,19 +251,22 @@ function browserArgs(cmd, rest, flags) {
         target: withWithin(parseLocator(rest.slice(1))),
         value: flags.value,
         // --to: drag のドロップ先（--frame は ドロップ先にも付ける）
-        ...(flags.to ? { to: { ...parseLocator(tokenize(flags.to)), ...(frame ? { frame } : {}) } } : {}),
+        ...(flags.to ? { to: { ...parseLocatorText(flags.to), ...(frame ? { frame } : {}) } } : {}),
         step: num(flags.step),
       };
-    case "check":
+    case "check": {
+      // 要素を取らない種類は、--value を付け忘れても値として読む（check url_contains /login）
+      const bare = flags.value === undefined && rest.length === 2 && /^(url_contains|title_contains|dialog_message|page_closed|download_name|download_contains)$/.test(rest[0]);
       return {
         ...common,
         kind: rest[0],
-        target: withWithin(parseLocator(rest.slice(1))),
-        value: flags.value,
+        target: bare ? undefined : withWithin(parseLocator(rest.slice(1))),
+        value: bare ? rest[1] : flags.value,
         ...(flags.not ? { not: true } : {}),
         step: num(flags.step),
         expected: num(flags.expected),
       };
+    }
     case "snapshot":
       // --frame だけなら iframe の中全体
       return { ...common, scope: withWithin(parseLocator(rest) ?? (frame ? { by: "css", value: "body" } : undefined)) };
@@ -269,7 +322,7 @@ function browserArgs(cmd, rest, flags) {
         phase: rest[0],
         user: rest[1],
         ...(field ? { targets: [field] } : {}),
-        ...(flags.submit ? { submit: { ...parseLocator(tokenize(flags.submit)), ...(frame ? { frame } : {}) } } : {}),
+        ...(flags.submit ? { submit: { ...parseLocatorText(flags.submit), ...(frame ? { frame } : {}) } } : {}),
         step: num(flags.step),
       };
     }
@@ -451,12 +504,79 @@ export function buildRequest(cmd, argv, io = defaultIO(), cli = "trailcache") {
   }
 }
 
-/** batch の 1 行 → リクエスト（ids は batch の SID@RUN） */
+/**
+ * つないだ語が、値（--value の付け忘れ）とも名前の続きとも読める行を断る。取り違えると、別の欄に空の値を入れたり、確かめたことにならない check が残ったりする。
+ * contains_text の text= だけは、値を省くと「その文言が出ている」の確認になるので、続きと読んでよい
+ */
+function refuseAmbiguous(sub, { positional, flags }, joined) {
+  const hit = flags.value === undefined && joined[0];
+  if (!hit) return;
+  const kind = positional[0];
+  const needsValue =
+    sub === "act" ? ["fill", "type", "press", "select", "upload", "seek"].includes(kind) : sub === "check" && (["has_text", "has_value", "count"].includes(kind) || (kind === "contains_text" && (hit.key !== "text" || !!flags.not)));
+  if (needsValue) throw new Error(`"${hit.word}" が値なのか ${hit.key}= の続きなのか決められません。値なら --value を付け、続きなら引用符で囲んで --value も書いてください（例: ${sub} ${kind} "${hit.key}=佐藤 花子" --value "…"）`);
+}
+
+/** batch の 1 行 → リクエスト（ids は batch の SID@RUN）。引用符と act の書き忘れは、読み方が 1 つに決まるときだけ補う */
 export function batchLine(ids, line) {
-  const [sub, ...rest] = tokenize(line);
-  if (!BROWSER_CMDS.has(sub)) throw new Error(`batch で使えるのは ${[...BROWSER_CMDS].join("/")} だけです: ${line}`);
-  const p = parseArgs(rest);
+  let [{ text: sub }, ...rest] = splitWords(line);
+  // act の書き忘れ（fill label=件名 …）。check は確認のコマンドなので補わない
+  const action = !BROWSER_CMDS.has(sub) && ACTIONS.has(sub) ? sub : undefined;
+  if (action) sub = "act";
+  if (sub !== "finish" && !BROWSER_CMDS.has(sub)) throw new Error(`batch で使えるのは ${[...BROWSER_CMDS].join("/")} と、最後の行の finish だけです: ${line}`);
+  // SID@RUN は要らないが、1 コマンドずつのときと同じに書いてあれば読み飛ばす
+  if (rest[0]?.text === `${ids.scenario_id}@${ids.run_id}`) rest.shift();
+  if (action) rest.unshift({ text: action, quoted: false, gap: "" });
+  const { tokens, joined } = joinWords(rest);
+  const p = parseArgs(tokens);
+  refuseAmbiguous(sub, p, joined);
+  if (sub === "finish" && p.positional.length > 1) throw new Error(`finish の余分な語: "${p.positional[1]}"（空白を含む値は引用符で囲む: --summary "…"）`);
+  if (sub === "finish") return { cmd: sub, args: { ...finishArgs(p.positional[0], p.flags), ...ids } };
   return { cmd: sub, args: { ...ids, ...browserArgs(sub, p.positional, p.flags) } };
 }
 
-export { BROWSER_CMDS, decodeInput, tokenize, undoMsysPathConversion, POWERSHELL_HINT };
+/**
+ * batch を実行する（CLI と API 直結で共用）。send(cmd, args) は 1 行分を送り、{ text, isError, rules? } を返す。
+ * - 失敗した行で止まる。check は画面を変えないので、失敗しても、すぐ後に続く check までは実行する（1 回の往復で全部の結果が分かる）
+ * - トークン節約のため、途中の行は要点（コードと URL）だけ。最後の行・失敗した行・最後に画面を変えた行（後ろの check の前の操作）は全文
+ * - finish は最後の行だけ（前の行がすべて成功したときに実行される）
+ */
+export async function runBatch(ids, lines, send) {
+  // 書き方の誤りは、1 行も実行しないうちに全部知らせる
+  const wrong = [];
+  const reqs = lines.map((line, i) => {
+    try {
+      const r = batchLine(ids, line);
+      if (r.cmd === "finish" && i < lines.length - 1) throw new Error("finish は最後の行に書いてください");
+      return r;
+    } catch (e) {
+      wrong.push(`${i + 1} 行目: ${e.message}\n  $ ${line}`);
+    }
+  });
+  if (wrong.length) throw new Error(`batch の書き方に誤りがあるので、1 行も実行していません（何も記録されていない）。次の行を直して、${lines.length} 行全部をもう一度送ってください\n${wrong.join("\n")}`);
+  const outputs = [];
+  const rules = []; // 途中の行で要るようになったルールは切らずに、最後にまとめて出す
+  const lastScreen = reqs.findLastIndex((r) => r.cmd !== "check" && r.cmd !== "finish");
+  let screen; // 直前に画面を変えた行 { i, text }
+  let failed = 0;
+  let done = 0;
+  for (const [i, one] of reqs.entries()) {
+    if (failed && one.cmd !== "check") break;
+    const full = i === reqs.length - 1 || i === lastScreen;
+    // 途中の行の画面は表示しないので、サーバーに「見せた画面」として覚えさせない（quiet）
+    const r = await send(one.cmd, full || one.cmd === "finish" ? one.args : { ...one.args, quiet: true });
+    done++;
+    outputs.push(`$ ${lines[i]}\n${r.isError || full ? r.text : r.text.split("\n").slice(0, 2).join("\n")}`);
+    if (r.rules) rules.push(r.rules);
+    if (one.cmd !== "check" && !r.isError) screen = { i, text: r.text };
+    if (!r.isError) continue;
+    // check が失敗したら、その前の操作で画面がどう変わったかも見せる（snapshot を取り直さずに原因が分かる）
+    if (one.cmd === "check" && !failed && screen) outputs[screen.i] = `$ ${lines[screen.i]}\n${screen.text}`;
+    failed++;
+    if (one.cmd !== "check") break;
+  }
+  if (failed) outputs.push(`(batch: ${lines.length} 行中 ${failed} 行が失敗。${done < lines.length ? `${done + 1} 行目以降は未実行` : "全行を実行済み"}。成功した行は記録済みなので、やり直さない)`);
+  return { text: [outputs.join("\n"), ...rules].join("\n\n"), isError: failed > 0 };
+}
+
+export { ACTIONS, BROWSER_CMDS, decodeInput, tokenize, undoMsysPathConversion, POWERSHELL_HINT };

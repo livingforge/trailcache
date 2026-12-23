@@ -8,7 +8,7 @@ import { z } from "zod";
 import { appLocation, config, hashRoute } from "./config.ts";
 import { fmtMs, LocatorZ, q, toCli, toCode, toLocator, waitMs, type LocatorSpec } from "./locator.ts";
 import type { EventLog } from "./events.ts";
-import type { DialogRecord, RecordedStep, ToolCall } from "./schema.ts";
+import type { DialogRecord, RecordedStep, Scenario, ToolCall } from "./schema.ts";
 import { BRIDGE_KINDS, BRIDGE_LABEL, bridgeComment, bridgesOf } from "./bridge.ts";
 import { ID_SEGMENT, isScreenUrl, loadScreenMap, recordSteps, urlPattern, type MapDiff } from "./screen-map.ts";
 import { closeWithin, deleteSeed, getSeed, interruptClicks, interruptTrigger, type Interrupt, listSeeds, saveSeed, SEED_NAME, seedCallCode, seedClash, seedIsUser, seedLoginHere, seedLogsOut, type Seed } from "./seeds.ts";
@@ -1030,7 +1030,6 @@ export class BrowserSession {
           return { ok: false, text: `unknown tool: ${name}` };
       }
     } catch (err) {
-      this.failedAttempts++;
       this.dialogPolicy = undefined;
       const raw = String((err as Error)?.message ?? err);
       // check の失敗は「actual: …」（実際の値）を後ろに付けているので切らない
@@ -1128,14 +1127,12 @@ export class BrowserSession {
     if (input.to === "back" && this.page.url() === "about:blank") {
       await this.page.goForward().catch(() => {});
       await this.settle();
-      this.failedAttempts++;
       return { ok: false, text: `not executed: ${label}で移る先がありません（最初に開いた画面です）。url: ${this.urlPath()}` };
     }
     let after = await this.ariaPage();
     let to = this.urlPath();
     // 履歴が無いと goBack / goForward は何もしない（エラーにもならない）。何も起きなかった操作をテストに残さない
     if (input.to !== "reload" && to === from && after === before && !fx.dialogs.length) {
-      this.failedAttempts++;
       return { ok: false, text: `not executed: ${label}で移る先がありません（履歴がありません）。url: ${to}` };
     }
     let arrived: string | undefined;
@@ -1149,7 +1146,6 @@ export class BrowserSession {
       const undo = async (why: string) => {
         await (input.to === "back" ? this.page.goForward() : this.page.goBack()).catch(() => {});
         await this.settle();
-        this.failedAttempts++;
         return { ok: false, text: `not executed: ${label}で ${to} に着きましたが、${why}\n元の画面に戻しました。url: ${this.urlPath()}` };
       };
       // 探索: undo で記録から外した操作で開いた画面。テストとリプレイはその画面を通らないので、戻り先が変わる
@@ -1266,7 +1262,6 @@ export class BrowserSession {
     }
     let locCode = toCode(spec, pv);
     if (count !== 1) {
-      this.failedAttempts++;
       // 仕様の対象が画面に無い: 補う（bridge）ときに、その対象があるかの検証としてテストに残す
       if (count === 0 && !this.replaying) this.tryCode = `await expect(${locCode}).toBeVisible();`;
       const hint = count === 0 ? "一致する要素がありません。snapshot で確認してください（iframe の中なら frame を指定）。" : "複数一致。within / exact / name で一意に絞り込んでください。";
@@ -1313,7 +1308,6 @@ export class BrowserSession {
       dropCode = toCode(toSpec, pv);
       const n = await dropLoc.count();
       if (n !== 1) {
-        this.failedAttempts++;
         return { ok: false, text: `not executed: ドロップ先 ${dropCode} は ${n} 件一致。一意に絞り込んでください。\n${await this.candidates(dropLoc, n)}` };
       }
     }
@@ -3574,6 +3568,26 @@ function describeOp(name: string, input: Record<string, unknown>): string {
   }
 }
 
+/**
+ * 失敗試行（stats.failedAttempts）に数えないツール。probe の失敗は「見つからない」という調べた結果、
+ * resume-replay の失敗は中で再生した操作の失敗（その操作の側で数える）
+ */
+const NOT_ATTEMPTS = new Set(["probe", "resume-replay"]);
+
+/** 仕様に無い手順・期待結果の番号なら、その説明（探索担当の呼び出しを実行する前に確かめる。記録した操作の再生には使わない） */
+export function stepRangeError(scenario: Pick<Scenario, "steps" | "expected">, input: Record<string, unknown>): string | undefined {
+  const { step, expected } = input;
+  const steps = scenario.steps.length, exps = scenario.expected.length;
+  if (typeof step === "number" && (step < 0 || step > steps))
+    return (
+      `not executed: 手順${step} はこのシナリオにありません（手順は 1〜${steps}、前提条件を満たす操作は 0）。` +
+      `仕様の 1 つの手順に操作がいくつあっても、同じ手順の番号を付けてください`
+    );
+  if (typeof expected === "number" && (expected < 1 || expected > exps))
+    return `not executed: 期待結果${expected} はこのシナリオにありません（期待結果は 1〜${exps}）`;
+  return undefined;
+}
+
 /** ツールを実行し、ダッシュボード用のイベント（tool_call / tool_result）を記録する。API 直結・CLI・リプレイで共通 */
 export async function executeLogged(session: BrowserSession, events: EventLog, sid: string, name: string, input: Record<string, unknown>): Promise<ToolOutcome> {
   input = withIntent(name, input);
@@ -3581,6 +3595,8 @@ export async function executeLogged(session: BrowserSession, events: EventLog, s
   const recorded = session.steps.length;
   const before = session.screenUrl;
   const out = await session.execute(name, input);
+  // 失敗試行は、失敗で返った呼び出しの数（ダッシュボードの操作の記録で失敗と出るものと同じ）
+  if (!out.ok && !NOT_ATTEMPTS.has(name)) session.failedAttempts++;
   const code = session.steps.length > recorded ? session.steps.at(-1)?.code : undefined; // 今回記録された操作のみ
   events.emit("tool_result", { name, ok: out.ok, summary: out.text.slice(0, 2000), code }, sid);
   emitPosition(events, sid, before, session.screenUrl, { name, intent: input.intent, ok: out.ok, recorded: !!code, scenarioId: sid });

@@ -6,7 +6,7 @@ import http from "node:http";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { batchLine, buildRequest, defaultIO, undoMsysPathConversion } from "./cli-args.mjs";
+import { buildRequest, defaultIO, runBatch, undoMsysPathConversion } from "./cli-args.mjs";
 
 /** パッケージ（このツールのコード）の場所。利用者のプロジェクトでは node_modules/trailcache */
 const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -346,27 +346,8 @@ async function main() {
   const request = buildRequest(cmd, argv, io, CLI);
   if (request.waitSec !== undefined) waitSec = request.waitSec;
   let result;
-  if (request.batch) {
-    const { ids, lines } = request.batch;
-    const outputs = [];
-    const rules = []; // 途中の行で要るようになったルールは切らずに、最後にまとめて出す
-    result = { text: "", isError: false };
-    for (const [i, line] of lines.entries()) {
-      const one = batchLine(ids, line);
-      // トークン節約: 途中の成功ステップは要点（コードとURL）だけ。最後と失敗時は全文
-      const last = i === lines.length - 1;
-      // 途中の行の画面は表示しないので、サーバーに「見せた画面」として覚えさせない（quiet）
-      const r = await send(one.cmd, last ? one.args : { ...one.args, quiet: true });
-      outputs.push(`$ ${line}\n${r.isError || last ? r.text : r.text.split("\n").slice(0, 2).join("\n")}`);
-      if (r.rules) rules.push(r.rules);
-      if (r.isError) {
-        result.isError = true;
-        outputs.push(`(batch 中断: ${lines.length} 行中 ${i + 1} 行目で失敗。以降は未実行)`);
-        break;
-      }
-    }
-    result.text = [outputs.join("\n"), ...rules].join("\n\n");
-  } else result = await send(request.cmd, request.args);
+  if (request.batch) result = await runBatch(request.batch.ids, request.batch.lines, send);
+  else result = await send(request.cmd, request.args);
   print(result);
   return result.isError ? 1 : 0;
 }

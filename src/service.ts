@@ -15,7 +15,7 @@ import { briefingSections, writeSourceHints } from "./briefing.ts";
 import { withCleanApp, type ResetResult } from "./app-reset.ts";
 import { loadDraft, saveDraft, trailOf } from "./draft-trail.ts";
 import { editError, EditInput, editTrail, renderTrail, reopenTrail } from "./trail-edit.ts";
-import { BrowserSession, browserToolSpecs, emitMapUpdate, executeLogged, undeclaredText, undeclaredUses } from "./browser-tools.ts";
+import { BrowserSession, browserToolSpecs, emitMapUpdate, executeLogged, stepRangeError, undeclaredText, undeclaredUses } from "./browser-tools.ts";
 import { fileURLToPath } from "node:url";
 import { CLI, config, entryPath, loginEntry } from "./config.ts";
 import { crawl, seedLogin, verifySeedReplay } from "./crawler.ts";
@@ -1241,6 +1241,9 @@ dashboard（画面遷移）: ${this.dashboardUrl}/?run=${encodeURIComponent(runI
     const run = this.getRun(run_id);
     const l = this.getLive(run_id, scenario_id);
     l.toolCalls++;
+    // 仕様に無い手順の番号で記録すると、テストの区切り・ダッシュボードの手順がずれる
+    const range = stepRangeError(l.scenario, input);
+    if (range) return fail(range);
     // 結果が探索担当に見える呼び出しだけ、見せた画面として覚える（次にその画面へ戻ったときは、変化だけを返す）
     l.session.presenting = !quiet;
     let out: Awaited<ReturnType<typeof executeLogged>>;
